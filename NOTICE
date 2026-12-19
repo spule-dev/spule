@@ -1,0 +1,26 @@
+spule
+Copyright 2026 spule-dev
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Third-party notices and format references:
+
+- hyukudan/strix-trellis (Apache-2.0)
+  https://github.com/hyukudan/strix-trellis
+  Reference and planned cherry-picked EXL3 trellis kernels for AMD gfx1151.
+
+- hyukudan/strix-halo-engine-lab (Apache-2.0)
+  https://github.com/hyukudan/strix-halo-engine-lab
+  Reference and planned cherry-picked low-precision HIP trellis device helpers.
+
+- turboderp-org/exllamav3 (MIT License)
+  https://github.com/turboderp-org/exllamav3
+  EXL3 quantization format and trellis/QTIP specification.
+
+- neuhaus/donnerkeule
+  https://github.com/neuhaus/donnerkeule
+  USB4 RDMA kernel driver and userspace ecosystem for 2-node TP=2 execution.

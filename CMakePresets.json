@@ -1,0 +1,84 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_STANDARD": "20",
+        "CMAKE_HIP_ARCHITECTURES": "gfx1151",
+        "SPULE_ENABLE_RDMA": "AUTO",
+        "SPULE_BUILD_BENCH": "ON",
+        "SPULE_BUILD_TESTS": "ON",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "rocm7",
+      "displayName": "ROCm 7.2.4 (gfx1151, Release)",
+      "inherits": "base",
+      "environment": {
+        "ROCM_PATH": "/opt/rocm-7.2.4"
+      },
+      "cacheVariables": {
+        "CMAKE_PREFIX_PATH": "/opt/rocm-7.2.4",
+        "CMAKE_HIP_COMPILER": "/opt/rocm-7.2.4/lib/llvm/bin/clang++",
+        "CMAKE_HIP_COMPILER_ROCM_ROOT": "/opt/rocm-7.2.4"
+      }
+    },
+    {
+      "name": "rocm7-debug",
+      "displayName": "ROCm 7.2.4 (gfx1151, RelWithDebInfo)",
+      "inherits": "rocm7",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
+    },
+    {
+      "name": "rocm10",
+      "displayName": "ROCm 10.1 (gfx1151, Release)",
+      "inherits": "base",
+      "environment": {
+        "ROCM_PATH": "/opt/rocm/core-10.1"
+      },
+      "cacheVariables": {
+        "CMAKE_PREFIX_PATH": "/opt/rocm/core-10.1",
+        "CMAKE_HIP_COMPILER": "/opt/rocm/core-10.1/lib/llvm/bin/clang++",
+        "CMAKE_HIP_COMPILER_ROCM_ROOT": "/opt/rocm/core-10.1"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "rocm7",
+      "configurePreset": "rocm7"
+    },
+    {
+      "name": "rocm7-debug",
+      "configurePreset": "rocm7-debug"
+    },
+    {
+      "name": "rocm10",
+      "configurePreset": "rocm10"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "rocm7",
+      "configurePreset": "rocm7",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "rocm10",
+      "configurePreset": "rocm10",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

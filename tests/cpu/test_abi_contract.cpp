@@ -1,0 +1,133 @@
+// Copyright 2026 spule-dev
+// SPDX-License-Identifier: Apache-2.0
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "spule_api.h"
+
+#define SPULE_CHECK(expr)                                                                  \
+    do {                                                                                   \
+        if (!(expr)) {                                                                     \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr);          \
+            return 1;                                                                      \
+        }                                                                                  \
+    } while (0)
+
+int main() {
+    SPULE_CHECK(spule_api_version() == SPULE_API_VERSION);
+    SPULE_CHECK(std::strcmp(spule_status_str(SPULE_OK), "ok") == 0);
+    SPULE_CHECK(std::strcmp(spule_status_str(SPULE_ERR_CANCELLED), "cancelled") == 0);
+
+    // Invalid arg validation
+    SPULE_CHECK(spule_probe_device(nullptr) == SPULE_ERR_INVALID_ARG);
+    SPULE_CHECK(spule_hip_selftest(nullptr) == SPULE_ERR_INVALID_ARG);
+
+    SpuleEngine* engine = nullptr;
+    SPULE_CHECK(spule_open(nullptr, &engine) == SPULE_ERR_INVALID_ARG);
+
+    SpuleEngineConfig cfg{};
+    spule_engine_config_init(&cfg);
+    SPULE_CHECK(cfg.struct_size == sizeof(SpuleEngineConfig));
+    SPULE_CHECK(cfg.api_version == SPULE_API_VERSION);
+    SPULE_CHECK(spule_open(&cfg, nullptr) == SPULE_ERR_INVALID_ARG);
+
+    // Empty model path rejected
+    SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_INVALID_ARG);
+
+    // Bad struct_size rejected
+    cfg.model_path = "stub://m0";
+    cfg.struct_size -= 4;
+    SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_INVALID_ARG);
+    cfg.struct_size = static_cast<uint32_t>(sizeof(SpuleEngineConfig));
+
+    // Bad api_version major rejected
+    cfg.api_version = (1u << 16);
+    SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_INVALID_ARG);
+    cfg.api_version = SPULE_API_VERSION;
+
+    // Bad world_size / rank rejected
+    cfg.world_size = 0;
+    SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_INVALID_ARG);
+    cfg.world_size = 3;
+    SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_INVALID_ARG);
+    cfg.world_size = 2;
+    cfg.rank = 2;
+    SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_INVALID_ARG);
+
+    // Valid world_size=2 not implemented yet (M4)
+    cfg.rank = 0;
+    SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_NOT_IMPLEMENTED);
+
+    // Non-stub model path not implemented yet (M1)
+    cfg.world_size = 1;
+    cfg.model_path = "/nonexistent/model";
+    SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_NOT_IMPLEMENTED);
+
+    // Valid stub://m0 lifecycle
+    cfg.model_path = "stub://m0";
+    cfg.max_context = 8192;
+    SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_OK);
+    SPULE_CHECK(engine != nullptr);
+
+    SpuleEngineInfo info{};
+    SPULE_CHECK(spule_info(engine, &info) == SPULE_OK);
+    SPULE_CHECK(info.struct_size == sizeof(SpuleEngineInfo));
+    SPULE_CHECK(info.api_version == SPULE_API_VERSION);
+    SPULE_CHECK(std::strcmp(info.model_name, "spule-m0-stub") == 0);
+    SPULE_CHECK(std::strcmp(info.model_type, "stub") == 0);
+    SPULE_CHECK(info.vocab_size == 262144u);
+    SPULE_CHECK(info.max_context == 8192u);
+    SPULE_CHECK(info.world_size == 1u);
+    SPULE_CHECK(info.rank == 0u);
+
+    SpuleSession* s1 = nullptr;
+    SpuleSession* s2 = nullptr;
+    SPULE_CHECK(spule_session_create(engine, &s1) == SPULE_OK);
+    SPULE_CHECK(s1 != nullptr);
+    SPULE_CHECK(spule_session_fork(engine, s1, &s2) == SPULE_OK);
+    SPULE_CHECK(s2 != nullptr);
+    SPULE_CHECK(spule_session_reset(s2) == SPULE_OK);
+
+    // Prefill cancel check and NOT_IMPLEMENTED
+    const uint32_t tokens[2] = {1, 2};
+    SpuleDecodeStats stats{};
+    uint8_t cancel = 1;
+    SPULE_CHECK(spule_prefill(s1, tokens, 2, &cancel, &stats) == SPULE_ERR_CANCELLED);
+    cancel = 0;
+    SPULE_CHECK(spule_prefill(s1, tokens, 2, &cancel, &stats) == SPULE_ERR_NOT_IMPLEMENTED);
+    SPULE_CHECK(spule_prefill(s1, nullptr, 2, &cancel, &stats) == SPULE_ERR_INVALID_ARG);
+
+    // Multimodal prefill validation and cancel
+    const SpuleImageInput img = {nullptr, 14, 14, 0};
+    cancel = 1;
+    SPULE_CHECK(spule_prefill_multimodal(s1, tokens, 2, &img, 1, &cancel, &stats) == SPULE_ERR_CANCELLED);
+    cancel = 0;
+    SPULE_CHECK(spule_prefill_multimodal(s1, tokens, 2, &img, 1, &cancel, &stats) == SPULE_ERR_NOT_IMPLEMENTED);
+    SPULE_CHECK(spule_prefill_multimodal(s1, tokens, 2, nullptr, 1, &cancel, &stats) == SPULE_ERR_INVALID_ARG);
+
+    // Decode validation, cancel check, and NOT_IMPLEMENTED
+    SpuleSamplingParams params{};
+    spule_sampling_params_init(&params);
+    SPULE_CHECK(params.temperature == 0.0f);
+    SPULE_CHECK(params.top_p == 1.0f);
+    uint32_t out_tokens[4] = {};
+    uint32_t n_out = 99;
+    cancel = 1;
+    SPULE_CHECK(spule_decode_step(s1, &params, out_tokens, 4, &n_out, &cancel, &stats) == SPULE_ERR_CANCELLED);
+    SPULE_CHECK(n_out == 0);
+    cancel = 0;
+    SPULE_CHECK(spule_decode_step(s1, &params, out_tokens, 4, &n_out, &cancel, &stats) == SPULE_ERR_NOT_IMPLEMENTED);
+    SPULE_CHECK(spule_decode_step(s1, &params, out_tokens, 0, &n_out, &cancel, &stats) == SPULE_ERR_INVALID_ARG);
+
+    spule_session_destroy(s2);
+    spule_session_destroy(s1);
+    spule_session_destroy(nullptr);
+    spule_close(engine);
+    spule_close(nullptr);
+
+    std::printf("test_abi_contract: PASS\n");
+    return 0;
+}

@@ -1,0 +1,141 @@
+cmake_minimum_required(VERSION 3.24)
+project(spule VERSION 0.1.0 LANGUAGES C CXX)
+
+option(SPULE_BUILD_BENCH "Build standalone spule_core_bench binary" ON)
+option(SPULE_BUILD_TESTS "Build unit tests" ON)
+set(SPULE_ENABLE_RDMA "AUTO" CACHE STRING "Enable libibverbs RDMA support (AUTO, ON, OFF)")
+set_property(CACHE SPULE_ENABLE_RDMA PROPERTY STRINGS AUTO ON OFF)
+set(SPULE_RDMA_ROOT "" CACHE PATH "Optional prefix path containing include/infiniband/verbs.h and lib/libibverbs")
+
+# Set target GPU arch before enabling HIP so configuration never probes host GPU.
+if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
+  set(CMAKE_HIP_ARCHITECTURES gfx1151 CACHE STRING "HIP target architectures")
+endif()
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+enable_language(HIP)
+set(CMAKE_HIP_STANDARD 17)
+set(CMAKE_HIP_STANDARD_REQUIRED ON)
+
+find_package(hip CONFIG REQUIRED)
+find_package(hipblas CONFIG QUIET)
+find_package(hipblaslt CONFIG QUIET)
+
+# Resolve ROCm lib directory for RPATH and Rust FFI link metadata.
+set(SPULE_ROCM_ROOT "")
+if(DEFINED CMAKE_HIP_COMPILER_ROCM_ROOT AND EXISTS "${CMAKE_HIP_COMPILER_ROCM_ROOT}")
+  set(SPULE_ROCM_ROOT "${CMAKE_HIP_COMPILER_ROCM_ROOT}")
+elseif(DEFINED ENV{ROCM_PATH} AND EXISTS "$ENV{ROCM_PATH}")
+  set(SPULE_ROCM_ROOT "$ENV{ROCM_PATH}")
+elseif(TARGET hip::host)
+  get_target_property(_spule_hip_inc hip::host INTERFACE_INCLUDE_DIRECTORIES)
+  if(_spule_hip_inc)
+    list(GET _spule_hip_inc 0 _spule_hip_inc0)
+    get_filename_component(SPULE_ROCM_ROOT "${_spule_hip_inc0}/.." ABSOLUTE)
+  endif()
+endif()
+set(SPULE_ROCM_LIB_DIR "${SPULE_ROCM_ROOT}/lib")
+
+# Optional RDMA / libibverbs detection.
+set(SPULE_HAVE_RDMA 0)
+set(SPULE_IBVERBS_LIB_DIR "")
+
+if(NOT SPULE_ENABLE_RDMA STREQUAL "OFF")
+  set(_spule_rdma_hints "")
+  if(SPULE_RDMA_ROOT)
+    list(APPEND _spule_rdma_hints "${SPULE_RDMA_ROOT}")
+  endif()
+  find_path(_spule_ibverbs_include_dir
+    NAMES infiniband/verbs.h
+    HINTS ${_spule_rdma_hints}
+    PATH_SUFFIXES include)
+  find_library(_spule_ibverbs_library
+    NAMES ibverbs
+    HINTS ${_spule_rdma_hints}
+    PATH_SUFFIXES lib lib/x86_64-linux-gnu)
+
+  if(_spule_ibverbs_include_dir AND _spule_ibverbs_library)
+    set(SPULE_HAVE_RDMA 1)
+    get_filename_component(SPULE_IBVERBS_LIB_DIR "${_spule_ibverbs_library}" DIRECTORY)
+  elseif(SPULE_ENABLE_RDMA STREQUAL "ON")
+    message(FATAL_ERROR "SPULE_ENABLE_RDMA=ON but infiniband/verbs.h or libibverbs was not found")
+  endif()
+endif()
+
+message(STATUS "spule HIP arch: ${CMAKE_HIP_ARCHITECTURES}")
+message(STATUS "spule ROCm lib dir: ${SPULE_ROCM_LIB_DIR}")
+message(STATUS "spule hipblas found: ${hipblas_FOUND}, hipblaslt found: ${hipblaslt_FOUND}")
+message(STATUS "spule RDMA (libibverbs): ${SPULE_HAVE_RDMA} (${_spule_ibverbs_library})")
+
+add_library(spule_core STATIC
+  core/dist/noop_comm.cpp
+  core/engine/hip_probe.hip
+  core/engine/spule_api.cpp
+)
+add_library(spule::core ALIAS spule_core)
+
+set_target_properties(spule_core PROPERTIES
+  ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+)
+
+target_include_directories(spule_core
+  PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
+  PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/core"
+)
+
+target_compile_definitions(spule_core
+  PRIVATE
+    SPULE_HAVE_RDMA=${SPULE_HAVE_RDMA}
+)
+
+target_compile_options(spule_core
+  PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>
+    $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-command-line-argument>
+)
+
+target_link_libraries(spule_core
+  PUBLIC
+    hip::host
+)
+
+if(SPULE_HAVE_RDMA)
+  target_include_directories(spule_core PRIVATE "${_spule_ibverbs_include_dir}")
+  target_link_libraries(spule_core PUBLIC "${_spule_ibverbs_library}")
+endif()
+
+if(SPULE_BUILD_BENCH)
+  add_executable(spule_core_bench core/bench/main.cpp)
+  target_link_libraries(spule_core_bench PRIVATE spule_core)
+  target_compile_options(spule_core_bench PRIVATE -Wall -Wextra -Wpedantic)
+  set_target_properties(spule_core_bench PROPERTIES
+    BUILD_RPATH "${SPULE_ROCM_LIB_DIR}"
+  )
+endif()
+
+if(SPULE_BUILD_TESTS)
+  enable_testing()
+  add_executable(spule_test_abi_contract tests/cpu/test_abi_contract.cpp)
+  target_link_libraries(spule_test_abi_contract PRIVATE spule_core)
+  target_compile_options(spule_test_abi_contract PRIVATE -Wall -Wextra -Wpedantic)
+  set_target_properties(spule_test_abi_contract PROPERTIES
+    BUILD_RPATH "${SPULE_ROCM_LIB_DIR}"
+  )
+  add_test(NAME abi_contract COMMAND spule_test_abi_contract)
+endif()
+
+# Emit link metadata consumed by app/crates/spule-ffi/build.rs.
+file(WRITE "${CMAKE_BINARY_DIR}/spule_link_info.txt"
+  "LIB_DIR=${CMAKE_BINARY_DIR}\n"
+  "ROCM_LIB_DIR=${SPULE_ROCM_LIB_DIR}\n"
+  "HAVE_HIP=1\n"
+  "HAVE_RDMA=${SPULE_HAVE_RDMA}\n"
+  "IBVERBS_LIB_DIR=${SPULE_IBVERBS_LIB_DIR}\n"
+)

@@ -1,0 +1,13 @@
+[package]
+name = "spule-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "spule"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+spule-ffi = { path = "../spule-ffi" }

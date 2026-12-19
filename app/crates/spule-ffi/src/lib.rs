@@ -1,0 +1,528 @@
+// Copyright 2026 spule-dev
+// SPDX-License-Identifier: Apache-2.0
+
+use std::ffi::{c_char, CStr, CString};
+use std::fmt;
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+pub const SPULE_API_VERSION_MAJOR: u32 = 0;
+pub const SPULE_API_VERSION_MINOR: u32 = 1;
+pub const SPULE_API_VERSION_PATCH: u32 = 0;
+pub const SPULE_API_VERSION: u32 =
+    (SPULE_API_VERSION_MAJOR << 16) | (SPULE_API_VERSION_MINOR << 8) | SPULE_API_VERSION_PATCH;
+
+pub const SPULE_HIP_SELFTEST_MAGIC: u32 = 0x5350_554C;
+
+#[repr(i32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Ok = 0,
+    InvalidArg = -1,
+    Io = -2,
+    UnsupportedModel = -3,
+    OutOfMemory = -4,
+    Hip = -5,
+    Rdma = -6,
+    Cancelled = -7,
+    ContextFull = -8,
+    NotImplemented = -9,
+    Internal = -10,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        unsafe {
+            let ptr = spule_status_str(self);
+            if ptr.is_null() {
+                "unknown status"
+            } else {
+                CStr::from_ptr(ptr).to_str().unwrap_or("unknown status")
+            }
+        }
+    }
+
+    pub fn into_result(self) -> Result<(), Status> {
+        if self == Status::Ok {
+            Ok(())
+        } else {
+            Err(self)
+        }
+    }
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::error::Error for Status {}
+
+#[repr(C)]
+pub struct SpuleEngine {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct SpuleSession {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SpuleDeviceInfo {
+    pub device_count: u32,
+    pub active_device: i32,
+    pub device_name: [c_char; 128],
+    pub gcn_arch_name: [c_char; 64],
+    pub total_memory_bytes: u64,
+    pub free_memory_bytes: u64,
+    pub compute_units: u32,
+    pub warp_size: u32,
+    pub has_hip: u8,
+    pub has_rdma: u8,
+    pub reserved: [u8; 6],
+}
+
+impl Default for SpuleDeviceInfo {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SpuleEngineConfig {
+    pub struct_size: u32,
+    pub api_version: u32,
+    pub model_path: *const c_char,
+    pub max_context: u32,
+    pub rank: u32,
+    pub world_size: u32,
+    pub rdma_peer: *const c_char,
+    pub rdma_rails: u32,
+    pub kv_fp8: u8,
+    pub enable_mtp: u8,
+    pub enable_vision: u8,
+    pub reserved_flags: u8,
+    pub mtp_drafts: u32,
+    pub reserved: [u32; 4],
+}
+
+impl Default for SpuleEngineConfig {
+    fn default() -> Self {
+        let mut cfg = unsafe { std::mem::zeroed::<Self>() };
+        unsafe { spule_engine_config_init(&mut cfg) };
+        cfg
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SpuleEngineInfo {
+    pub struct_size: u32,
+    pub api_version: u32,
+    pub model_name: [c_char; 128],
+    pub model_type: [c_char; 64],
+    pub vocab_size: u32,
+    pub max_context: u32,
+    pub rank: u32,
+    pub world_size: u32,
+    pub weight_bytes: u64,
+    pub pool_bytes: u64,
+    pub has_mtp: u8,
+    pub has_vision: u8,
+    pub kv_fp8: u8,
+    pub has_rdma: u8,
+    pub reserved: [u32; 4],
+}
+
+impl Default for SpuleEngineInfo {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SpuleSamplingParams {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub min_p: f32,
+    pub repeat_penalty: f32,
+    pub repeat_last_n: u32,
+    pub seed: u64,
+    pub reserved: [u32; 4],
+}
+
+impl Default for SpuleSamplingParams {
+    fn default() -> Self {
+        let mut params = unsafe { std::mem::zeroed::<Self>() };
+        unsafe { spule_sampling_params_init(&mut params) };
+        params
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SpuleDecodeStats {
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub cached_tokens: u32,
+    pub mtp_drafts_proposed: u32,
+    pub mtp_drafts_accepted: u32,
+    pub reserved: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SpuleImageInput {
+    pub rgb_bytes: *const u8,
+    pub width: u32,
+    pub height: u32,
+    pub token_offset: u32,
+}
+
+extern "C" {
+    pub fn spule_api_version() -> u32;
+    pub fn spule_status_str(status: Status) -> *const c_char;
+    pub fn spule_probe_device(out: *mut SpuleDeviceInfo) -> Status;
+    pub fn spule_hip_selftest(out_magic: *mut u32) -> Status;
+
+    pub fn spule_engine_config_init(cfg: *mut SpuleEngineConfig);
+    pub fn spule_sampling_params_init(params: *mut SpuleSamplingParams);
+
+    pub fn spule_open(cfg: *const SpuleEngineConfig, out: *mut *mut SpuleEngine) -> Status;
+    pub fn spule_info(engine: *const SpuleEngine, out: *mut SpuleEngineInfo) -> Status;
+    pub fn spule_close(engine: *mut SpuleEngine);
+
+    pub fn spule_session_create(
+        engine: *mut SpuleEngine,
+        out: *mut *mut SpuleSession,
+    ) -> Status;
+    pub fn spule_session_fork(
+        engine: *mut SpuleEngine,
+        src: *const SpuleSession,
+        out: *mut *mut SpuleSession,
+    ) -> Status;
+    pub fn spule_session_reset(session: *mut SpuleSession) -> Status;
+    pub fn spule_session_destroy(session: *mut SpuleSession);
+
+    pub fn spule_prefill(
+        session: *mut SpuleSession,
+        tokens: *const u32,
+        n_tokens: usize,
+        cancel: *mut u8,
+        stats: *mut SpuleDecodeStats,
+    ) -> Status;
+    pub fn spule_prefill_multimodal(
+        session: *mut SpuleSession,
+        tokens: *const u32,
+        n_tokens: usize,
+        images: *const SpuleImageInput,
+        n_images: usize,
+        cancel: *mut u8,
+        stats: *mut SpuleDecodeStats,
+    ) -> Status;
+    pub fn spule_decode_step(
+        session: *mut SpuleSession,
+        params: *const SpuleSamplingParams,
+        out_tokens: *mut u32,
+        max_out: u32,
+        n_out: *mut u32,
+        cancel: *mut u8,
+        stats: *mut SpuleDecodeStats,
+    ) -> Status;
+}
+
+fn c_buf_to_string(buf: &[c_char]) -> String {
+    let bytes: Vec<u8> = buf
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceInfo {
+    pub device_count: u32,
+    pub active_device: i32,
+    pub device_name: String,
+    pub gcn_arch_name: String,
+    pub total_memory_bytes: u64,
+    pub free_memory_bytes: u64,
+    pub compute_units: u32,
+    pub warp_size: u32,
+    pub has_hip: bool,
+    pub has_rdma: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub model_path: String,
+    pub max_context: u32,
+    pub rank: u32,
+    pub world_size: u32,
+    pub rdma_peer: Option<String>,
+    pub rdma_rails: u32,
+    pub kv_fp8: bool,
+    pub enable_mtp: bool,
+    pub enable_vision: bool,
+    pub mtp_drafts: u32,
+}
+
+impl EngineConfig {
+    pub fn new(model_path: impl Into<String>) -> Self {
+        Self {
+            model_path: model_path.into(),
+            max_context: 4096,
+            rank: 0,
+            world_size: 1,
+            rdma_peer: None,
+            rdma_rails: 0,
+            kv_fp8: true,
+            enable_mtp: false,
+            enable_vision: false,
+            mtp_drafts: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineInfo {
+    pub model_name: String,
+    pub model_type: String,
+    pub vocab_size: u32,
+    pub max_context: u32,
+    pub rank: u32,
+    pub world_size: u32,
+    pub weight_bytes: u64,
+    pub pool_bytes: u64,
+    pub has_mtp: bool,
+    pub has_vision: bool,
+    pub kv_fp8: bool,
+    pub has_rdma: bool,
+}
+
+pub fn api_version() -> u32 {
+    unsafe { spule_api_version() }
+}
+
+pub fn probe_device() -> Result<DeviceInfo, Status> {
+    let mut raw = SpuleDeviceInfo::default();
+    unsafe { spule_probe_device(&mut raw) }.into_result()?;
+    Ok(DeviceInfo {
+        device_count: raw.device_count,
+        active_device: raw.active_device,
+        device_name: c_buf_to_string(&raw.device_name),
+        gcn_arch_name: c_buf_to_string(&raw.gcn_arch_name),
+        total_memory_bytes: raw.total_memory_bytes,
+        free_memory_bytes: raw.free_memory_bytes,
+        compute_units: raw.compute_units,
+        warp_size: raw.warp_size,
+        has_hip: raw.has_hip != 0,
+        has_rdma: raw.has_rdma != 0,
+    })
+}
+
+pub fn hip_selftest() -> Result<u32, Status> {
+    let mut magic = 0u32;
+    unsafe { spule_hip_selftest(&mut magic) }.into_result()?;
+    Ok(magic)
+}
+
+pub struct Engine {
+    ptr: NonNull<SpuleEngine>,
+}
+
+unsafe impl Send for Engine {}
+
+impl Engine {
+    pub fn open(cfg: &EngineConfig) -> Result<Self, Status> {
+        let model_c = CString::new(cfg.model_path.as_str()).map_err(|_| Status::InvalidArg)?;
+        let peer_c = match &cfg.rdma_peer {
+            Some(peer) => Some(CString::new(peer.as_str()).map_err(|_| Status::InvalidArg)?),
+            None => None,
+        };
+
+        let mut raw = SpuleEngineConfig::default();
+        raw.model_path = model_c.as_ptr();
+        raw.max_context = cfg.max_context;
+        raw.rank = cfg.rank;
+        raw.world_size = cfg.world_size;
+        raw.rdma_peer = peer_c.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        raw.rdma_rails = cfg.rdma_rails;
+        raw.kv_fp8 = u8::from(cfg.kv_fp8);
+        raw.enable_mtp = u8::from(cfg.enable_mtp);
+        raw.enable_vision = u8::from(cfg.enable_vision);
+        raw.mtp_drafts = cfg.mtp_drafts;
+
+        let mut out: *mut SpuleEngine = ptr::null_mut();
+        unsafe { spule_open(&raw, &mut out) }.into_result()?;
+        let ptr = NonNull::new(out).ok_or(Status::Internal)?;
+        Ok(Self { ptr })
+    }
+
+    pub fn info(&self) -> Result<EngineInfo, Status> {
+        let mut raw = SpuleEngineInfo::default();
+        unsafe { spule_info(self.ptr.as_ptr(), &mut raw) }.into_result()?;
+        Ok(EngineInfo {
+            model_name: c_buf_to_string(&raw.model_name),
+            model_type: c_buf_to_string(&raw.model_type),
+            vocab_size: raw.vocab_size,
+            max_context: raw.max_context,
+            rank: raw.rank,
+            world_size: raw.world_size,
+            weight_bytes: raw.weight_bytes,
+            pool_bytes: raw.pool_bytes,
+            has_mtp: raw.has_mtp != 0,
+            has_vision: raw.has_vision != 0,
+            kv_fp8: raw.kv_fp8 != 0,
+            has_rdma: raw.has_rdma != 0,
+        })
+    }
+
+    pub fn create_session(&mut self) -> Result<Session, Status> {
+        let mut out: *mut SpuleSession = ptr::null_mut();
+        unsafe { spule_session_create(self.ptr.as_ptr(), &mut out) }.into_result()?;
+        let ptr = NonNull::new(out).ok_or(Status::Internal)?;
+        Ok(Session { ptr })
+    }
+
+    pub fn fork_session(&mut self, src: &Session) -> Result<Session, Status> {
+        let mut out: *mut SpuleSession = ptr::null_mut();
+        unsafe { spule_session_fork(self.ptr.as_ptr(), src.ptr.as_ptr(), &mut out) }
+            .into_result()?;
+        let ptr = NonNull::new(out).ok_or(Status::Internal)?;
+        Ok(Session { ptr })
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        unsafe { spule_close(self.ptr.as_ptr()) };
+    }
+}
+
+pub struct Session {
+    ptr: NonNull<SpuleSession>,
+}
+
+unsafe impl Send for Session {}
+
+impl Session {
+    pub fn reset(&mut self) -> Result<(), Status> {
+        unsafe { spule_session_reset(self.ptr.as_ptr()) }.into_result()
+    }
+
+    pub fn prefill(
+        &mut self,
+        tokens: &[u32],
+        cancel: Option<&AtomicU8>,
+    ) -> Result<SpuleDecodeStats, Status> {
+        let mut stats = SpuleDecodeStats::default();
+        let cancel_ptr = cancel.map_or(ptr::null_mut(), |c| c.as_ptr());
+        let st = unsafe {
+            spule_prefill(
+                self.ptr.as_ptr(),
+                tokens.as_ptr(),
+                tokens.len(),
+                cancel_ptr,
+                &mut stats,
+            )
+        };
+        st.into_result()?;
+        Ok(stats)
+    }
+
+    pub fn decode_step(
+        &mut self,
+        params: &SpuleSamplingParams,
+        out_tokens: &mut [u32],
+        cancel: Option<&AtomicU8>,
+    ) -> Result<(u32, SpuleDecodeStats), Status> {
+        let mut n_out = 0u32;
+        let mut stats = SpuleDecodeStats::default();
+        let cancel_ptr = cancel.map_or(ptr::null_mut(), |c| c.as_ptr());
+        let st = unsafe {
+            spule_decode_step(
+                self.ptr.as_ptr(),
+                params,
+                out_tokens.as_mut_ptr(),
+                out_tokens.len() as u32,
+                &mut n_out,
+                cancel_ptr,
+                &mut stats,
+            )
+        };
+        st.into_result()?;
+        let _ = Ordering::Relaxed;
+        Ok((n_out, stats))
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        unsafe { spule_session_destroy(self.ptr.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abi_version_and_struct_sizes_match() {
+        assert_eq!(api_version(), SPULE_API_VERSION);
+        let cfg = SpuleEngineConfig::default();
+        assert_eq!(cfg.struct_size as usize, std::mem::size_of::<SpuleEngineConfig>());
+        assert_eq!(cfg.api_version, SPULE_API_VERSION);
+        assert_eq!(std::mem::size_of::<SpuleDeviceInfo>(), 232);
+        assert_eq!(std::mem::size_of::<SpuleEngineConfig>(), 72);
+        assert_eq!(std::mem::size_of::<SpuleEngineInfo>(), 256);
+        assert_eq!(std::mem::size_of::<SpuleSamplingParams>(), 48);
+        assert_eq!(std::mem::size_of::<SpuleDecodeStats>(), 40);
+        assert_eq!(std::mem::size_of::<SpuleImageInput>(), 24);
+    }
+
+    #[test]
+    fn device_probe_and_stub_lifecycle() {
+        let dev = probe_device().expect("spule_probe_device");
+        assert!(dev.has_hip);
+
+        let mut cfg = EngineConfig::new("stub://m0");
+        cfg.max_context = 8192;
+        let mut engine = Engine::open(&cfg).expect("open stub://m0");
+        let info = engine.info().expect("engine info");
+        assert_eq!(info.model_name, "spule-m0-stub");
+        assert_eq!(info.model_type, "stub");
+        assert_eq!(info.vocab_size, 262_144);
+        assert_eq!(info.max_context, 8192);
+        assert_eq!(info.world_size, 1);
+
+        let mut s1 = engine.create_session().expect("create session");
+        let mut s2 = engine.fork_session(&s1).expect("fork session");
+        s2.reset().expect("reset session");
+
+        let cancel = AtomicU8::new(1);
+        assert_eq!(s1.prefill(&[1, 2], Some(&cancel)), Err(Status::Cancelled));
+        cancel.store(0, Ordering::Relaxed);
+        assert_eq!(s1.prefill(&[1, 2], Some(&cancel)), Err(Status::NotImplemented));
+
+        let params = SpuleSamplingParams::default();
+        let mut out = [0u32; 4];
+        cancel.store(1, Ordering::Relaxed);
+        assert_eq!(
+            s1.decode_step(&params, &mut out, Some(&cancel)),
+            Err(Status::Cancelled)
+        );
+        cancel.store(0, Ordering::Relaxed);
+        assert_eq!(
+            s1.decode_step(&params, &mut out, Some(&cancel)),
+            Err(Status::NotImplemented)
+        );
+    }
+}

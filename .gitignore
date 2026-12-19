@@ -1,0 +1,12 @@
+build/
+build-*/
+app/target/
+target/
+CMakeUserPresets.json
+compile_commands.json
+.cache/
+*.safetensors
+*.gguf
+*.bin
+*.swp
+.DS_Store

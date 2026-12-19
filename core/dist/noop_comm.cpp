@@ -1,0 +1,58 @@
+// Copyright 2026 spule-dev
+// SPDX-License-Identifier: Apache-2.0
+
+#include "dist/comm.hpp"
+
+#include <cstring>
+
+namespace spule::dist {
+
+namespace {
+
+class NoOpComm final : public Comm {
+public:
+    uint32_t rank() const noexcept override { return 0; }
+    uint32_t world_size() const noexcept override { return 1; }
+    const char* backend_name() const noexcept override { return "noop"; }
+
+    SpuleStatus all_reduce_bf16(void* buf, size_t n_elems, void* /*stream*/) override {
+        if (n_elems > 0 && buf == nullptr) {
+            return SPULE_ERR_INVALID_ARG;
+        }
+        return SPULE_OK;
+    }
+
+    SpuleStatus all_reduce_fp32(float* buf, size_t n_elems, void* /*stream*/) override {
+        if (n_elems > 0 && buf == nullptr) {
+            return SPULE_ERR_INVALID_ARG;
+        }
+        return SPULE_OK;
+    }
+
+    SpuleStatus all_gather(
+        const void* send_buf,
+        void* recv_buf,
+        size_t bytes_per_rank,
+        void* /*stream*/) override {
+        if (bytes_per_rank == 0) {
+            return SPULE_OK;
+        }
+        if (send_buf == nullptr || recv_buf == nullptr) {
+            return SPULE_ERR_INVALID_ARG;
+        }
+        if (send_buf != recv_buf) {
+            std::memcpy(recv_buf, send_buf, bytes_per_rank);
+        }
+        return SPULE_OK;
+    }
+
+    SpuleStatus barrier() override { return SPULE_OK; }
+};
+
+}  // namespace
+
+std::unique_ptr<Comm> make_noop_comm() {
+    return std::make_unique<NoOpComm>();
+}
+
+}  // namespace spule::dist
