@@ -1387,6 +1387,167 @@ bool test_review_regressions() {
         std::printf("  reg_batched_argmax_confidence (n_verify=4, vocab=8192): ok\n");
     }
 
+    // (9) M3.6.2 fused add_rmsnorm & mtp_post_attn_norms (vec4 + scalar + aliases + overlap rejection)
+    {
+        const float eps = 1e-5f;
+        auto cpu_rms = [&](const std::vector<float>& v, const std::vector<float>& w, int d) {
+            std::vector<float> o(v.size());
+            const int nt = static_cast<int>(v.size()) / d;
+            for (int t = 0; t < nt; ++t) {
+                double ss = 0.0;
+                for (int i = 0; i < d; ++i) {
+                    const double x = v[static_cast<size_t>(t) * d + i];
+                    ss += x * x;
+                }
+                const double inv = 1.0 / std::sqrt(ss / d + eps);
+                for (int i = 0; i < d; ++i) {
+                    o[static_cast<size_t>(t) * d + i] =
+                        static_cast<float>(v[static_cast<size_t>(t) * d + i] * inv * w[i]);
+                }
+            }
+            return o;
+        };
+
+        auto check_add_rms = [&](int nt, int d, bool unaligned, int alias_mode) {
+            // alias_mode: 0=oop, 1=out_sum==a, 2=out_sum==b, 3=out_norm==a(no sum), 4=out_norm==b(no sum)
+            const size_t n = static_cast<size_t>(nt) * d;
+            const size_t pad = unaligned ? 1u : 0u;
+            std::vector<float> ha(n), hb(n), hw(d), hsum(n);
+            for (size_t i = 0; i < n; ++i) {
+                ha[i] = rand_f32(rng, -2.0f, 2.0f);
+                hb[i] = rand_f32(rng, -2.0f, 2.0f);
+                hsum[i] = ha[i] + hb[i];
+            }
+            for (int i = 0; i < d; ++i) hw[i] = rand_f32(rng, 0.5f, 1.5f);
+            const auto ref_f = cpu_rms(hsum, hw, d);
+
+            std::vector<float> hap(n + pad, 0.0f), hbp(n + pad, 0.0f), hwp(d + pad, 0.0f);
+            std::copy(ha.begin(), ha.end(), hap.begin() + pad);
+            std::copy(hb.begin(), hb.end(), hbp.begin() + pad);
+            std::copy(hw.begin(), hw.end(), hwp.begin() + pad);
+
+            DevBuf<float> da, db, dw, dsum, dnorm;
+            CHECK(da.upload(hap) && db.upload(hbp) && dw.upload(hwp));
+            CHECK(dsum.alloc(n + pad) && dnorm.alloc(n + pad));
+
+            float* p_sum = dsum.ptr + pad;
+            float* p_norm = dnorm.ptr + pad;
+            if (alias_mode == 1) p_sum = da.ptr + pad;
+            else if (alias_mode == 2) p_sum = db.ptr + pad;
+            else if (alias_mode == 3) { p_sum = nullptr; p_norm = da.ptr + pad; }
+            else if (alias_mode == 4) { p_sum = nullptr; p_norm = db.ptr + pad; }
+
+            CHECK(launch_add_rmsnorm(da.ptr + pad, db.ptr + pad, dw.ptr + pad,
+                                     p_sum, p_norm, nt, d, eps, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+
+            std::vector<float> dl_n;
+            CHECK(((alias_mode == 3) ? da : ((alias_mode == 4) ? db : dnorm)).download(dl_n));
+            std::vector<float> got_n(dl_n.begin() + pad, dl_n.end());
+            CHECK(compare_vec(got_n, ref_f).max_abs < 1e-5);
+            if (p_sum != nullptr) {
+                std::vector<float> dl_s;
+                CHECK(((alias_mode == 1) ? da : ((alias_mode == 2) ? db : dsum)).download(dl_s));
+                std::vector<float> got_s(dl_s.begin() + pad, dl_s.end());
+                CHECK(compare_vec(got_s, hsum).max_abs == 0.0);
+            }
+            return true;
+        };
+
+        auto check_post_attn = [&](int d, bool unaligned, bool res_eq_upd) {
+            const size_t pad = unaligned ? 1u : 0u;
+            std::vector<float> hx(d), hu(d), hwf(d), hws(d), hsum(d);
+            for (int i = 0; i < d; ++i) {
+                hx[i] = rand_f32(rng, -2.0f, 2.0f);
+                hu[i] = rand_f32(rng, -2.0f, 2.0f);
+                hwf[i] = rand_f32(rng, 0.5f, 1.5f);
+                hws[i] = rand_f32(rng, 0.5f, 1.5f);
+                hsum[i] = hx[i] + hu[i];
+            }
+            const auto ref_f = cpu_rms(hsum, hwf, d);
+            const auto ref_s = cpu_rms(hx, hws, d);
+
+            std::vector<float> hxp(d + pad, 0.0f), hup(d + pad, 0.0f), hwfp(d + pad, 0.0f), hwsp(d + pad, 0.0f);
+            std::copy(hx.begin(), hx.end(), hxp.begin() + pad);
+            std::copy(hu.begin(), hu.end(), hup.begin() + pad);
+            std::copy(hwf.begin(), hwf.end(), hwfp.begin() + pad);
+            std::copy(hws.begin(), hws.end(), hwsp.begin() + pad);
+
+            DevBuf<float> dx, du, dwf, dws, dor, dof, dos;
+            CHECK(dx.upload(hxp) && du.upload(hup) && dwf.upload(hwfp) && dws.upload(hwsp));
+            CHECK(dor.alloc(d + pad) && dof.alloc(d + pad) && dos.alloc(d + pad));
+
+            float* p_res = res_eq_upd ? (du.ptr + pad) : (dor.ptr + pad);
+            CHECK(launch_mtp_post_attn_norms(dx.ptr + pad, du.ptr + pad, dwf.ptr + pad, dws.ptr + pad,
+                                             p_res, dof.ptr + pad, dos.ptr + pad, d, eps, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+
+            std::vector<float> dl_r, dl_f, dl_s;
+            CHECK((res_eq_upd ? du : dor).download(dl_r) && dof.download(dl_f) && dos.download(dl_s));
+            CHECK(compare_vec(std::vector<float>(dl_r.begin() + pad, dl_r.end()), hsum).max_abs == 0.0);
+            CHECK(compare_vec(std::vector<float>(dl_f.begin() + pad, dl_f.end()), ref_f).max_abs < 1e-5);
+            CHECK(compare_vec(std::vector<float>(dl_s.begin() + pad, dl_s.end()), ref_s).max_abs < 1e-5);
+            return true;
+        };
+
+        // add_rmsnorm: vec4, n_tokens=4, scalar (ptr+1, d=3075, d=5120), exact in-place aliases
+        CHECK(check_add_rms(1, 3072, false, 0));
+        CHECK(check_add_rms(4, 3072, false, 0));
+        CHECK(check_add_rms(1, 3072, true, 0));
+        CHECK(check_add_rms(1, 3075, false, 0));
+        CHECK(check_add_rms(4, 3075, false, 0));
+        CHECK(check_add_rms(1, 5120, false, 0));
+        for (int am = 1; am <= 4; ++am) {
+            CHECK(check_add_rms(1, 3072, false, am));
+            CHECK(check_add_rms(1, 3072, true, am));
+        }
+        CHECK(check_add_rms(4, 3072, false, 1));
+
+        // mtp_post_attn_norms: vec4, scalar (ptr+1, d=3075, d=5120), allowed out_res == upd
+        CHECK(check_post_attn(3072, false, false));
+        CHECK(check_post_attn(3072, true, false));
+        CHECK(check_post_attn(3075, false, false));
+        CHECK(check_post_attn(5120, false, false));
+        CHECK(check_post_attn(3072, false, true));
+        CHECK(check_post_attn(3072, true, true));
+
+        // Null guards & overlap rejections
+        const int d = 3072;
+        DevBuf<float> da, db, dwf, dws, dor, dof, dos;
+        CHECK(da.alloc(d + 1) && db.alloc(d + 1) && dwf.alloc(d + 1) && dws.alloc(d + 1));
+        CHECK(dor.alloc(d + 1) && dof.alloc(d + 1) && dos.alloc(d + 1));
+        CHECK(launch_add_rmsnorm(da.ptr, db.ptr, dwf.ptr, nullptr, dof.ptr, 1, d, eps, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+
+        CHECK(!launch_add_rmsnorm(nullptr, db.ptr, dwf.ptr, dor.ptr, dof.ptr, 1, d, eps, nullptr));
+        CHECK(!launch_add_rmsnorm(da.ptr, db.ptr, dwf.ptr, dor.ptr, dor.ptr, 1, d, eps, nullptr));
+        CHECK(!launch_add_rmsnorm(da.ptr, db.ptr, dwf.ptr, da.ptr + 1, dof.ptr, 1, d, eps, nullptr));
+        CHECK(!launch_add_rmsnorm(da.ptr, db.ptr, dwf.ptr, dor.ptr, dwf.ptr, 1, d, eps, nullptr));
+        CHECK(!launch_add_rmsnorm(da.ptr, db.ptr, dwf.ptr, dwf.ptr, dof.ptr, 1, d, eps, nullptr));
+
+        CHECK(!launch_mtp_post_attn_norms(da.ptr, nullptr, dwf.ptr, dws.ptr,
+                                          dor.ptr, dof.ptr, dos.ptr, d, eps, nullptr));
+        CHECK(!launch_mtp_post_attn_norms(da.ptr, db.ptr, dwf.ptr, dws.ptr,
+                                          da.ptr, dof.ptr, dos.ptr, d, eps, nullptr));
+        CHECK(!launch_mtp_post_attn_norms(da.ptr, db.ptr, dwf.ptr, dws.ptr,
+                                          dor.ptr, da.ptr, dos.ptr, d, eps, nullptr));
+        CHECK(!launch_mtp_post_attn_norms(da.ptr, db.ptr, dwf.ptr, dws.ptr,
+                                          dor.ptr, dof.ptr, da.ptr, d, eps, nullptr));
+        CHECK(!launch_mtp_post_attn_norms(da.ptr, db.ptr, dwf.ptr, dws.ptr,
+                                          dor.ptr, dor.ptr, dos.ptr, d, eps, nullptr));
+        CHECK(!launch_mtp_post_attn_norms(da.ptr, db.ptr, dwf.ptr, dws.ptr,
+                                          dor.ptr, dof.ptr, dor.ptr, d, eps, nullptr));
+        CHECK(!launch_mtp_post_attn_norms(da.ptr, db.ptr, dwf.ptr, dws.ptr,
+                                          dor.ptr, dof.ptr, dof.ptr, d, eps, nullptr));
+        CHECK(!launch_mtp_post_attn_norms(da.ptr, db.ptr, dwf.ptr, dws.ptr,
+                                          da.ptr + 1, dof.ptr, dos.ptr, d, eps, nullptr));
+        CHECK(!launch_mtp_post_attn_norms(da.ptr, db.ptr, dwf.ptr, dws.ptr,
+                                          dor.ptr, db.ptr, dos.ptr, d, eps, nullptr));
+        CHECK(!launch_mtp_post_attn_norms(da.ptr, db.ptr, dwf.ptr, dws.ptr,
+                                          dor.ptr, dof.ptr, db.ptr, d, eps, nullptr));
+        std::printf("  reg_mtp_fused_norms (vec4/scalar/nt4/d3075/d5120/aliases/overlaps/null): ok\n");
+    }
+
     return true;
 }
 

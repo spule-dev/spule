@@ -125,6 +125,7 @@ add_library(spule_core STATIC
   core/kernels/common_ops.hip
   core/kernels/exl3_embed.hip
   core/kernels/exl3_moe.hip
+  core/kernels/exl3_q1s_head.hip
   core/kernels/gdp.hip
   core/kernels/mqa_indexer.hip
   core/loader/json_lite.cpp

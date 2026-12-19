@@ -1,3 +1,4 @@
+// Modified by spule-dev (2026): added get_device_weights() internal accessor.
 #include "strix_trellis.h"
 #include "backend.hpp"
 #include "gemv_fused_both.hpp"
@@ -33,7 +34,7 @@ struct strix_linear_plan_impl {
     hipStream_t stream;
     int rows;
     bool prefer_wmma;
-    uint32_t* counters = nullptr;  // one-launch R1 completion counters (owned by the weights), zero between launches
+    uint32_t* counters = nullptr;  // one-launch R1..R4 completion counters (owned by the weights), zero between launches
 };
 
 namespace {
@@ -606,6 +607,14 @@ strix_status strix_grouped_moe(strix_context c, const strix_grouped_moe_desc* d,
     return STRIX_SUCCESS;
 }
 } // extern "C"
+
+namespace strix_trellis {
+bool get_device_weights(strix_weights w, DeviceWeights& out) {
+    if (!w) return false;
+    out = w->device;
+    return true;
+}
+}
 
 #include "tp_api.inc"
 #include "tp_split_api.inc"

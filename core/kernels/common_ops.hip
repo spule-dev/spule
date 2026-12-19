@@ -1129,6 +1129,182 @@ bool ptr_aligned_16(const void* p) {
     return p != nullptr && (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
 }
 
+bool ranges_overlap(const void* p1, std::size_t n1, const void* p2, std::size_t n2) {
+    if (!p1 || !p2 || n1 == 0u || n2 == 0u) return false;
+    const auto a1 = reinterpret_cast<std::uintptr_t>(p1);
+    const auto a2 = reinterpret_cast<std::uintptr_t>(p2);
+    return a1 <= a2 ? (a2 - a1) < n1 : (a1 - a2) < n2;
+}
+
+__global__ void add_rmsnorm_vec4_kernel(const float* a,
+                                        const float* b,
+                                        const float* __restrict__ w,
+                                        float* out_sum,
+                                        float* out_norm,
+                                        int d,
+                                        float eps) {
+    __shared__ float s_wave[8];
+    const int tok = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int d4 = d >> 2;
+    const auto* a4 = reinterpret_cast<const float4*>(a + static_cast<std::size_t>(tok) * d);
+    const auto* b4 = reinterpret_cast<const float4*>(b + static_cast<std::size_t>(tok) * d);
+    const auto* w4 = reinterpret_cast<const float4*>(w);
+    auto* os4 = out_sum ? reinterpret_cast<float4*>(out_sum + static_cast<std::size_t>(tok) * d) : nullptr;
+    auto* on4 = reinterpret_cast<float4*>(out_norm + static_cast<std::size_t>(tok) * d);
+
+    float4 cache[4];
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i4 = tid + k * 256;
+        if (i4 < d4) {
+            const float4 av = a4[i4];
+            const float4 bv = b4[i4];
+            const float4 s = make_float4(av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w);
+            cache[k] = s;
+            if (os4) os4[i4] = s;
+            ss = fmaf(s.x, s.x, ss);
+            ss = fmaf(s.y, s.y, ss);
+            ss = fmaf(s.z, s.z, ss);
+            ss = fmaf(s.w, s.w, ss);
+        }
+    }
+    const float total_ss = block_sum_256(ss, s_wave);
+    const float inv = rsqrtf(total_ss / static_cast<float>(d) + eps);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i4 = tid + k * 256;
+        if (i4 < d4) {
+            const float4 s = cache[k];
+            const float4 wv = w4[i4];
+            on4[i4] = make_float4(s.x * inv * wv.x, s.y * inv * wv.y,
+                                  s.z * inv * wv.z, s.w * inv * wv.w);
+        }
+    }
+}
+
+__global__ void add_rmsnorm_kernel(const float* a,
+                                   const float* b,
+                                   const float* __restrict__ w,
+                                   float* out_sum,
+                                   float* out_norm,
+                                   int d,
+                                   float eps) {
+    __shared__ float s_wave[8];
+    const int tok = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const float* ar = a + static_cast<std::size_t>(tok) * d;
+    const float* br = b + static_cast<std::size_t>(tok) * d;
+    float* osr = out_sum ? (out_sum + static_cast<std::size_t>(tok) * d) : nullptr;
+    float* onr = out_norm + static_cast<std::size_t>(tok) * d;
+
+    float ss = 0.0f;
+    for (int i = tid; i < d; i += 256) {
+        const float s = ar[i] + br[i];
+        if (osr) osr[i] = s;
+        ss = fmaf(s, s, ss);
+    }
+    const float total_ss = block_sum_256(ss, s_wave);
+    const float inv = rsqrtf(total_ss / static_cast<float>(d) + eps);
+    for (int i = tid; i < d; i += 256) {
+        const float s = osr ? osr[i] : (ar[i] + br[i]);
+        onr[i] = s * inv * w[i];
+    }
+}
+
+__global__ void mtp_post_attn_norms_vec4_kernel(const float* x,
+                                                const float* upd,
+                                                const float* __restrict__ ffn_w,
+                                                const float* __restrict__ sh_w,
+                                                float* out_res,
+                                                float* out_ffn,
+                                                float* out_sh,
+                                                int d,
+                                                float eps) {
+    __shared__ float s_wave_r[8];
+    __shared__ float s_wave_x[8];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int d4 = d >> 2;
+    const auto* x4 = reinterpret_cast<const float4*>(x);
+    const auto* u4 = reinterpret_cast<const float4*>(upd);
+    const auto* fw4 = reinterpret_cast<const float4*>(ffn_w);
+    const auto* sw4 = reinterpret_cast<const float4*>(sh_w);
+    auto* or4 = reinterpret_cast<float4*>(out_res);
+    auto* of4 = reinterpret_cast<float4*>(out_ffn);
+    auto* os4 = reinterpret_cast<float4*>(out_sh);
+
+    float4 cx[4];
+    float4 cr[4];
+    float ss_r = 0.0f;
+    float ss_x = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i4 = tid + k * 256;
+        if (i4 < d4) {
+            const float4 xv = x4[i4];
+            const float4 uv = u4[i4];
+            const float4 rv = make_float4(xv.x + uv.x, xv.y + uv.y, xv.z + uv.z, xv.w + uv.w);
+            cx[k] = xv;
+            cr[k] = rv;
+            or4[i4] = rv;
+            ss_r = fmaf(rv.x, rv.x, ss_r);
+            ss_r = fmaf(rv.y, rv.y, ss_r);
+            ss_r = fmaf(rv.z, rv.z, ss_r);
+            ss_r = fmaf(rv.w, rv.w, ss_r);
+            ss_x = fmaf(xv.x, xv.x, ss_x);
+            ss_x = fmaf(xv.y, xv.y, ss_x);
+            ss_x = fmaf(xv.z, xv.z, ss_x);
+            ss_x = fmaf(xv.w, xv.w, ss_x);
+        }
+    }
+    const float inv_r = rsqrtf(block_sum_256(ss_r, s_wave_r) / static_cast<float>(d) + eps);
+    const float inv_x = rsqrtf(block_sum_256(ss_x, s_wave_x) / static_cast<float>(d) + eps);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i4 = tid + k * 256;
+        if (i4 < d4) {
+            const float4 rv = cr[k];
+            const float4 xv = cx[k];
+            const float4 fw = fw4[i4];
+            const float4 sw = sw4[i4];
+            of4[i4] = make_float4(rv.x * inv_r * fw.x, rv.y * inv_r * fw.y,
+                                  rv.z * inv_r * fw.z, rv.w * inv_r * fw.w);
+            os4[i4] = make_float4(xv.x * inv_x * sw.x, xv.y * inv_x * sw.y,
+                                  xv.z * inv_x * sw.z, xv.w * inv_x * sw.w);
+        }
+    }
+}
+
+__global__ void mtp_post_attn_norms_kernel(const float* x,
+                                           const float* upd,
+                                           const float* __restrict__ ffn_w,
+                                           const float* __restrict__ sh_w,
+                                           float* out_res,
+                                           float* out_ffn,
+                                           float* out_sh,
+                                           int d,
+                                           float eps) {
+    __shared__ float s_wave_r[8];
+    __shared__ float s_wave_x[8];
+    const int tid = static_cast<int>(threadIdx.x);
+    float ss_r = 0.0f;
+    float ss_x = 0.0f;
+    for (int i = tid; i < d; i += 256) {
+        const float xv = x[i];
+        const float rv = xv + upd[i];
+        out_res[i] = rv;
+        ss_r = fmaf(rv, rv, ss_r);
+        ss_x = fmaf(xv, xv, ss_x);
+    }
+    const float inv_r = rsqrtf(block_sum_256(ss_r, s_wave_r) / static_cast<float>(d) + eps);
+    const float inv_x = rsqrtf(block_sum_256(ss_x, s_wave_x) / static_cast<float>(d) + eps);
+    for (int i = tid; i < d; i += 256) {
+        out_ffn[i] = out_res[i] * inv_r * ffn_w[i];
+        out_sh[i] = x[i] * inv_x * sh_w[i];
+    }
+}
+
 }  // namespace
 
 void compute_hc_params(const float read_logit[3],
@@ -1581,6 +1757,96 @@ bool launch_add_f32(const float* a,
                        b,
                        out,
                        n);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool launch_add_rmsnorm(const float* a,
+                        const float* b,
+                        const float* w,
+                        float* out_sum,
+                        float* out_norm,
+                        int n_tokens,
+                        int d,
+                        float eps,
+                        hipStream_t stream) {
+    if (n_tokens <= 0) return true;
+    if (d <= 0 || !a || !b || !w || !out_norm) return false;
+    const std::size_t span = static_cast<std::size_t>(n_tokens) * static_cast<std::size_t>(d) * sizeof(float);
+    const std::size_t w_span = static_cast<std::size_t>(d) * sizeof(float);
+    if (out_sum) {
+        if (ranges_overlap(out_sum, span, out_norm, span) ||
+            (out_sum != a && ranges_overlap(out_sum, span, a, span)) ||
+            (out_sum != b && ranges_overlap(out_sum, span, b, span)) ||
+            ranges_overlap(out_sum, span, w, w_span)) {
+            return false;
+        }
+    }
+    if ((out_norm != a && ranges_overlap(out_norm, span, a, span)) ||
+        (out_norm != b && ranges_overlap(out_norm, span, b, span)) ||
+        ranges_overlap(out_norm, span, w, w_span)) {
+        return false;
+    }
+    const bool aligned = ptr_aligned_16(a) && ptr_aligned_16(b) && ptr_aligned_16(w) &&
+                         ptr_aligned_16(out_norm) && (!out_sum || ptr_aligned_16(out_sum));
+    if (aligned && (d & 3) == 0 && d <= 4096) {
+        hipLaunchKernelGGL(add_rmsnorm_vec4_kernel,
+                           dim3(n_tokens), dim3(256), 0, stream,
+                           a, b, w, out_sum, out_norm, d, eps);
+    } else {
+        hipLaunchKernelGGL(add_rmsnorm_kernel,
+                           dim3(n_tokens), dim3(256), 0, stream,
+                           a, b, w, out_sum, out_norm, d, eps);
+    }
+    return hipGetLastError() == hipSuccess;
+}
+
+bool launch_mtp_post_attn_norms(const float* x,
+                                const float* upd,
+                                const float* ffn_norm_w,
+                                const float* shortcut_norm_w,
+                                float* out_res,
+                                float* out_ffn,
+                                float* out_shortcut,
+                                int d,
+                                float eps,
+                                hipStream_t stream) {
+    if (d <= 0 || !x || !upd || !ffn_norm_w || !shortcut_norm_w ||
+        !out_res || !out_ffn || !out_shortcut) {
+        return false;
+    }
+    const std::size_t span = static_cast<std::size_t>(d) * sizeof(float);
+    if (ranges_overlap(out_res, span, out_ffn, span) ||
+        ranges_overlap(out_res, span, out_shortcut, span) ||
+        ranges_overlap(out_ffn, span, out_shortcut, span) ||
+        ranges_overlap(out_res, span, x, span) ||
+        ranges_overlap(out_ffn, span, x, span) ||
+        ranges_overlap(out_shortcut, span, x, span) ||
+        ranges_overlap(out_res, span, ffn_norm_w, span) ||
+        ranges_overlap(out_ffn, span, ffn_norm_w, span) ||
+        ranges_overlap(out_shortcut, span, ffn_norm_w, span) ||
+        ranges_overlap(out_res, span, shortcut_norm_w, span) ||
+        ranges_overlap(out_ffn, span, shortcut_norm_w, span) ||
+        ranges_overlap(out_shortcut, span, shortcut_norm_w, span) ||
+        (out_res != upd && ranges_overlap(out_res, span, upd, span)) ||
+        ranges_overlap(out_ffn, span, upd, span) ||
+        ranges_overlap(out_shortcut, span, upd, span)) {
+        return false;
+    }
+    const bool aligned = ptr_aligned_16(x) && ptr_aligned_16(upd) &&
+                         ptr_aligned_16(ffn_norm_w) && ptr_aligned_16(shortcut_norm_w) &&
+                         ptr_aligned_16(out_res) && ptr_aligned_16(out_ffn) &&
+                         ptr_aligned_16(out_shortcut);
+    if (aligned && (d & 3) == 0 && d <= 4096) {
+        hipLaunchKernelGGL(mtp_post_attn_norms_vec4_kernel,
+                           dim3(1), dim3(256), 0, stream,
+                           x, upd, ffn_norm_w, shortcut_norm_w,
+                           out_res, out_ffn, out_shortcut, d, eps);
+    } else {
+        hipLaunchKernelGGL(mtp_post_attn_norms_kernel,
+                           dim3(1), dim3(256), 0, stream,
+                           x, upd, ffn_norm_w, shortcut_norm_w,
+                           out_res, out_ffn, out_shortcut, d, eps);
+    }
     return hipGetLastError() == hipSuccess;
 }
 

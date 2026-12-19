@@ -1296,38 +1296,6 @@ __global__ __launch_bounds__(256) void moe_w2_grouped_split_decode_kernel(
 
 // ---------------- Path B2: 2D Wave-Tiled Grouped WMMA Prefill (BM=32/64/128) ----------------
 
-template <int Bits>
-struct WmmaRawLane {
-    uint32_t a = 0, b = 0, c = 0;
-    __device__ __forceinline__ void load(const uint32_t* data) {
-        constexpr int count = Bits * 8;
-        const int start = ((threadIdx.x & 31) * 8 + 1) * Bits + 256 * Bits - 16;
-        const int index = start / 32 - count;
-        a = data[index < 0 ? index + count : index];
-        b = data[index + 1 >= count ? index + 1 - count : index + 1];
-        c = data[index + 2 >= count ? index + 2 - count : index + 2];
-    }
-};
-
-template <int Bits>
-struct WmmaStream {
-    uint32_t high, low, tail;
-    __device__ __forceinline__ explicit WmmaStream(const WmmaRawLane<Bits>& r) {
-        const int shift = ((((threadIdx.x & 31) * 8 + 1) * Bits + 256 * Bits - 16) & 31);
-        high = (r.a << shift) | (r.b >> (32 - shift));
-        low = (r.b << shift) | (r.c >> (32 - shift));
-        tail = r.c << shift;
-    }
-    template <int J>
-    __device__ __forceinline__ uint32_t state() const {
-        constexpr int offset = J * Bits;
-        if constexpr (offset <= 16) return (high >> (16 - offset)) & 65535u;
-        else if constexpr (offset < 32) return ((high << (offset - 16)) | (low >> (48 - offset))) & 65535u;
-        else if constexpr (offset <= 48) return (low >> (48 - offset)) & 65535u;
-        else return ((low << (offset - 48)) | (tail >> (80 - offset))) & 65535u;
-    }
-};
-
 template <int BM>
 struct MoeWmmaGeom {
     static_assert(BM == 32 || BM == 64 || BM == 128, "unsupported MoeWmmaGeom BM");
@@ -1411,7 +1379,7 @@ __global__ __launch_bounds__(MoeWmmaGeom<BM>::kThreads) void moe_grouped_wmma_ke
     const uint32_t* packed = reinterpret_cast<const uint32_t*>(d_trellis + desc.trellis_byte_offset);
 
     U4 a_reg[G::kAPerThread];
-    WmmaRawLane<Bits> q_reg[G::kQPerWave];
+    typename strix_trellis::packed_decode::SaddrLane<Bits>::Raw q_reg[G::kQPerWave];
 
     auto fetch = [&](int stage) {
         const int k0 = stage * G::KT;
@@ -1433,8 +1401,9 @@ __global__ __launch_bounds__(MoeWmmaGeom<BM>::kThreads) void moe_grouped_wmma_ke
             const int kt = t >> 3;
             const int nt = t & 7;
             if (k0 + kt < tiles_k) {
-                q_reg[i].load(packed + (static_cast<size_t>(k0 + kt) * tiles_n +
-                                        (first_col / 16 + nt)) * (Bits * 8));
+                q_reg[i] = strix_trellis::packed_decode::SaddrLane<Bits>::issue(
+                    packed + (static_cast<size_t>(k0 + kt) * tiles_n +
+                              (first_col / 16 + nt)) * (Bits * 8));
             }
         }
     };
@@ -1456,7 +1425,7 @@ __global__ __launch_bounds__(MoeWmmaGeom<BM>::kThreads) void moe_grouped_wmma_ke
             const int kt = t >> 3;
             const int nt = t & 7;
             if (k0 + kt < tiles_k) {
-                WmmaStream<Bits> s(q_reg[i]);
+                const strix_trellis::packed_decode::SaddrLane<Bits> s(q_reg[i]);
                 const int r0 = 2 * (lane & 3);
                 const int c = lane >> 2;
                 _Float16* base = bs + (nt * 16 + c) * G::STRIDE + kt * 16 + r0;

@@ -12,7 +12,7 @@ Third-party notices and format references:
 - hyukudan/strix-trellis (Apache-2.0)
   https://github.com/hyukudan/strix-trellis
   Core EXL3 trellis runtime (commit a34516b) vendored under core/kernels/trellis/,
-  with local M3/M3.5 dispatch, fusion, and policy extensions for K2..K8 and NemoChonk shapes.
+  with local M3/M3.5/M3.6 dispatch, multi-row (Rows=1..4) fusion, policy, and internal weight-accessor extensions for K2..K8 and NemoChonk shapes.
 
 - hyukudan/strix-halo-engine-lab (Apache-2.0)
   https://github.com/hyukudan/strix-halo-engine-lab

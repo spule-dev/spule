@@ -172,6 +172,9 @@ NemoChonkSession::~NemoChonkSession() {
 
 NemoChonkEngine::~NemoChonkEngine() {
     if (stream_) (void)hipStreamSynchronize(stream_);
+    if (telemetry_level_ > 0 && telem_.steps > 0) {
+        telem_print_and_reset();
+    }
     if (profile_enabled_) {
         prof_flush();
         if (prof_dec_toks_ > 0) {
@@ -195,6 +198,7 @@ NemoChonkEngine::~NemoChonkEngine() {
     for (void* p : owned_weight_allocs_) {
         if (p) (void)hipFree(p);
     }
+    q1s_head_.release();
     embed_.release();
     for (auto& L : layers_) {
         L.moe.w1_bank.release();
@@ -267,6 +271,173 @@ void NemoChonkEngine::prof_print(const char* tag, uint32_t steps, uint32_t toks)
         }
     }
     std::printf("\n");
+}
+
+void NemoChonkEngine::telem_record_verify(
+    const NemoChonkSession* session,
+    uint32_t n_verify,
+    uint32_t draft_calls,
+    uint32_t proposed,
+    uint32_t accepted,
+    uint32_t emitted,
+    double draft_ms,
+    double verify_ms,
+    double post_ms,
+    double wall_ms) {
+    if (telemetry_level_ <= 0) return;
+    if (telem_session_ != nullptr && telem_session_ != session) {
+        telem_print_and_reset();
+    }
+    telem_session_ = session;
+
+    uint64_t step_uniq = 0;
+    uint64_t step_routed_bytes = 0;
+    const uint32_t top_k = cfg_.num_experts_per_tok;
+    const uint32_t E = cfg_.num_routed_experts;
+    if (d_telem_moe_ids_ != nullptr && n_moe_ > 0 && top_k > 0 && E > 0 &&
+        n_verify > 0 && n_verify <= static_cast<uint32_t>(kMaxVerifyTokens)) {
+        const size_t stride = static_cast<size_t>(kMaxVerifyTokens) * top_k;
+        const size_t total_elems = static_cast<size_t>(n_moe_) * stride;
+        if (telem_host_ids_.size() == total_elems && telem_seen_.size() == E &&
+            hipMemcpyAsync(telem_host_ids_.data(), d_telem_moe_ids_,
+                           total_elems * sizeof(int32_t),
+                           hipMemcpyDeviceToHost, stream_) == hipSuccess &&
+            hipStreamSynchronize(stream_) == hipSuccess) {
+            const size_t routes = static_cast<size_t>(n_verify) * top_k;
+            for (uint32_t l = 0; l < n_moe_; ++l) {
+                std::fill(telem_seen_.begin(), telem_seen_.end(), 0u);
+                uint64_t uniq_l = 0;
+                const int32_t* row = telem_host_ids_.data() + static_cast<size_t>(l) * stride;
+                for (size_t r = 0; r < routes; ++r) {
+                    const int32_t e = row[r];
+                    if (e >= 0 && static_cast<uint32_t>(e) < E && !telem_seen_[e]) {
+                        telem_seen_[e] = 1u;
+                        ++uniq_l;
+                    }
+                }
+                step_uniq += uniq_l;
+                if (l < moe_expert_bytes_.size()) {
+                    step_routed_bytes += uniq_l * moe_expert_bytes_[l];
+                }
+            }
+        }
+    }
+
+    const uint64_t draft_lm_bytes =
+        q1s_head_.ready() ? q1s_head_.approx_read_bytes() : lm_head_bytes_;
+    const uint64_t step_draft_bytes =
+        static_cast<uint64_t>(draft_calls) *
+        (mtp_dense_bytes_ + mtp_routed_per_tok_bytes_ + draft_lm_bytes);
+    const uint64_t step_dense_bytes = trunk_dense_bytes_;
+    const uint64_t step_lm_head_bytes = lm_head_bytes_;
+
+    telem_.steps += 1u;
+    telem_.toks += emitted;
+    telem_.draft_calls += draft_calls;
+    telem_.proposed += proposed;
+    telem_.accepted += accepted;
+    telem_.verify_n_sum += n_verify;
+    telem_.uniq_exp_sum += step_uniq;
+    telem_.draft_ms += draft_ms;
+    telem_.verify_ms += verify_ms;
+    telem_.post_ms += post_ms;
+    telem_.wall_ms += wall_ms;
+    telem_.dense_bytes += step_dense_bytes;
+    telem_.routed_bytes += step_routed_bytes;
+    telem_.lm_head_bytes += step_lm_head_bytes;
+    telem_.draft_bytes += step_draft_bytes;
+    if (n_verify <= static_cast<uint32_t>(kMaxVerifyTokens)) {
+        telem_.n_steps[n_verify] += 1u;
+        telem_.n_verify_ms[n_verify] += verify_ms;
+        telem_.n_uniq_exp_sum[n_verify] += step_uniq;
+    }
+
+    if (telemetry_level_ >= 2) {
+        const double step_gb =
+            static_cast<double>(step_dense_bytes + step_routed_bytes + step_lm_head_bytes +
+                                step_draft_bytes) /
+            1e9;
+        const double avg_u = n_moe_ > 0 ? (static_cast<double>(step_uniq) / n_moe_) : 0.0;
+        std::printf(
+            "telemetry[step #%llu]: N=%u dc=%u prop=%u acc=%u emit=%u uniq/l=%.2f "
+            "wall=%.2fms (dr=%.2f ver=%.2f post=%.2f) bytes=%.3fGB\n",
+            static_cast<unsigned long long>(telem_.steps),
+            n_verify, draft_calls, proposed, accepted, emitted, avg_u,
+            wall_ms, draft_ms, verify_ms, post_ms, step_gb);
+    }
+}
+
+void NemoChonkEngine::telem_print_and_reset() {
+    if (telem_.steps == 0) return;
+    const double steps = static_cast<double>(telem_.steps);
+    const double toks = static_cast<double>(telem_.toks);
+    const double tok_per_step = toks / steps;
+    const double avg_dc = static_cast<double>(telem_.draft_calls) / steps;
+    const double acc_pct =
+        telem_.proposed > 0 ? (100.0 * static_cast<double>(telem_.accepted) / telem_.proposed) : 0.0;
+    const double avg_vn = static_cast<double>(telem_.verify_n_sum) / steps;
+    const double avg_uniq_per_layer =
+        n_moe_ > 0 ? (static_cast<double>(telem_.uniq_exp_sum) / (steps * n_moe_)) : 0.0;
+    const double slot_denom = avg_vn * static_cast<double>(cfg_.num_experts_per_tok);
+    const double slot_pct = slot_denom > 0.0 ? (100.0 * avg_uniq_per_layer / slot_denom) : 0.0;
+
+    std::printf(
+        "telemetry[decode steps=%llu toks=%llu tok/step=%.2f]: "
+        "draft_calls=%llu (%.2f/st) proposed=%llu accepted=%llu (%.1f%%) "
+        "avg_verify_n=%.2f avg_uniq_exp=%.2f/layer (%.1f%% of slots) "
+        "wall=%.2fms/st (draft=%.2f verify=%.2f post=%.2f)\n",
+        static_cast<unsigned long long>(telem_.steps),
+        static_cast<unsigned long long>(telem_.toks),
+        tok_per_step,
+        static_cast<unsigned long long>(telem_.draft_calls),
+        avg_dc,
+        static_cast<unsigned long long>(telem_.proposed),
+        static_cast<unsigned long long>(telem_.accepted),
+        acc_pct,
+        avg_vn,
+        avg_uniq_per_layer,
+        slot_pct,
+        telem_.wall_ms / steps,
+        telem_.draft_ms / steps,
+        telem_.verify_ms / steps,
+        telem_.post_ms / steps);
+
+    const uint64_t total_bytes =
+        telem_.dense_bytes + telem_.routed_bytes + telem_.lm_head_bytes + telem_.draft_bytes;
+    const double step_gb = static_cast<double>(total_bytes) / (steps * 1e9);
+    const double gb_per_tok = toks > 0.0 ? (static_cast<double>(total_bytes) / (toks * 1e9)) : 0.0;
+    const double eff_bw = telem_.wall_ms > 0.0 ? (static_cast<double>(total_bytes) / (telem_.wall_ms * 1e6)) : 0.0;
+    const double floor_ms_st = step_gb / 220.0 * 1000.0;
+    const double wall_ms_st = telem_.wall_ms / steps;
+    const double fixed_pct =
+        wall_ms_st > 0.0 ? std::max(0.0, (wall_ms_st - floor_ms_st) / wall_ms_st * 100.0) : 0.0;
+
+    std::printf(
+        "telemetry[bytes]: step=%.3fGB (dense=%.3f routed=%.3f lm_head=%.3f draft=%.3f) "
+        "GB/tok=%.3f eff_bw=%.1fGB/s floor@220=%.2fms/st fixed_overhead=%.1f%%\n",
+        step_gb,
+        static_cast<double>(telem_.dense_bytes) / (steps * 1e9),
+        static_cast<double>(telem_.routed_bytes) / (steps * 1e9),
+        static_cast<double>(telem_.lm_head_bytes) / (steps * 1e9),
+        static_cast<double>(telem_.draft_bytes) / (steps * 1e9),
+        gb_per_tok,
+        eff_bw,
+        floor_ms_st,
+        fixed_pct);
+
+    std::printf("telemetry[by_verify_n]:");
+    for (int n = 1; n <= kMaxVerifyTokens; ++n) {
+        if (telem_.n_steps[n] == 0) continue;
+        const double ns = static_cast<double>(telem_.n_steps[n]);
+        const double ver = telem_.n_verify_ms[n] / ns;
+        const double uniq = n_moe_ > 0 ? (static_cast<double>(telem_.n_uniq_exp_sum[n]) / (ns * n_moe_)) : 0.0;
+        std::printf(" N=%d(st=%llu, ver=%.2fms, uniq=%.2f)",
+                    n, static_cast<unsigned long long>(telem_.n_steps[n]), ver, uniq);
+    }
+    std::printf("\n");
+
+    telem_ = DecodeTelemetry{};
+    telem_session_ = nullptr;
 }
 
 template <typename T>
@@ -364,13 +535,30 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
             prefill_chunk_ = static_cast<uint32_t>(clamped);
         }
     }
+    prefill_chunk_ = std::min<uint32_t>(
+        prefill_chunk_, std::max<uint32_t>(max_context_, static_cast<uint32_t>(kMaxVerifyTokens)));
     if (const char* env_prof = std::getenv("SPULE_PROFILE")) {
         profile_enabled_ = (env_prof[0] != '\0' && std::strcmp(env_prof, "0") != 0);
+    }
+    telemetry_level_ = 0;
+    if (const char* env_tel = std::getenv("SPULE_TELEMETRY")) {
+        errno = 0;
+        char* end = nullptr;
+        const long v = std::strtol(env_tel, &end, 10);
+        if (errno == 0 && end != env_tel && *end == '\0' && v > 0) {
+            telemetry_level_ = static_cast<int>(std::min<long>(v, 2L));
+        }
     }
     use_graphs_ = !profile_enabled_;
     if (const char* env_ng = std::getenv("SPULE_NO_GRAPHS")) {
         if (env_ng[0] != '\0' && std::strcmp(env_ng, "0") != 0) {
             use_graphs_ = false;
+        }
+    }
+    use_q1s_draft_ = true;
+    if (const char* env_nq = std::getenv("SPULE_NO_Q1S_DRAFT")) {
+        if (env_nq[0] != '\0' && std::strcmp(env_nq, "0") != 0) {
+            use_q1s_draft_ = false;
         }
     }
     mtp_adaptive_ = true;
@@ -379,22 +567,24 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
             mtp_adaptive_ = (std::strcmp(env_ma, "0") != 0);
         }
     }
+    auto parse_env_float = [](const char* name, bool allow_zero, float& dst) -> bool {
+        const char* env = std::getenv(name);
+        if (!env || env[0] == '\0') return false;
+        errno = 0;
+        char* end = nullptr;
+        const float v = std::strtof(env, &end);
+        if (errno == 0 && end != env && *end == '\0' && std::isfinite(v) &&
+            (allow_zero ? v >= 0.0f : v > 0.0f)) {
+            dst = v;
+            return true;
+        }
+        return false;
+    };
     mtp_cost_ = MtpCostParams{};
-    if (const char* env_rc = std::getenv("SPULE_MTP_ROW_COST")) {
-        char* end = nullptr;
-        const float v = std::strtof(env_rc, &end);
-        if (end != env_rc && std::isfinite(v) && v > 0.0f) mtp_cost_.row_cost = v;
-    }
-    if (const char* env_sc = std::getenv("SPULE_MTP_STEP_COST")) {
-        char* end = nullptr;
-        const float v = std::strtof(env_sc, &end);
-        if (end != env_sc && std::isfinite(v) && v >= 0.0f) mtp_cost_.step_cost = v;
-    }
-    if (const char* env_gm = std::getenv("SPULE_MTP_GAMMA")) {
-        char* end = nullptr;
-        const float v = std::strtof(env_gm, &end);
-        if (end != env_gm && std::isfinite(v) && v > 0.0f) mtp_cost_.gamma = v;
-    }
+    (void)parse_env_float("SPULE_MTP_ROW_COST", false, mtp_cost_.row_cost);
+    const bool step_cost_overridden =
+        parse_env_float("SPULE_MTP_STEP_COST", true, mtp_cost_.step_cost);
+    (void)parse_env_float("SPULE_MTP_GAMMA", false, mtp_cost_.gamma);
     kv_fp8_ = (cfg.kv_fp8 != 0);
     mtp_drafts_ = cfg.enable_mtp ? cfg.mtp_drafts : 0u;
     uint32_t init_gdp = 0;
@@ -403,7 +593,8 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
         if (sp.mixer == loader::MixerType::Gdp) ++init_gdp;
         else ++init_mqa;
     }
-    const bool expect_mtp = (cfg.enable_mtp && cfg_.mtp_num_hidden_layers > 0);
+    const bool expect_mtp =
+        (cfg.enable_mtp && cfg.mtp_drafts > 0u && cfg_.mtp_num_hidden_layers > 0u);
     if (cfg_.vocab_size == 0 || cfg_.hidden_size == 0) {
         err = "invalid model config: vocab_size and hidden_size must be positive";
         return SPULE_ERR_UNSUPPORTED_MODEL;
@@ -732,16 +923,24 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
     weight_bytes_ += emb_spec->trellis->nbytes + emb_spec->signs->nbytes;
 
     if (!upload_hc_reader("model.language_model.wide_residual_readout.read_logit", d_final_read_w_) ||
-        !upload_f32_vec("model.language_model.norm.weight", cfg_.hidden_size, d_final_norm_) ||
-        !prepare_dense("lm_head", lm_head_)) {
+        !upload_f32_vec("model.language_model.norm.weight", cfg_.hidden_size, d_final_norm_)) {
         return SPULE_ERR_IO;
     }
+    const uint64_t wb_before_lm_head = weight_bytes_;
+    if (!prepare_dense("lm_head", lm_head_)) {
+        return SPULE_ERR_IO;
+    }
+    lm_head_bytes_ = weight_bytes_ - wb_before_lm_head;
 
     // 2. Trunk layers (skipping vision weights in M2).
+    const uint64_t wb_before_trunk = weight_bytes_;
+    uint64_t trunk_moe_bank_bytes = 0;
+    moe_expert_bytes_.clear();
     layers_.resize(parsed_specs.size());
     mqa_layer_indices_.clear();
     n_gdp_ = 0;
     n_mqa_ = 0;
+    n_moe_ = 0;
     for (size_t il = 0; il < parsed_specs.size(); ++il) {
         TrunkLayer& L = layers_[il];
         L.spec = parsed_specs[il];
@@ -797,11 +996,28 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
                 !load_moe_weights(pfx, true, L.moe)) {
                 return SPULE_ERR_IO;
             }
+            L.moe_slot = static_cast<int>(n_moe_++);
+            const uint64_t bank_bytes =
+                L.moe.w1_bank.layout.total_trellis_bytes +
+                L.moe.w1_bank.layout.total_suh_bytes +
+                L.moe.w1_bank.layout.total_svh_bytes +
+                L.moe.w2_bank.layout.total_trellis_bytes +
+                L.moe.w2_bank.layout.total_suh_bytes +
+                L.moe.w2_bank.layout.total_svh_bytes;
+            trunk_moe_bank_bytes += bank_bytes;
+            moe_expert_bytes_.push_back(
+                L.moe.w1_bank.layout.num_experts > 0
+                    ? (bank_bytes / L.moe.w1_bank.layout.num_experts)
+                    : 0u);
         }
     }
+    trunk_dense_bytes_ = (weight_bytes_ - wb_before_trunk) - trunk_moe_bank_bytes;
 
     // 3. Optional single-stream MTP layer (mtp.layers.0).
+    mtp_dense_bytes_ = 0;
+    mtp_routed_per_tok_bytes_ = 0;
     if (cfg.enable_mtp && cfg_.mtp_num_hidden_layers > 0 && dense_map.count("mtp.fc") > 0) {
+        const uint64_t wb_before_mtp = weight_bytes_;
         const std::string mpfx = "mtp.layers.0";
         if (!upload_f32_vec("mtp.pre_fc_norm_embedding.weight", cfg_.hidden_size, mtp_.pre_fc_norm_embed) ||
             !upload_f32_vec("mtp.pre_fc_norm_hidden.weight", cfg_.hidden_size, mtp_.pre_fc_norm_hidden) ||
@@ -823,6 +1039,21 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
                 return SPULE_ERR_IO;
             }
         }
+        const uint64_t mtp_total_bytes = weight_bytes_ - wb_before_mtp;
+        if (mtp_.is_moe && mtp_.moe.w1_bank.layout.num_experts > 0) {
+            const uint64_t mtp_bank_bytes =
+                mtp_.moe.w1_bank.layout.total_trellis_bytes +
+                mtp_.moe.w1_bank.layout.total_suh_bytes +
+                mtp_.moe.w1_bank.layout.total_svh_bytes +
+                mtp_.moe.w2_bank.layout.total_trellis_bytes +
+                mtp_.moe.w2_bank.layout.total_suh_bytes +
+                mtp_.moe.w2_bank.layout.total_svh_bytes;
+            mtp_dense_bytes_ = mtp_total_bytes - mtp_bank_bytes;
+            mtp_routed_per_tok_bytes_ =
+                (mtp_bank_bytes * cfg_.num_experts_per_tok) / mtp_.moe.w1_bank.layout.num_experts;
+        } else {
+            mtp_dense_bytes_ = mtp_total_bytes;
+        }
         mtp_.present = true;
     }
 
@@ -833,6 +1064,33 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
 
     if (!alloc_scratch(err)) {
         return SPULE_ERR_OUT_OF_MEMORY;
+    }
+    if (mtp_.present && use_q1s_draft_) {
+        std::string q1s_err;
+        bool q1s_oom = false;
+        if (kernels::build_exl3_q1s_head(lm_head_, stream_, q1s_head_, q1s_err, &q1s_oom)) {
+            pool_bytes_ += q1s_head_.q1s_bytes + q1s_head_.scratch_bytes;
+            if (!step_cost_overridden) {
+                mtp_cost_.step_cost = 0.065f;
+            }
+        } else if (!q1s_err.empty()) {
+            err = q1s_err;
+            return q1s_oom ? SPULE_ERR_OUT_OF_MEMORY : SPULE_ERR_HIP;
+        } else {
+            use_q1s_draft_ = false;
+        }
+    }
+    if (!ensure_decode_plans(1, false, err)) {
+        return SPULE_ERR_HIP;
+    }
+    if (mtp_.present) {
+        const int max_r = static_cast<int>(
+            std::min<uint32_t>(mtp_drafts_, static_cast<uint32_t>(kMaxVerifyTokens - 1)) + 1u);
+        for (int r = 2; r <= max_r; ++r) {
+            if (!ensure_decode_plans(r, true, err)) {
+                return SPULE_ERR_HIP;
+            }
+        }
     }
     if (profile_enabled_) {
         prof_slots_.resize(kProfSlotCap);
@@ -930,9 +1188,15 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
     uint8_t* moe_ws_u8 = nullptr;
     if (!alloc_dev(moe_ws_u8, moe_ws_bytes_, false, err)) return false;
     d_moe_ws_ = moe_ws_u8;
-
-    // strix-trellis dynamic workspace (64 MiB initial)
-    if (!ensure_strix_ws(kDefaultStrixWsBytes, err)) return false;
+    if (telemetry_level_ > 0 && n_moe_ > 0) {
+        const size_t telem_elems =
+            static_cast<size_t>(n_moe_) * kMaxVerifyTokens * cfg_.num_experts_per_tok;
+        if (!alloc_dev(d_telem_moe_ids_, telem_elems, false, err)) {
+            return false;
+        }
+        telem_host_ids_.assign(telem_elems, -1);
+        telem_seen_.assign(cfg_.num_routed_experts, 0u);
+    }
 
     // Logits & argmax
     const size_t logit_rows = mtp_.present ? static_cast<size_t>(kMaxVerifyTokens) : 1u;
@@ -1316,7 +1580,7 @@ bool NemoChonkEngine::run_trunk_layer_post_mixer(size_t il, int n_tokens, std::s
         }
         prof_end();
     } else {
-        if (!run_moe_block(L.moe, d_cur_, d_shortcut_, d_upd_, n_tokens, err)) {
+        if (!run_moe_block(L.moe, d_cur_, d_shortcut_, d_upd_, n_tokens, err, L.moe_slot)) {
             return false;
         }
     }
@@ -1487,19 +1751,11 @@ bool NemoChonkEngine::run_trunk_segment(
     return true;
 }
 
-bool NemoChonkEngine::ensure_trunk_graphs(
-    NemoChonkSession& session,
-    int n_tokens,
-    bool all_logits,
-    bool record_gdp_steps,
-    std::string& err) {
+bool NemoChonkEngine::ensure_decode_plans(int n_tokens, bool all_logits, std::string& err) {
     if (n_tokens < 1 || n_tokens > kMaxVerifyTokens) {
-        err = "ensure_trunk_graphs n_tokens out of range";
+        err = "ensure_decode_plans n_tokens out of range";
         return false;
     }
-    SessionGraphSet& gs = session.trunk_graphs[n_tokens - 1];
-    if (gs.ready) return true;
-
     const int D = static_cast<int>(cfg_.hidden_size);
     const int H_gdp = static_cast<int>(cfg_.num_qk_heads);
     const int P = static_cast<int>(cfg_.num_householder);
@@ -1509,14 +1765,16 @@ bool NemoChonkEngine::ensure_trunk_graphs(
     const int k_dim = H_gdp * P * d_state;
     const int v_dim = static_cast<int>(cfg_.num_v_heads) * P * v_hd;
     const int g_dim = static_cast<int>(cfg_.num_v_heads) * v_hd;
+    const int q_mqa = static_cast<int>(cfg_.num_attention_heads) * static_cast<int>(cfg_.head_dim);
+    const int kv_mqa = static_cast<int>(cfg_.num_key_value_heads) * static_cast<int>(cfg_.head_dim);
     const int n_ff = static_cast<int>(cfg_.intermediate_size);
     const int latent = static_cast<int>(cfg_.moe_expert_latent_dim);
     const int moe_h = static_cast<int>(cfg_.moe_expert_hidden_dim);
     const int vocab = static_cast<int>(cfg_.vocab_size);
 
-    // Pre-create all strix_linear_plan entries OUTSIDE stream capture.
     auto ensure_plan = [&](strix_weights w, const float* d_in, float* d_out,
                            int rows, int in_dim, int out_dim) -> bool {
+        if (!w) return true;
         const LinearPlanKey key{w, d_in, d_out, rows};
         if (linear_plans_.find(key) != linear_plans_.end()) return true;
         strix_matmul_desc desc{};
@@ -1570,6 +1828,13 @@ bool NemoChonkEngine::ensure_trunk_graphs(
                 !ensure_plan(L.gdp.o_proj, d_gdp_out_, d_upd_, n_tokens, g_dim, D)) {
                 return false;
             }
+        } else {
+            if (!ensure_plan(L.mqa.q_proj, d_cur_, d_mqa_q_, n_tokens, D, q_mqa) ||
+                !ensure_plan(L.mqa.k_proj, d_cur_, d_mqa_k_, n_tokens, D, kv_mqa) ||
+                !ensure_plan(L.mqa.v_proj, d_cur_, d_mqa_v_, n_tokens, D, kv_mqa) ||
+                !ensure_plan(L.mqa.o_proj, d_mqa_out_, d_upd_, n_tokens, q_mqa, D)) {
+                return false;
+            }
         }
         if (L.spec.ffn == loader::FfnType::Dense) {
             if (!ensure_plan(L.dense_w1, d_cur_, d_ffn_mid_, n_tokens, D, n_ff) ||
@@ -1588,6 +1853,61 @@ bool NemoChonkEngine::ensure_trunk_graphs(
     const int n_out = all_logits ? n_tokens : 1;
     const float* h_src = all_logits ? d_cur_ : (d_cur_ + static_cast<size_t>(n_tokens - 1) * D);
     if (!ensure_plan(lm_head_, h_src, d_logits_, n_out, D, vocab)) {
+        return false;
+    }
+    if (n_tokens == 1 && mtp_.present) {
+        if (!ensure_plan(mtp_.fc, d_mtp_concat_, d_mtp_x_, 1, 2 * D, D) ||
+            !ensure_plan(mtp_.mqa.q_proj, d_cur_, d_mqa_q_, 1, D, q_mqa) ||
+            !ensure_plan(mtp_.mqa.k_proj, d_cur_, d_mqa_k_, 1, D, kv_mqa) ||
+            !ensure_plan(mtp_.mqa.v_proj, d_cur_, d_mqa_v_, 1, D, kv_mqa) ||
+            !ensure_plan(mtp_.mqa.o_proj, d_mqa_out_, d_upd_, 1, q_mqa, D)) {
+            return false;
+        }
+        if (mtp_.is_moe) {
+            if (!ensure_plan(mtp_.moe.routed_down, d_shortcut_, d_latent_in_, 1, D, latent) ||
+                !ensure_plan(mtp_.moe.routed_up, d_latent_out_, d_upd_, 1, latent, D) ||
+                !ensure_plan(mtp_.moe.shared_w1, d_cur_, d_ffn_mid_, 1, D, moe_h) ||
+                !ensure_plan(mtp_.moe.shared_w2, d_ffn_mid_, d_shared_out_, 1, moe_h, D)) {
+                return false;
+            }
+        } else {
+            if (!ensure_plan(mtp_.dense_w1, d_cur_, d_ffn_mid_, 1, D, n_ff) ||
+                !ensure_plan(mtp_.dense_w2, d_ffn_mid_, d_upd_, 1, n_ff, D)) {
+                return false;
+            }
+        }
+        if (!q1s_head_.ready()) {
+            if (!ensure_plan(lm_head_, d_mtp_h_a_, d_logits_, 1, D, vocab) ||
+                !ensure_plan(lm_head_, d_mtp_h_b_, d_logits_, 1, D, vocab)) {
+                return false;
+            }
+        }
+    } else if (n_tokens >= 2 && mtp_.present &&
+               n_tokens <= static_cast<int>(
+                   std::min<uint32_t>(mtp_drafts_, static_cast<uint32_t>(kMaxVerifyTokens - 1)))) {
+        if (!ensure_plan(mtp_.fc, d_mtp_concat_, d_mtp_x_, n_tokens, 2 * D, D) ||
+            !ensure_plan(mtp_.mqa.k_proj, d_cur_, d_mqa_k_, n_tokens, D, kv_mqa) ||
+            !ensure_plan(mtp_.mqa.v_proj, d_cur_, d_mqa_v_, n_tokens, D, kv_mqa)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool NemoChonkEngine::ensure_trunk_graphs(
+    NemoChonkSession& session,
+    int n_tokens,
+    bool all_logits,
+    bool record_gdp_steps,
+    std::string& err) {
+    if (n_tokens < 1 || n_tokens > kMaxVerifyTokens) {
+        err = "ensure_trunk_graphs n_tokens out of range";
+        return false;
+    }
+    SessionGraphSet& gs = session.trunk_graphs[n_tokens - 1];
+    if (gs.ready) return true;
+
+    if (!ensure_decode_plans(n_tokens, all_logits, err)) {
         return false;
     }
 
@@ -1631,6 +1951,9 @@ bool NemoChonkEngine::ensure_trunk_graphs(
         if (!ok || end_rc != hipSuccess || !graph) {
             if (graph) (void)hipGraphDestroy(graph);
             cleanup_segs();
+            if (end_rc != hipSuccess || !graph) {
+                engine_poisoned_ = true;
+            }
             if (ok) {
                 err = std::string("hipStreamEndCapture failed for trunk segment ") +
                       std::to_string(s) + ": " + hipGetErrorString(end_rc);
@@ -1712,21 +2035,22 @@ bool NemoChonkEngine::run_mtp_tail(int slot, std::string& err) {
     const float clamp_scale = static_cast<float>(cfg_.squared_relu_tanh_clamp_scale);
     float* d_h_out = (slot == 0) ? d_mtp_h_a_ : d_mtp_h_b_;
 
-    if (!kernels::launch_add_f32(d_mtp_x_, d_upd_, d_mtp_res_, static_cast<size_t>(D), stream_) ||
-        !kernels::launch_rmsnorm(d_mtp_res_, mtp_.ffn_norm, d_cur_, 1, D, rms_eps, stream_)) {
-        err = "MTP post-attention norm failed";
-        return false;
-    }
     if (mtp_.is_moe) {
-        if (!kernels::launch_rmsnorm(
-                d_mtp_x_, mtp_.moe.shortcut_pre_norm, d_shortcut_, 1, D, rms_eps, stream_)) {
-            err = "MTP shortcut_moe_pre_norm failed";
+        if (!kernels::launch_mtp_post_attn_norms(
+                d_mtp_x_, d_upd_, mtp_.ffn_norm, mtp_.moe.shortcut_pre_norm,
+                d_mtp_res_, d_cur_, d_shortcut_, D, rms_eps, stream_)) {
+            err = "MTP post-attention fused norms failed";
             return false;
         }
         if (!run_moe_block(mtp_.moe, d_cur_, d_shortcut_, d_upd_, 1, err)) {
             return false;
         }
     } else {
+        if (!kernels::launch_add_rmsnorm(
+                d_mtp_x_, d_upd_, mtp_.ffn_norm, d_mtp_res_, d_cur_, 1, D, rms_eps, stream_)) {
+            err = "MTP post-attention add+rmsnorm failed";
+            return false;
+        }
         const int n_ff = static_cast<int>(cfg_.intermediate_size);
         if (!run_dense_exl3(mtp_.dense_w1, d_cur_, d_ffn_mid_, 1, D, n_ff, err) ||
             !kernels::launch_clamped_relu_sqr(d_ffn_mid_, d_ffn_mid_, n_ff, clamp_scale, stream_) ||
@@ -1734,18 +2058,26 @@ bool NemoChonkEngine::run_mtp_tail(int slot, std::string& err) {
             return false;
         }
     }
-    if (!kernels::launch_add_f32(d_mtp_res_, d_upd_, d_tmp_d_, static_cast<size_t>(D), stream_) ||
-        !kernels::launch_rmsnorm(d_tmp_d_, mtp_.final_norm, d_h_out, 1, D, rms_eps, stream_)) {
-        err = "MTP final norm failed";
+    if (!kernels::launch_add_rmsnorm(
+            d_mtp_res_, d_upd_, mtp_.final_norm, nullptr, d_h_out, 1, D, rms_eps, stream_)) {
+        err = "MTP final add+rmsnorm failed";
         return false;
     }
-    if (!run_dense_exl3(lm_head_, d_h_out, d_logits_, 1, D, static_cast<int>(cfg_.vocab_size), err)) {
-        return false;
-    }
-    if (!kernels::launch_argmax_confidence(
-            d_logits_, static_cast<int>(cfg_.vocab_size), argmax_scratch_, stream_)) {
-        err = "MTP launch_argmax_confidence failed";
-        return false;
+    if (q1s_head_.ready()) {
+        if (!kernels::launch_exl3_q1s_draft_head(
+                q1s_head_, d_h_out, argmax_scratch_.out_id, argmax_scratch_.out_prob, stream_)) {
+            err = "MTP launch_exl3_q1s_draft_head failed";
+            return false;
+        }
+    } else {
+        if (!run_dense_exl3(lm_head_, d_h_out, d_logits_, 1, D, static_cast<int>(cfg_.vocab_size), err)) {
+            return false;
+        }
+        if (!kernels::launch_argmax_confidence(
+                d_logits_, static_cast<int>(cfg_.vocab_size), argmax_scratch_, stream_)) {
+            err = "MTP launch_argmax_confidence failed";
+            return false;
+        }
     }
     return true;
 }
@@ -1823,8 +2155,10 @@ bool NemoChonkEngine::ensure_mtp_tail_graph(NemoChonkSession& session, int slot,
             return false;
         }
     }
-    if (!ensure_plan(lm_head_, d_h_out, d_logits_, D, vocab)) {
-        return false;
+    if (!q1s_head_.ready()) {
+        if (!ensure_plan(lm_head_, d_h_out, d_logits_, D, vocab)) {
+            return false;
+        }
     }
 
     struct CaptureGuard {
@@ -1853,6 +2187,9 @@ bool NemoChonkEngine::ensure_mtp_tail_graph(NemoChonkSession& session, int slot,
     const hipError_t end_rc = hipStreamEndCapture(stream_, &graph);
     if (!ok || end_rc != hipSuccess || !graph) {
         if (graph) (void)hipGraphDestroy(graph);
+        if (end_rc != hipSuccess || !graph) {
+            engine_poisoned_ = true;
+        }
         if (ok) {
             err = std::string("hipStreamEndCapture failed for MTP tail: ") +
                   hipGetErrorString(end_rc);
@@ -2009,7 +2346,8 @@ bool NemoChonkEngine::run_moe_block(
     const float* d_shortcut_in,
     float* d_out,
     int n_tokens,
-    std::string& err) {
+    std::string& err,
+    int moe_slot) {
     const int D = static_cast<int>(cfg_.hidden_size);
     const int E = static_cast<int>(cfg_.num_routed_experts);
     const int top_k = static_cast<int>(cfg_.num_experts_per_tok);
@@ -2030,6 +2368,20 @@ bool NemoChonkEngine::run_moe_block(
         prof_end();
         err = "MoE router launch failed";
         return false;
+    }
+    if (telemetry_level_ > 0 && d_telem_moe_ids_ != nullptr &&
+        moe_slot >= 0 && static_cast<uint32_t>(moe_slot) < n_moe_ &&
+        n_tokens > 0 && n_tokens <= kMaxVerifyTokens) {
+        const size_t topk_sz = static_cast<size_t>(top_k);
+        int32_t* dst = d_telem_moe_ids_ +
+                       static_cast<size_t>(moe_slot) * kMaxVerifyTokens * topk_sz;
+        if (hipMemcpyAsync(dst, d_moe_ids_,
+                           static_cast<size_t>(n_tokens) * topk_sz * sizeof(int32_t),
+                           hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+            prof_end();
+            err = "telemetry moe_ids D2D copy failed";
+            return false;
+        }
     }
     if (!run_dense_exl3(w.routed_down, d_shortcut_in, d_latent_in_, n_tokens, D, latent, err)) {
         prof_end();
@@ -2289,7 +2641,7 @@ bool NemoChonkEngine::forward_trunk_chunk(
             }
             prof_end();
         } else {
-            if (!run_moe_block(L.moe, d_cur_, d_shortcut_, d_upd_, n_tokens, err)) {
+            if (!run_moe_block(L.moe, d_cur_, d_shortcut_, d_upd_, n_tokens, err, L.moe_slot)) {
                 return false;
             }
         }
@@ -2612,6 +2964,10 @@ bool NemoChonkEngine::sample_logits(
 SpuleStatus NemoChonkEngine::create_session(
     std::unique_ptr<NemoChonkSession>& out,
     std::string& err) {
+    if (engine_poisoned_) {
+        err = "engine is poisoned after prior HIP execution error; recreate engine";
+        return SPULE_ERR_HIP;
+    }
     auto s = std::make_unique<NemoChonkSession>();
     s->max_context = max_context_;
     s->kv_fp8 = kv_fp8_;
@@ -2652,8 +3008,33 @@ SpuleStatus NemoChonkEngine::create_session(
         return SPULE_ERR_OUT_OF_MEMORY;
     }
     if (hipStreamSynchronize(stream_) != hipSuccess) {
+        engine_poisoned_ = true;
         err = "hipStreamSynchronize failed during session create";
         return SPULE_ERR_HIP;
+    }
+    if (use_graphs_) {
+        if (!ensure_trunk_graphs(*s, 1, false, false, err)) {
+            sync_stream();
+            engine_poisoned_ = true;
+            return SPULE_ERR_HIP;
+        }
+        if (mtp_.present) {
+            const int max_r = static_cast<int>(
+                std::min<uint32_t>(mtp_drafts_, static_cast<uint32_t>(kMaxVerifyTokens - 1)) + 1u);
+            for (int r = 2; r <= max_r; ++r) {
+                if (!ensure_trunk_graphs(*s, r, true, true, err)) {
+                    sync_stream();
+                    engine_poisoned_ = true;
+                    return SPULE_ERR_HIP;
+                }
+            }
+            if (!ensure_mtp_tail_graph(*s, 0, err) ||
+                !ensure_mtp_tail_graph(*s, 1, err)) {
+                sync_stream();
+                engine_poisoned_ = true;
+                return SPULE_ERR_HIP;
+            }
+        }
     }
     out = std::move(s);
     return SPULE_OK;
@@ -2782,6 +3163,9 @@ SpuleStatus NemoChonkEngine::reset_session(NemoChonkSession& session, std::strin
         err = "hipStreamSynchronize failed during reset";
         return SPULE_ERR_HIP;
     }
+    if (telemetry_level_ > 0 && telem_session_ == &session && telem_.steps > 0) {
+        telem_print_and_reset();
+    }
     session.pos = 0;
     session.mtp_pos = 0;
     session.has_pending_logits = false;
@@ -2846,6 +3230,9 @@ SpuleStatus NemoChonkEngine::prefill(
         }
     }
 
+    if (telemetry_level_ > 0 && telem_.steps > 0) {
+        telem_print_and_reset();
+    }
     if (profile_enabled_) {
         prof_flush();
         if (prof_dec_toks_ > 0) {
@@ -3014,12 +3401,16 @@ SpuleStatus NemoChonkEngine::decode_step(
         if (!sample_logits(session, d_logits_, params, &next_tok, err)) {
             return fail_hip();
         }
+        const double step_ms = ms_between(t0, std::chrono::steady_clock::now());
         out_tokens[0] = next_tok;
         *n_out = 1;
         session.pending_token = next_tok;
         push_recent(next_tok);
+        if (telemetry_level_ > 0) {
+            telem_record_verify(&session, 1u, 0u, 0u, 0u, 1u, 0.0, step_ms, 0.0, step_ms);
+        }
         if (stats) {
-            stats->decode_ms = ms_between(t0, std::chrono::steady_clock::now());
+            stats->decode_ms = step_ms;
             stats->cached_tokens = session.pos;
         }
         if (profile_enabled_) {
@@ -3056,12 +3447,15 @@ SpuleStatus NemoChonkEngine::decode_step(
     // Draft up to max_k tokens (slot pos0 - 1 uses exact trunk d_last_hidden).
     const float* cur_h = session.d_last_hidden;
     uint32_t k_drafted = 0;
+    uint32_t draft_calls = 0;
     MtpCostState cost_st{};
+    const auto td0 = std::chrono::steady_clock::now();
     for (uint32_t j = 0; j < max_k; ++j) {
         const int slot = static_cast<int>(j & 1u);
         float* next_h = (slot == 0) ? d_mtp_h_a_ : d_mtp_h_b_;
         uint32_t draft_tok = 0;
         float draft_prob = 0.0f;
+        ++draft_calls;
         if (!forward_mtp_greedy(session, verify_tokens[j], cur_h, next_h, slot,
                                 &draft_tok, &draft_prob, err)) {
             return fail_hip();
@@ -3081,6 +3475,8 @@ SpuleStatus NemoChonkEngine::decode_step(
             ++k_drafted;
         }
     }
+    const auto td1 = std::chrono::steady_clock::now();
+    const double draft_ms = ms_between(td0, td1);
 
     if (k_drafted == 0u) {
         // Low-confidence first draft: run single-token trunk decode cleanly.
@@ -3092,13 +3488,19 @@ SpuleStatus NemoChonkEngine::decode_step(
         if (!argmax_gpu(d_logits_, &next_tok, err)) {
             return fail_hip();
         }
+        const auto tv1 = std::chrono::steady_clock::now();
+        const double verify_ms = ms_between(td1, tv1);
+        const double wall_ms = ms_between(t0, tv1);
         out_tokens[0] = next_tok;
         *n_out = 1u;
         session.pending_token = next_tok;
         session.mtp_pos = pos0;
         push_recent(next_tok);
+        if (telemetry_level_ > 0) {
+            telem_record_verify(&session, 1u, draft_calls, 0u, 0u, 1u, draft_ms, verify_ms, 0.0, wall_ms);
+        }
         if (stats) {
-            stats->decode_ms = ms_between(t0, std::chrono::steady_clock::now());
+            stats->decode_ms = wall_ms;
             stats->cached_tokens = session.pos;
             stats->mtp_drafts_proposed = 0u;
             stats->mtp_drafts_accepted = 0u;
@@ -3136,6 +3538,8 @@ SpuleStatus NemoChonkEngine::decode_step(
         err = "batched argmax D2H copy failed";
         return fail_hip();
     }
+    const auto tv1 = std::chrono::steady_clock::now();
+    const double verify_ms = ms_between(td1, tv1);
     for (int i = 0; i < n_verify; ++i) {
         target_tok[i] = static_cast<uint32_t>(std::max<int32_t>(0, best_ids[i]));
     }
@@ -3181,9 +3585,16 @@ SpuleStatus NemoChonkEngine::decode_step(
         session.poisoned = true;
         return SPULE_ERR_HIP;
     }
+    const auto tp1 = std::chrono::steady_clock::now();
+    const double post_ms = ms_between(tv1, tp1);
+    const double wall_ms = ms_between(t0, tp1);
+    if (telemetry_level_ > 0) {
+        telem_record_verify(&session, static_cast<uint32_t>(n_verify), draft_calls, k_drafted, accepted,
+                            accepted + 1u, draft_ms, verify_ms, post_ms, wall_ms);
+    }
 
     if (stats) {
-        stats->decode_ms = ms_between(t0, std::chrono::steady_clock::now());
+        stats->decode_ms = wall_ms;
         stats->cached_tokens = session.pos;
         stats->mtp_drafts_proposed = k_drafted;
         stats->mtp_drafts_accepted = accepted;

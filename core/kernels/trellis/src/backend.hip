@@ -1,4 +1,4 @@
-// Modified by spule-dev (2026): widened rows==1 fused_input completion eligibility to NemoChonk shapes.
+// Modified by spule-dev (2026): widened fused_both and fused_input completion eligibility to rows=1..4.
 #include "backend.hpp"
 #include "gemv_fused_both.hpp"
 #include "fused_both_policy.hpp"
@@ -61,29 +61,37 @@ size_t linear_workspace_bytes(const DeviceWeights& w,int rows) {
 }
 
 // Eligible dense mul1 geometries for fused_both (output >= 4608 avoids 1024-thread tail cliff on 20 WGPs)
-// and 128-thread fused_input completion (512 <= output <= 16384 when not fused_both_eligible).
-static bool fused_both_eligible(const DeviceWeights& w) {
-    return fused_both_shape_ok(w.input,w.output,w.bits,w.codebook,w.fused_both_capable);
+// and 128-thread fused_input completion (512 <= output <= 16384 when not fused_both_eligible), rows=1..4.
+static bool fused_both_eligible(const DeviceWeights& w,int rows) {
+    if(rows<1 || rows>4 || !fused_both_shape_ok(w.input,w.output,w.bits,w.codebook,w.fused_both_capable))
+        return false;
+    const size_t dynamic_bytes=size_t(rows)*4u*((size_t(w.input)/128u+3u)/4u)*128u*2u;
+    const size_t static_bytes=size_t(rows)*2048u;
+    return dynamic_bytes+static_bytes<=49152u;
 }
-static bool measured_fusion(const DeviceWeights& w) {
+static bool measured_fusion_rows(const DeviceWeights& w,int rows) {
+    if(rows<1 || rows>4) return false;
     if(w.codebook!=2 || w.bits<2 || w.bits>8) return false;
     if(w.input<512 || w.input>8192 || (w.input%128)!=0) return false;
     if(w.output<512 || w.output>16384 || (w.output%128)!=0) return false;
-    return (w.input/128) >= linear_split_count(w,1);
+    const int splits=linear_split_count(w,rows);
+    if((w.input/128)<splits) return false;
+    const size_t h_stride=size_t((w.input/128+splits-1)/splits)*128u;
+    return size_t(rows)*h_stride*sizeof(_Float16)<=32768u;
 }
 #ifdef STRIX_TRELLIS_PLAN_FUSED_COMPLETION
-static bool fused_input_r1(const DeviceWeights& w,int rows,bool prefer_wmma,const float* input,float* output) {
+static bool fused_input_eligible(const DeviceWeights& w,int rows,bool prefer_wmma,const float* input,float* output) {
     FusedBothLayout direct{};
     if(fused_both_layout(w.input,w.output,w.bits,w.codebook,rows,prefer_wmma,
             w.fused_both_capable,w.trellis,input,w.suh,w.svh,w.bias,output,direct)) return false;
-    return !prefer_wmma && rows==1 && w.codebook==2 && measured_fusion(w) && w.svh;
+    return !prefer_wmma && measured_fusion_rows(w,rows) && w.svh;
 }
 #endif
 size_t linear_completion_counters(const DeviceWeights& w,int rows,bool prefer_wmma) {
 #ifdef STRIX_TRELLIS_PLAN_FUSED_COMPLETION
     // Shapes eligible for fused_both use that one-launch path without completion counters.
-    if(rows==1 && !prefer_wmma && w.codebook==2 && measured_fusion(w) && w.svh &&
-       !fused_both_eligible(w)) return size_t(w.output/128)*32;  // one 128-byte line per counter
+    if(!prefer_wmma && measured_fusion_rows(w,rows) && w.svh &&
+       !fused_both_eligible(w,rows)) return size_t(w.output/128)*32;  // one 128-byte line per counter
 #else
     (void)w;(void)rows;(void)prefer_wmma;
 #endif
@@ -92,11 +100,11 @@ size_t linear_completion_counters(const DeviceWeights& w,int rows,bool prefer_wm
 hipError_t launch_linear_completed(const DeviceWeights& w,const float* input,float* output,int rows,
     void* workspace,uint32_t* counters,hipStream_t stream,float alpha,float beta,bool prefer_wmma) {
 #ifdef STRIX_TRELLIS_PLAN_FUSED_COMPLETION
-    if(counters && fused_input_r1(w,rows,prefer_wmma,input,output)) {
+    if(counters && fused_input_eligible(w,rows,prefer_wmma,input,output)) {
         size_t bytes=linear_workspace_bytes(w,rows);
         if(bytes==SIZE_MAX || !workspace) return hipErrorInvalidValue;
         auto* partial=reinterpret_cast<float*>(reinterpret_cast<char*>(workspace)+align256(size_t(rows)*w.input*2));
-        return launch_gemv_fused_complete(w,input,partial,output,counters,linear_split_count(w,rows),stream,alpha,beta);
+        return launch_gemv_fused_complete(w,input,partial,output,counters,rows,linear_split_count(w,rows),stream,alpha,beta);
     }
 #else
     (void)counters;
@@ -116,7 +124,7 @@ hipError_t launch_linear(const DeviceWeights& w,const float* input,float* output
     auto* partial=reinterpret_cast<float*>(reinterpret_cast<char*>(workspace)+align256(size_t(rows)*w.input*2));
     int splits=linear_split_count(w,rows);
     // Larger heads, other formats and GEMM retain the separately staged path.
-    bool fused=!prefer_wmma && rows==1 && w.codebook==2 && measured_fusion(w);
+    bool fused=!prefer_wmma && measured_fusion_rows(w,rows);
     hipError_t status;
     if(fused) {
         status=launch_gemv_fused_input(w,input,partial,rows,rows,splits,stream);

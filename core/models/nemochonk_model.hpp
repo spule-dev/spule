@@ -15,6 +15,7 @@
 
 #include "kernels/common_ops.hpp"
 #include "kernels/exl3_embed.hpp"
+#include "kernels/exl3_q1s_head.hpp"
 #include "kernels/gdp.hpp"
 #include "kernels/mqa_indexer.hpp"
 #include "loader/expert_bank_packer.hpp"
@@ -70,6 +71,7 @@ struct TrunkLayer {
     loader::LayerSpec spec;
     int gdp_slot = -1;
     int mqa_slot = -1;
+    int moe_slot = -1;
 
     float* attn_read_w = nullptr;   // [3]
     float* attn_write_w = nullptr;  // [3]
@@ -158,7 +160,7 @@ struct NemoChonkSession {
 
 class NemoChonkEngine {
 public:
-    static constexpr int kMaxPrefillChunk = 4096;
+    static constexpr int kMaxPrefillChunk = 8192;
     static constexpr int kMaxRadixRows = 128;
     static constexpr int kMaxVerifyTokens = 8;
 
@@ -248,6 +250,8 @@ private:
                            float* d_hidden_out,
                            std::string& err);
 
+    bool ensure_decode_plans(int n_tokens, bool all_logits, std::string& err);
+
     bool ensure_trunk_graphs(NemoChonkSession& session,
                              int n_tokens,
                              bool all_logits,
@@ -281,7 +285,8 @@ private:
                        const float* d_shortcut_in,
                        float* d_out,
                        int n_tokens,
-                       std::string& err);
+                       std::string& err,
+                       int moe_slot = -1);
 
     bool forward_trunk_chunk(NemoChonkSession& session,
                              const uint32_t* host_tokens,
@@ -351,16 +356,62 @@ private:
     void prof_reset_totals();
     void prof_print(const char* tag, uint32_t steps, uint32_t toks) const;
 
+    struct DecodeTelemetry {
+        uint64_t steps = 0;
+        uint64_t toks = 0;
+        uint64_t draft_calls = 0;
+        uint64_t proposed = 0;
+        uint64_t accepted = 0;
+        uint64_t verify_n_sum = 0;
+        uint64_t uniq_exp_sum = 0;
+        double draft_ms = 0.0;
+        double verify_ms = 0.0;
+        double post_ms = 0.0;
+        double wall_ms = 0.0;
+        uint64_t dense_bytes = 0;
+        uint64_t routed_bytes = 0;
+        uint64_t lm_head_bytes = 0;
+        uint64_t draft_bytes = 0;
+        uint64_t n_steps[kMaxVerifyTokens + 1]{};
+        double n_verify_ms[kMaxVerifyTokens + 1]{};
+        uint64_t n_uniq_exp_sum[kMaxVerifyTokens + 1]{};
+    };
+
+    void telem_record_verify(const NemoChonkSession* session,
+                             uint32_t n_verify,
+                             uint32_t draft_calls,
+                             uint32_t proposed,
+                             uint32_t accepted,
+                             uint32_t emitted,
+                             double draft_ms,
+                             double verify_ms,
+                             double post_ms,
+                             double wall_ms);
+    void telem_print_and_reset();
+
     loader::HfModelConfig cfg_;
     uint32_t max_context_ = 4096;
     uint32_t prefill_chunk_ = kMaxPrefillChunk;
     uint32_t n_gdp_ = 0;
     uint32_t n_mqa_ = 0;
+    uint32_t n_moe_ = 0;
     uint32_t gdp_channels_ = 0;
     uint32_t mtp_drafts_ = 0;
     bool kv_fp8_ = true;
     uint64_t weight_bytes_ = 0;
     uint64_t pool_bytes_ = 0;
+
+    int telemetry_level_ = 0;
+    uint64_t trunk_dense_bytes_ = 0;
+    uint64_t lm_head_bytes_ = 0;
+    uint64_t mtp_dense_bytes_ = 0;
+    uint64_t mtp_routed_per_tok_bytes_ = 0;
+    std::vector<uint64_t> moe_expert_bytes_;
+    int32_t* d_telem_moe_ids_ = nullptr;
+    std::vector<int32_t> telem_host_ids_;
+    std::vector<uint8_t> telem_seen_;
+    const NemoChonkSession* telem_session_ = nullptr;
+    DecodeTelemetry telem_{};
 
     bool profile_enabled_ = false;
     int prof_depth_ = 0;
@@ -372,6 +423,7 @@ private:
     uint32_t prof_dec_toks_ = 0;
 
     bool use_graphs_ = true;
+    bool use_q1s_draft_ = true;
     bool capturing_graph_ = false;
     bool engine_poisoned_ = false;
     std::vector<size_t> mqa_layer_indices_;
@@ -444,6 +496,7 @@ private:
     // Logits & argmax
     float* d_logits_ = nullptr;
     kernels::ArgmaxScratch argmax_scratch_{};
+    kernels::Exl3Q1sHead q1s_head_;
 
     // MTP scratch
     float* d_mtp_concat_ = nullptr;

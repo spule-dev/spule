@@ -1,7 +1,9 @@
 #pragma once
+// Modified by spule-dev (2026): added get_device_weights() internal accessor.
 #include <cstddef>
 #include <cstdint>
 #include <hip/hip_runtime.h>
+#include "strix_trellis.h"
 namespace strix_trellis {
 struct DeviceWeights {
     const uint32_t* trellis;
@@ -15,6 +17,7 @@ struct DeviceWeights {
     bool fused_output_capable = false;
     bool fused_both_capable = false;
 };
+bool get_device_weights(strix_weights w, DeviceWeights& out);
 // Creation-time probe only; unknown HIP errors propagate to the caller.
 hipError_t query_fused_output_resources(int expected_device,
     size_t shared_bytes,bool* supported);

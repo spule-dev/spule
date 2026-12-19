@@ -1,12 +1,15 @@
 // Copyright 2026 spule-dev
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <string>
@@ -29,7 +32,7 @@ void print_usage(const char* prog) {
         "Usage: %s [--probe] [--hip-selftest] [--inspect-model <dir>] [--pack-one-moe]\n"
         "          [--run-model <dir>] [--prompt-tokens <csv>] [--prompt-file <path>] [--prefill-len <N>]\n"
         "          [--max-tokens <N>] [--max-context <N>] [--mtp <drafts>] [--prefix-cache-len <N>]\n"
-        "          [--kv-fp16] [--verify-mtp] [--test-fork]\n",
+        "          [--eos-token <id>] [--kv-fp16] [--verify-mtp] [--test-fork]\n",
         prog);
 }
 
@@ -306,6 +309,7 @@ struct RunModelOptions {
     uint32_t max_context = 4096;
     uint32_t mtp_drafts = 0;
     size_t prefix_cache_len = 0;
+    int64_t eos_token = -1;
     bool kv_fp8 = true;
     bool verify_mtp = false;
     bool test_fork = false;
@@ -332,10 +336,12 @@ int run_decode_once(
     const std::vector<uint32_t>& prompt,
     uint32_t max_tokens,
     size_t prefix_cache_len,
+    int64_t eos_token,
     bool test_fork,
     std::vector<uint32_t>& out_tokens,
     SpuleDecodeStats& total_stats,
-    double& wall_decode_ms) {
+    double& wall_decode_ms,
+    uint32_t& decode_steps) {
     SpuleSession* sess = nullptr;
     SpuleDecodeStats pf_stats{};
     if (prefix_cache_len > 0 && prefix_cache_len < prompt.size()) {
@@ -393,7 +399,8 @@ int run_decode_once(
             return 1;
         }
         const uint32_t want = std::min<uint32_t>(8u, max_tokens);
-        while (fork_tokens.size() < want) {
+        bool fork_hit_eos = false;
+        while (fork_tokens.size() < want && !fork_hit_eos) {
             uint32_t buf[8] = {};
             uint32_t got = 0;
             const uint32_t remain = want - static_cast<uint32_t>(fork_tokens.size());
@@ -403,15 +410,23 @@ int run_decode_once(
                 spule_session_destroy(sess);
                 return 1;
             }
-            for (uint32_t i = 0; i < got; ++i) fork_tokens.push_back(buf[i]);
+            for (uint32_t i = 0; i < got; ++i) {
+                fork_tokens.push_back(buf[i]);
+                if (eos_token >= 0 && buf[i] == static_cast<uint32_t>(eos_token)) {
+                    fork_hit_eos = true;
+                    break;
+                }
+            }
         }
         spule_session_destroy(fs);
     }
 
     out_tokens.clear();
     total_stats = pf_stats;
+    decode_steps = 0;
     const auto t0 = std::chrono::steady_clock::now();
-    while (out_tokens.size() < max_tokens) {
+    bool hit_eos = false;
+    while (out_tokens.size() < max_tokens && !hit_eos) {
         uint32_t buf[8] = {};
         uint32_t got = 0;
         SpuleDecodeStats st{};
@@ -423,10 +438,17 @@ int run_decode_once(
             spule_session_destroy(sess);
             return 1;
         }
+        ++decode_steps;
         total_stats.decode_ms += st.decode_ms;
         total_stats.mtp_drafts_proposed += st.mtp_drafts_proposed;
         total_stats.mtp_drafts_accepted += st.mtp_drafts_accepted;
-        for (uint32_t i = 0; i < got; ++i) out_tokens.push_back(buf[i]);
+        for (uint32_t i = 0; i < got; ++i) {
+            out_tokens.push_back(buf[i]);
+            if (eos_token >= 0 && buf[i] == static_cast<uint32_t>(eos_token)) {
+                hit_eos = true;
+                break;
+            }
+        }
     }
     const auto t1 = std::chrono::steady_clock::now();
     wall_decode_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -516,9 +538,10 @@ int run_model(const RunModelOptions& opt) {
             static_cast<double>(info.weight_bytes) / kBytesPerGiB,
             static_cast<double>(info.pool_bytes) / kBytesPerGiB);
 
+        uint32_t decode_steps = 0;
         const int rc = run_decode_once(
-            engine, prompt, opt.max_tokens, opt.prefix_cache_len, test_fork,
-            out_toks, stats, wall_dec_ms);
+            engine, prompt, opt.max_tokens, opt.prefix_cache_len, opt.eos_token, test_fork,
+            out_toks, stats, wall_dec_ms, decode_steps);
         spule_close(engine);
         if (rc != 0) return rc;
 
@@ -536,16 +559,16 @@ int run_model(const RunModelOptions& opt) {
             : 0.0;
         if (opt.prefix_cache_len > 0 && opt.prefix_cache_len < prompt.size()) {
             std::printf(
-                "  prompt_len=%zu cached=%zu suffix=%zu gen=%zu prefill_ms=%.2f pp_tok_s=%.2f "
+                "  prompt_len=%zu cached=%zu suffix=%zu gen=%zu steps=%u prefill_ms=%.2f pp_tok_s=%.2f "
                 "suffix_pp_tok_s=%.2f decode_ms=%.2f tg_tok_s=%.2f mtp_proposed=%u mtp_accepted=%u\n",
-                prompt.size(), opt.prefix_cache_len, suffix_len, out_toks.size(),
+                prompt.size(), opt.prefix_cache_len, suffix_len, out_toks.size(), decode_steps,
                 stats.prefill_ms, pp_tps, suffix_pp_tps,
                 wall_dec_ms, tg_tps, stats.mtp_drafts_proposed, stats.mtp_drafts_accepted);
         } else {
             std::printf(
-                "  prompt_len=%zu gen=%zu prefill_ms=%.2f pp_tok_s=%.2f decode_ms=%.2f tg_tok_s=%.2f "
+                "  prompt_len=%zu gen=%zu steps=%u prefill_ms=%.2f pp_tok_s=%.2f decode_ms=%.2f tg_tok_s=%.2f "
                 "mtp_proposed=%u mtp_accepted=%u\n",
-                prompt.size(), out_toks.size(), stats.prefill_ms, pp_tps,
+                prompt.size(), out_toks.size(), decode_steps, stats.prefill_ms, pp_tps,
                 wall_dec_ms, tg_tps, stats.mtp_drafts_proposed, stats.mtp_drafts_accepted);
         }
         std::printf("  tokens=[");
@@ -624,6 +647,26 @@ int main(int argc, char** argv) {
             run_opt.mtp_drafts = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (std::strcmp(argv[i], "--prefix-cache-len") == 0 && i + 1 < argc) {
             run_opt.prefix_cache_len = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
+        } else if (std::strcmp(argv[i], "--eos-token") == 0) {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing argument for --eos-token\n");
+                return 2;
+            }
+            const char* arg = argv[++i];
+            if (arg[0] == '\0' || std::isspace(static_cast<unsigned char>(arg[0])) ||
+                arg[0] == '-' || arg[0] == '+') {
+                std::fprintf(stderr, "Invalid --eos-token: %s\n", arg);
+                return 2;
+            }
+            errno = 0;
+            char* end = nullptr;
+            const unsigned long long val = std::strtoull(arg, &end, 10);
+            if (errno == ERANGE || end == arg || *end != '\0' ||
+                val > static_cast<unsigned long long>(std::numeric_limits<uint32_t>::max())) {
+                std::fprintf(stderr, "Invalid --eos-token: %s\n", arg);
+                return 2;
+            }
+            run_opt.eos_token = static_cast<int64_t>(val);
         } else if (std::strcmp(argv[i], "--kv-fp16") == 0) {
             run_opt.kv_fp8 = false;
         } else if (std::strcmp(argv[i], "--verify-mtp") == 0) {

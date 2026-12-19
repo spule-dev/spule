@@ -143,6 +143,37 @@ bool launch_add_f32(const float* a,
                     std::size_t n,
                     hipStream_t stream);
 
+// Fused residual add + RMSNorm: s = a + b; optional out_sum = s; out_norm = rmsnorm(s, w).
+// Exact in-place aliases (out_sum == a/b, out_norm == a/b) are supported;
+// out_sum overlapping out_norm, partial non-identical overlaps with a/b, or
+// outputs overlapping w are rejected (returns false).
+bool launch_add_rmsnorm(const float* a,
+                        const float* b,
+                        const float* w,
+                        float* out_sum,
+                        float* out_norm,
+                        int n_tokens,
+                        int d,
+                        float eps,
+                        hipStream_t stream);
+
+// Fused MTP post-attention norms (n_tokens == 1):
+//   out_res = x + upd; out_ffn = rmsnorm(out_res, ffn_norm_w); out_shortcut = rmsnorm(x, shortcut_norm_w).
+// Outputs {out_res, out_ffn, out_shortcut} must be mutually disjoint and must
+// not overlap {x, ffn_norm_w, shortcut_norm_w}; exact alias out_res == upd is
+// allowed, while out_ffn/out_shortcut overlapping upd or partial overlaps are
+// rejected (returns false).
+bool launch_mtp_post_attn_norms(const float* x,
+                                const float* upd,
+                                const float* ffn_norm_w,
+                                const float* shortcut_norm_w,
+                                float* out_res,
+                                float* out_ffn,
+                                float* out_shortcut,
+                                int d,
+                                float eps,
+                                hipStream_t stream);
+
 // Concatenates pre_fc_norm_embedding(e) [N, D] and pre_fc_norm_hidden(h) [N, D] -> out [N, 2*D].
 bool launch_mtp_concat_norms(const float* e,
                              const float* enorm_w,
