@@ -1548,6 +1548,36 @@ bool test_review_regressions() {
         std::printf("  reg_mtp_fused_norms (vec4/scalar/nt4/d3075/d5120/aliases/overlaps/null): ok\n");
     }
 
+    // (10) M4.0: deterministic single-block indexer_select ordering across repeated runs
+    {
+        const int kv_len = 6396;
+        const int top_k = 2048;
+        const int nt = 4;
+        const int pos0 = kv_len - nt;
+        std::vector<float> h_scores(static_cast<size_t>(nt) * kv_len, -FLT_MAX);
+        for (int t = 0; t < nt; ++t) {
+            for (int j = 0; j <= pos0 + t; ++j) {
+                h_scores[static_cast<size_t>(t) * kv_len + j] = rand_f32(rng, -5.0f, 5.0f);
+            }
+        }
+        DevBuf<float> d_scores;
+        DevBuf<int32_t> d_idx;
+        CHECK(d_scores.upload(h_scores) && d_idx.alloc(static_cast<size_t>(nt) * top_k));
+        std::vector<int32_t> ref_ids;
+        for (int rep = 0; rep < 10; ++rep) {
+            CHECK(launch_indexer_select(d_scores.ptr, d_idx.ptr, pos0, nt, top_k, kv_len, nullptr, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<int32_t> got_ids;
+            CHECK(d_idx.download(got_ids));
+            if (rep == 0) {
+                ref_ids = std::move(got_ids);
+            } else {
+                CHECK(got_ids == ref_ids);
+            }
+        }
+        std::printf("  reg_indexer_select_deterministic (kv=%d, N=%d, 10x exact): ok\n", kv_len, nt);
+    }
+
     return true;
 }
 

@@ -354,7 +354,6 @@ __launch_bounds__(256, 2) __global__
     __shared__ std::uint32_t s_hist[256];
     __shared__ std::uint32_t s_prefix;
     __shared__ std::uint32_t s_rem;
-    __shared__ std::uint32_t s_out_count;
 
     if (threadIdx.x == 0) {
         s_prefix = 0u;
@@ -396,22 +395,36 @@ __launch_bounds__(256, 2) __global__
     }
 
     const std::uint32_t threshold = s_prefix;
-    if (threadIdx.x == 0) s_out_count = 0u;
-    __syncthreads();
-
-    for (int j = static_cast<int>(threadIdx.x); j < valid_kv; j += static_cast<int>(blockDim.x)) {
-        const std::uint32_t key = float_to_ordered_u32(row[j]);
-        if (key > threshold) {
-            const std::uint32_t pos = atomicAdd(&s_out_count, 1u);
-            if (pos < static_cast<std::uint32_t>(top_k)) dst[pos] = j;
-        }
-    }
-    __syncthreads();
-
-    std::uint32_t out_count = s_out_count;
+    std::uint32_t out_count = 0u;
     const int wave = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
     const std::uint32_t lane_mask = (lane == 0) ? 0u : ((1u << lane) - 1u);
+
+    for (int base = 0; base < valid_kv; base += 256) {
+        const int j = base + static_cast<int>(threadIdx.x);
+        const bool gt = (j < valid_kv) && (float_to_ordered_u32(row[j]) > threshold);
+        const std::uint32_t mask = static_cast<std::uint32_t>(__ballot(gt));
+        const std::uint32_t w_rank = static_cast<std::uint32_t>(__popc(mask & lane_mask));
+        const std::uint32_t w_tot = static_cast<std::uint32_t>(__popc(mask));
+        if (lane == 0) s_hist[wave] = w_tot;
+        __syncthreads();
+
+        std::uint32_t w_off = 0u;
+        std::uint32_t blk_tot = 0u;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const std::uint32_t c = s_hist[w];
+            if (w < wave) w_off += c;
+            blk_tot += c;
+        }
+        if (gt) {
+            const std::uint32_t pos = out_count + w_off + w_rank;
+            if (pos < static_cast<std::uint32_t>(top_k)) dst[pos] = j;
+        }
+        out_count += blk_tot;
+        __syncthreads();
+    }
+
     for (int base = 0;
          base < valid_kv && out_count < static_cast<std::uint32_t>(top_k);
          base += 256) {
