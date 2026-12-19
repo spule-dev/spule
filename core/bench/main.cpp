@@ -28,7 +28,7 @@ void print_usage(const char* prog) {
         stderr,
         "Usage: %s [--probe] [--hip-selftest] [--inspect-model <dir>] [--pack-one-moe]\n"
         "          [--run-model <dir>] [--prompt-tokens <csv>] [--prompt-file <path>] [--prefill-len <N>]\n"
-        "          [--max-tokens <N>] [--max-context <N>] [--mtp <drafts>]\n"
+        "          [--max-tokens <N>] [--max-context <N>] [--mtp <drafts>] [--prefix-cache-len <N>]\n"
         "          [--kv-fp16] [--verify-mtp] [--test-fork]\n",
         prog);
 }
@@ -305,6 +305,7 @@ struct RunModelOptions {
     uint32_t max_tokens = 32;
     uint32_t max_context = 4096;
     uint32_t mtp_drafts = 0;
+    size_t prefix_cache_len = 0;
     bool kv_fp8 = true;
     bool verify_mtp = false;
     bool test_fork = false;
@@ -330,21 +331,54 @@ int run_decode_once(
     SpuleEngine* engine,
     const std::vector<uint32_t>& prompt,
     uint32_t max_tokens,
+    size_t prefix_cache_len,
     bool test_fork,
     std::vector<uint32_t>& out_tokens,
     SpuleDecodeStats& total_stats,
     double& wall_decode_ms) {
     SpuleSession* sess = nullptr;
-    if (spule_session_create(engine, &sess) != SPULE_OK) {
-        std::fprintf(stderr, "spule_session_create failed\n");
-        return 1;
-    }
     SpuleDecodeStats pf_stats{};
-    const SpuleStatus pst = spule_prefill(sess, prompt.data(), prompt.size(), nullptr, &pf_stats);
-    if (pst != SPULE_OK) {
-        std::fprintf(stderr, "spule_prefill failed: %s\n", spule_status_str(pst));
-        spule_session_destroy(sess);
-        return 1;
+    if (prefix_cache_len > 0 && prefix_cache_len < prompt.size()) {
+        SpuleSession* base = nullptr;
+        if (spule_session_create(engine, &base) != SPULE_OK) {
+            std::fprintf(stderr, "spule_session_create (base) failed\n");
+            return 1;
+        }
+        SpuleDecodeStats base_pf{};
+        const SpuleStatus bpst =
+            spule_prefill(base, prompt.data(), prefix_cache_len, nullptr, &base_pf);
+        if (bpst != SPULE_OK) {
+            std::fprintf(stderr, "spule_prefill (prefix) failed: %s\n", spule_status_str(bpst));
+            spule_session_destroy(base);
+            return 1;
+        }
+        const SpuleStatus fst = spule_session_fork(engine, base, &sess);
+        spule_session_destroy(base);
+        if (fst != SPULE_OK) {
+            std::fprintf(stderr, "spule_session_fork (prefix) failed: %s\n", spule_status_str(fst));
+            return 1;
+        }
+        std::printf("  prefix-cache: cached=%zu prefix_prefill_ms=%.2f suffix_len=%zu\n",
+                    prefix_cache_len, base_pf.prefill_ms, prompt.size() - prefix_cache_len);
+        const SpuleStatus pst = spule_prefill(
+            sess, prompt.data() + prefix_cache_len, prompt.size() - prefix_cache_len,
+            nullptr, &pf_stats);
+        if (pst != SPULE_OK) {
+            std::fprintf(stderr, "spule_prefill (suffix) failed: %s\n", spule_status_str(pst));
+            spule_session_destroy(sess);
+            return 1;
+        }
+    } else {
+        if (spule_session_create(engine, &sess) != SPULE_OK) {
+            std::fprintf(stderr, "spule_session_create failed\n");
+            return 1;
+        }
+        const SpuleStatus pst = spule_prefill(sess, prompt.data(), prompt.size(), nullptr, &pf_stats);
+        if (pst != SPULE_OK) {
+            std::fprintf(stderr, "spule_prefill failed: %s\n", spule_status_str(pst));
+            spule_session_destroy(sess);
+            return 1;
+        }
     }
 
     SpuleSamplingParams sparams{};
@@ -483,21 +517,37 @@ int run_model(const RunModelOptions& opt) {
             static_cast<double>(info.pool_bytes) / kBytesPerGiB);
 
         const int rc = run_decode_once(
-            engine, prompt, opt.max_tokens, test_fork, out_toks, stats, wall_dec_ms);
+            engine, prompt, opt.max_tokens, opt.prefix_cache_len, test_fork,
+            out_toks, stats, wall_dec_ms);
         spule_close(engine);
         if (rc != 0) return rc;
 
         const double pp_tps = stats.prefill_ms > 0.0
             ? (static_cast<double>(prompt.size()) / (stats.prefill_ms / 1000.0))
             : 0.0;
+        const size_t suffix_len = (opt.prefix_cache_len > 0 && opt.prefix_cache_len < prompt.size())
+            ? (prompt.size() - opt.prefix_cache_len)
+            : prompt.size();
+        const double suffix_pp_tps = stats.prefill_ms > 0.0
+            ? (static_cast<double>(suffix_len) / (stats.prefill_ms / 1000.0))
+            : 0.0;
         const double tg_tps = wall_dec_ms > 0.0
             ? (static_cast<double>(out_toks.size()) / (wall_dec_ms / 1000.0))
             : 0.0;
-        std::printf(
-            "  prompt_len=%zu gen=%zu prefill_ms=%.2f pp_tok_s=%.2f decode_ms=%.2f tg_tok_s=%.2f "
-            "mtp_proposed=%u mtp_accepted=%u\n",
-            prompt.size(), out_toks.size(), stats.prefill_ms, pp_tps,
-            wall_dec_ms, tg_tps, stats.mtp_drafts_proposed, stats.mtp_drafts_accepted);
+        if (opt.prefix_cache_len > 0 && opt.prefix_cache_len < prompt.size()) {
+            std::printf(
+                "  prompt_len=%zu cached=%zu suffix=%zu gen=%zu prefill_ms=%.2f pp_tok_s=%.2f "
+                "suffix_pp_tok_s=%.2f decode_ms=%.2f tg_tok_s=%.2f mtp_proposed=%u mtp_accepted=%u\n",
+                prompt.size(), opt.prefix_cache_len, suffix_len, out_toks.size(),
+                stats.prefill_ms, pp_tps, suffix_pp_tps,
+                wall_dec_ms, tg_tps, stats.mtp_drafts_proposed, stats.mtp_drafts_accepted);
+        } else {
+            std::printf(
+                "  prompt_len=%zu gen=%zu prefill_ms=%.2f pp_tok_s=%.2f decode_ms=%.2f tg_tok_s=%.2f "
+                "mtp_proposed=%u mtp_accepted=%u\n",
+                prompt.size(), out_toks.size(), stats.prefill_ms, pp_tps,
+                wall_dec_ms, tg_tps, stats.mtp_drafts_proposed, stats.mtp_drafts_accepted);
+        }
         std::printf("  tokens=[");
         for (size_t i = 0; i < out_toks.size(); ++i) {
             if (i > 0) std::printf(",");
@@ -572,6 +622,8 @@ int main(int argc, char** argv) {
             run_opt.max_context = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (std::strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) {
             run_opt.mtp_drafts = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (std::strcmp(argv[i], "--prefix-cache-len") == 0 && i + 1 < argc) {
+            run_opt.prefix_cache_len = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
         } else if (std::strcmp(argv[i], "--kv-fp16") == 0) {
             run_opt.kv_fp8 = false;
         } else if (std::strcmp(argv[i], "--verify-mtp") == 0) {

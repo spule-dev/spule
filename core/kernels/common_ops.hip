@@ -138,6 +138,134 @@ __global__ void f16_linear_scalar_kernel(const uint16_t* __restrict__ w_f16,
     }
 }
 
+using LinF16x16 = __attribute__((ext_vector_type(16))) _Float16;
+using LinFloatx8 = __attribute__((ext_vector_type(8))) float;
+using LinFrag = __attribute__((ext_vector_type(8), aligned(16))) std::uint32_t;
+
+__device__ __forceinline__ LinFloatx8 lin_wmma_f16(LinFrag a, LinFrag b, LinFloatx8 c) {
+#if defined(__HIP_DEVICE_COMPILE__) &&                                         \
+    (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) ||   \
+     defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) ||   \
+     defined(__gfx1152__) || defined(__gfx1153__))
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+        __builtin_bit_cast(LinF16x16, a), __builtin_bit_cast(LinF16x16, b), c);
+#else
+    (void)a;
+    (void)b;
+    return c;
+#endif
+}
+
+bool is_rdna3_common_device() {
+    static const bool cached = []() {
+        int dev = 0;
+        if (hipGetDevice(&dev) != hipSuccess) return false;
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
+        return std::strncmp(prop.gcnArchName, "gfx11", 5) == 0;
+    }();
+    return cached;
+}
+
+__launch_bounds__(128) __global__
+    void f16_linear_wmma_kernel(const uint16_t* __restrict__ w_f16,
+                                const float* __restrict__ x,
+                                float* __restrict__ y,
+                                int n_tokens,
+                                int in_dim,
+                                int out_dim,
+                                bool add_to_y) {
+    constexpr int BM = 64;
+    constexpr int BN = 64;
+    constexpr int BK = 32;
+    constexpr int STRIDE = BK + 8;  // 40 halves = 80 B (16 B aligned)
+
+    __shared__ alignas(16) _Float16 sA[BM][STRIDE];
+    __shared__ alignas(16) _Float16 sB[BN][STRIDE];
+
+    const int m0 = static_cast<int>(blockIdx.y) * BM;
+    const int n0 = static_cast<int>(blockIdx.x) * BN;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int wave_m = wave >> 1;  // 0..1
+    const int wave_n = wave & 1;   // 0..1
+    const int l16 = lane & 15;
+    const int half = lane >> 4;
+
+    LinFloatx8 acc[2][2] = {};
+
+    for (int k0 = 0; k0 < in_dim; k0 += BK) {
+        // Load A: 64 * 32 F32 -> F16 via 512 float4 loads (4 per thread)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = tid + i * 128;
+            const int r = idx >> 3;
+            const int c4 = (idx & 7) << 2;
+            const int t = m0 + r;
+            _Float16 h4[4] = {_Float16(0.0f), _Float16(0.0f), _Float16(0.0f), _Float16(0.0f)};
+            if (t < n_tokens) {
+                const float4 xv = *reinterpret_cast<const float4*>(
+                    x + static_cast<std::size_t>(t) * in_dim + k0 + c4);
+                h4[0] = static_cast<_Float16>(xv.x);
+                h4[1] = static_cast<_Float16>(xv.y);
+                h4[2] = static_cast<_Float16>(xv.z);
+                h4[3] = static_cast<_Float16>(xv.w);
+            }
+            uint2 pk;
+            std::memcpy(&pk, h4, 8);
+            *reinterpret_cast<uint2*>(&sA[r][c4]) = pk;
+        }
+        // Load B: 64 * 32 F16 via 256 uint4 loads (2 per thread)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idx = tid + i * 128;
+            const int r = idx >> 2;
+            const int c8 = (idx & 3) << 3;
+            const int col = n0 + r;
+            uint4 wv = make_uint4(0u, 0u, 0u, 0u);
+            if (col < out_dim) {
+                wv = *reinterpret_cast<const uint4*>(
+                    w_f16 + static_cast<std::size_t>(col) * in_dim + k0 + c8);
+            }
+            *reinterpret_cast<uint4*>(&sB[r][c8]) = wv;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int kk = 0; kk < 2; ++kk) {
+            const LinFrag a0 = *reinterpret_cast<const LinFrag*>(&sA[wave_m * 32 + l16][kk * 16]);
+            const LinFrag a1 = *reinterpret_cast<const LinFrag*>(&sA[wave_m * 32 + 16 + l16][kk * 16]);
+            const LinFrag b0 = *reinterpret_cast<const LinFrag*>(&sB[wave_n * 32 + l16][kk * 16]);
+            const LinFrag b1 = *reinterpret_cast<const LinFrag*>(&sB[wave_n * 32 + 16 + l16][kk * 16]);
+            acc[0][0] = lin_wmma_f16(a0, b0, acc[0][0]);
+            acc[0][1] = lin_wmma_f16(a0, b1, acc[0][1]);
+            acc[1][0] = lin_wmma_f16(a1, b0, acc[1][0]);
+            acc[1][1] = lin_wmma_f16(a1, b1, acc[1][1]);
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int col = n0 + wave_n * 32 + nt * 16 + l16;
+            if (col < out_dim) {
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int t = m0 + wave_m * 32 + mt * 16 + 2 * r + half;
+                    if (t < n_tokens) {
+                        float* dst = y + static_cast<std::size_t>(t) * out_dim + col;
+                        const float val = acc[mt][nt][r];
+                        *dst = add_to_y ? (*dst + val) : val;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---------------- 3-Stream Hyper-Connections & Norms ----------------
 
 __global__ void hc_init_streams_kernel(const float* __restrict__ x,
@@ -939,6 +1067,23 @@ bool launch_f16_linear(const uint16_t* d_w_f16,
 
     const bool can_vec =
         (in_dim & 7) == 0 && ptr_aligned_16(d_w_f16) && ptr_aligned_16(d_x);
+    if (can_vec && n_tokens >= 16 && (in_dim & 31) == 0 && (out_dim & 15) == 0 &&
+        is_rdna3_common_device()) {
+        const dim3 grid((out_dim + 63) / 64, (n_tokens + 63) / 64);
+        hipLaunchKernelGGL(f16_linear_wmma_kernel,
+                           grid,
+                           dim3(128),
+                           0,
+                           stream,
+                           d_w_f16,
+                           d_x,
+                           d_y,
+                           n_tokens,
+                           in_dim,
+                           out_dim,
+                           add_to_y);
+        return hipGetLastError() == hipSuccess;
+    }
     if (can_vec) {
         constexpr int kWaves = 4;
         const int blocks_x = (out_dim + kWaves - 1) / kWaves;

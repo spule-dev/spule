@@ -348,9 +348,11 @@ hipError_t launch_bits(const DeviceWeights& w, const _Float16* input, float* par
 // than wmma_core in every measured cell. -1 = keep wmma_core (fewer than 128 rows: unmeasured).
 int policy_tile(const DeviceWeights& w, int rows, int splits) {
     (void)splits;   // the split count is fixed by the numerics; every tile honours it
-    if (rows < 128 || w.codebook != 2 || w.bits < 4 || w.bits > 6) return -1;
+    if (rows < 32 || w.codebook != 2 || w.bits < 2 || w.bits > 8) return -1;
+    if (rows < 64) return 7;          // {32, 128, 32, 32, 8}
+    if (rows < 128) return 1;         // {64, 128, 64, 32, 8}
     if (rows <= 128) return w.output % 256 == 0 && w.output < 16384 ? 6 : 0;
-    if (rows <= 1024) return 4;
+    if (rows <= 1024) return 4;       // {256, 128, 64, 64, 2}
     return 0;
 }
 } // namespace wmma_tiled

@@ -5,10 +5,12 @@
 
 #include <hip/hip_fp16.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
 #include "hadamard.hpp"
+#include "packed_decoder.hpp"
 #include "strix_trellis.h"
 #include "trellis_device.hpp"
 #include "trellis_optimized.hpp"
@@ -18,8 +20,21 @@ namespace spule::kernels {
 namespace {
 
 constexpr size_t kWsAlign = 256u;
+constexpr uint32_t kMaxFastExperts = 2048u;
+constexpr uint32_t kFallbackSliceTokens = 64u;
 
 using Half2Vec = _Float16 __attribute__((ext_vector_type(2)));
+using Half16 = _Float16 __attribute__((ext_vector_type(16)));
+using Frag = uint32_t __attribute__((ext_vector_type(8), aligned(16)));
+using Float8 = float __attribute__((ext_vector_type(8)));
+using U4 = uint32_t __attribute__((ext_vector_type(4)));
+
+struct alignas(16) MoeTask {
+    int32_t expert_id;
+    int32_t start;
+    int32_t count;
+    int32_t pad;
+};
 
 inline size_t align_up_sz(size_t v, size_t a) noexcept {
     return (v + a - 1u) & ~(a - 1u);
@@ -33,11 +48,23 @@ __device__ __forceinline__ float clamped_relu2(float v, float clamp_limit) {
     return t * t;
 }
 
+__device__ __forceinline__ uint32_t wave32_scan_inc(uint32_t v, int lane) {
+    #pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const uint32_t n = __shfl_up(v, d, 32);
+        if (lane >= d) v += n;
+    }
+    return v;
+}
+
 struct MoeWorkspace {
-    _Float16* x_rot = nullptr;   // [R * I]
-    float* raw_w1 = nullptr;     // [R * H]
-    _Float16* h_rot = nullptr;   // [R * H]
-    float* raw_w2 = nullptr;     // [R * I]
+    _Float16* x_rot = nullptr;         // [R * I]
+    float* raw_w1 = nullptr;           // [min(T, 64) * top_k * H] (fallback only)
+    _Float16* h_rot = nullptr;         // [R * H]
+    float* out_routes = nullptr;       // [R * I] (also raw_w2 in fallback)
+    int32_t* sorted_routes = nullptr;  // [R]
+    MoeTask* tasks = nullptr;          // [R]
+    uint32_t* num_tasks = nullptr;     // [1]
     size_t total_bytes = 0;
 };
 
@@ -48,6 +75,8 @@ MoeWorkspace layout_workspace(
     uint32_t I,
     uint32_t H) noexcept {
     const size_t R = static_cast<size_t>(num_tokens) * top_k;
+    const size_t raw_w1_routes =
+        static_cast<size_t>(std::min<uint32_t>(num_tokens, kFallbackSliceTokens)) * top_k;
     size_t off = 0;
     uint8_t* ptr = static_cast<uint8_t*>(base);
 
@@ -56,32 +85,46 @@ MoeWorkspace layout_workspace(
     off = align_up_sz(off + R * I * sizeof(_Float16), kWsAlign);
 
     ws.raw_w1 = ptr ? reinterpret_cast<float*>(ptr + off) : nullptr;
-    off = align_up_sz(off + R * H * sizeof(float), kWsAlign);
+    off = align_up_sz(off + raw_w1_routes * H * sizeof(float), kWsAlign);
 
     ws.h_rot = ptr ? reinterpret_cast<_Float16*>(ptr + off) : nullptr;
     off = align_up_sz(off + R * H * sizeof(_Float16), kWsAlign);
 
-    ws.raw_w2 = ptr ? reinterpret_cast<float*>(ptr + off) : nullptr;
+    ws.out_routes = ptr ? reinterpret_cast<float*>(ptr + off) : nullptr;
     off = align_up_sz(off + R * I * sizeof(float), kWsAlign);
+
+    ws.sorted_routes = ptr ? reinterpret_cast<int32_t*>(ptr + off) : nullptr;
+    off = align_up_sz(off + R * sizeof(int32_t), kWsAlign);
+
+    ws.tasks = ptr ? reinterpret_cast<MoeTask*>(ptr + off) : nullptr;
+    off = align_up_sz(off + R * sizeof(MoeTask), kWsAlign);
+
+    ws.num_tasks = ptr ? reinterpret_cast<uint32_t*>(ptr + off) : nullptr;
+    off = align_up_sz(off + sizeof(uint32_t), kWsAlign);
 
     ws.total_bytes = off;
     return ws;
 }
 
-__global__ __launch_bounds__(32) void moe_prepare_input_kernel(
+// ---------------- Shared Prepare & Reduce Kernels ----------------
+
+__global__ __launch_bounds__(128) void moe_prepare_input_kernel(
     const float* __restrict__ d_input,
     const int32_t* __restrict__ d_expert_ids,
     const loader::ExpertDescriptor* __restrict__ d_w1_desc,
     const uint16_t* __restrict__ d_w1_suh,
     _Float16* __restrict__ d_x_rot,
+    uint32_t num_routes,
     uint32_t num_experts,
     uint32_t top_k,
     uint32_t I) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
     const uint32_t blk = blockIdx.x;
-    const uint32_t route = blockIdx.y;
-    const uint32_t tok = route / top_k;
-    const int lane = threadIdx.x;
+    const uint32_t route = blockIdx.y * 4u + static_cast<uint32_t>(wave);
+    if (route >= num_routes) return;
 
+    const uint32_t tok = route / top_k;
     const int32_t e = d_expert_ids[route];
     const size_t out_base = static_cast<size_t>(route) * I + static_cast<size_t>(blk) * 128u;
     if (e < 0 || static_cast<uint32_t>(e) >= num_experts) {
@@ -108,6 +151,1046 @@ __global__ __launch_bounds__(32) void moe_prepare_input_kernel(
         d_x_rot[out_base + lane + 32 * j] = _Float16(v[j]);
     }
 }
+
+__global__ __launch_bounds__(128) void moe_prepare_input_shared_kernel(
+    const float* __restrict__ d_input,
+    const uint16_t* __restrict__ d_w1_suh,
+    _Float16* __restrict__ d_x_rot,
+    uint32_t num_tokens,
+    uint32_t I) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const uint32_t blk = blockIdx.x;
+    const uint32_t tok = blockIdx.y * 4u + static_cast<uint32_t>(wave);
+    if (tok >= num_tokens) return;
+
+    const size_t base = static_cast<size_t>(tok) * I + static_cast<size_t>(blk) * 128u;
+    const size_t suh_base = static_cast<size_t>(blk) * 128u;
+    float v[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int idx = lane + 32 * j;
+        v[j] = d_input[base + idx] * __half2float(__ushort_as_half(d_w1_suh[suh_base + idx]));
+    }
+    strix_trellis::hadamard128(v);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        d_x_rot[base + lane + 32 * j] = _Float16(v[j]);
+    }
+}
+
+__global__ __launch_bounds__(128) void moe_prepare_input_sorted_kernel(
+    const float* __restrict__ d_input,
+    const int32_t* __restrict__ d_expert_ids,
+    const int32_t* __restrict__ d_sorted_routes,
+    const loader::ExpertDescriptor* __restrict__ d_w1_desc,
+    const uint16_t* __restrict__ d_w1_suh,
+    _Float16* __restrict__ d_x_rot,
+    uint32_t num_routes,
+    uint32_t num_experts,
+    uint32_t top_k,
+    uint32_t I) {
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const uint32_t blk = blockIdx.x;
+    const uint32_t s_pos = blockIdx.y * 4u + static_cast<uint32_t>(wave);
+    if (s_pos >= num_routes) return;
+
+    const int32_t orig_route = d_sorted_routes[s_pos];
+    const size_t out_base = static_cast<size_t>(s_pos) * I + static_cast<size_t>(blk) * 128u;
+    if (orig_route < 0) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            d_x_rot[out_base + lane + 32 * j] = _Float16(0.0f);
+        }
+        return;
+    }
+
+    const int32_t e = d_expert_ids[orig_route];
+    if (e < 0 || static_cast<uint32_t>(e) >= num_experts) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            d_x_rot[out_base + lane + 32 * j] = _Float16(0.0f);
+        }
+        return;
+    }
+
+    const uint32_t tok = static_cast<uint32_t>(orig_route) / top_k;
+    const loader::ExpertDescriptor desc = d_w1_desc[e];
+    const size_t in_base = static_cast<size_t>(tok) * I + static_cast<size_t>(blk) * 128u;
+    const size_t suh_base = static_cast<size_t>(desc.suh_elem_offset) + static_cast<size_t>(blk) * 128u;
+
+    float v[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int idx = lane + 32 * j;
+        v[j] = d_input[in_base + idx] * __half2float(__ushort_as_half(d_w1_suh[suh_base + idx]));
+    }
+    strix_trellis::hadamard128(v);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        d_x_rot[out_base + lane + 32 * j] = _Float16(v[j]);
+    }
+}
+
+__global__ __launch_bounds__(256) void moe_weighted_reduce_kernel(
+    const float* __restrict__ d_out_routes,
+    const int32_t* __restrict__ d_expert_ids,
+    const float* __restrict__ d_expert_weights,
+    float* __restrict__ d_output,
+    uint32_t num_experts,
+    uint32_t top_k,
+    uint32_t I,
+    float routed_scale) {
+    const uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t tok = blockIdx.y;
+    if (col >= I) return;
+
+    float acc = 0.0f;
+    for (uint32_t slot = 0; slot < top_k; ++slot) {
+        const uint32_t route = tok * top_k + slot;
+        const int32_t e = d_expert_ids[route];
+        const float wt = d_expert_weights[route] * routed_scale;
+        if (wt == 0.0f || e < 0 || static_cast<uint32_t>(e) >= num_experts) {
+            continue;
+        }
+        acc = fmaf(d_out_routes[static_cast<size_t>(route) * I + col], wt, acc);
+    }
+    d_output[static_cast<size_t>(tok) * I + col] = acc;
+}
+
+// ---------------- Device-Side Bucket Sort (zero host sync) ----------------
+
+__global__ __launch_bounds__(512) void moe_bucket_sort_kernel(
+    const int32_t* __restrict__ d_expert_ids,
+    uint32_t num_routes,
+    uint32_t num_experts,
+    uint32_t task_bm,
+    int32_t* __restrict__ d_sorted_routes,
+    MoeTask* __restrict__ d_tasks,
+    uint32_t* __restrict__ d_num_tasks) {
+    __shared__ uint32_t s_counts[kMaxFastExperts];
+    __shared__ uint32_t s_offsets[kMaxFastExperts];
+    __shared__ uint32_t s_wave_c[16];
+    __shared__ uint32_t s_wave_t[16];
+
+    const uint32_t tid = threadIdx.x;
+    const int wave = static_cast<int>(tid >> 5);
+    const int lane = static_cast<int>(tid & 31);
+
+    for (uint32_t e = tid; e < num_experts; e += 512u) {
+        s_counts[e] = 0u;
+    }
+    __syncthreads();
+
+    for (uint32_t r = tid; r < num_routes; r += 512u) {
+        const int32_t e = d_expert_ids[r];
+        if (e >= 0 && static_cast<uint32_t>(e) < num_experts) {
+            atomicAdd(&s_counts[e], 1u);
+        }
+    }
+    __syncthreads();
+
+    uint32_t run_off = 0u;
+    uint32_t run_task = 0u;
+    for (uint32_t base = 0u; base < num_experts; base += 512u) {
+        const uint32_t e = base + tid;
+        const uint32_t c = (e < num_experts) ? s_counts[e] : 0u;
+        const uint32_t nt = (c + task_bm - 1u) / task_bm;
+        const uint32_t inc_c = wave32_scan_inc(c, lane);
+        const uint32_t inc_t = wave32_scan_inc(nt, lane);
+        if (lane == 31) {
+            s_wave_c[wave] = inc_c;
+            s_wave_t[wave] = inc_t;
+        }
+        __syncthreads();
+
+        if (wave == 0) {
+            const uint32_t wc = (lane < 16) ? s_wave_c[lane] : 0u;
+            const uint32_t wt = (lane < 16) ? s_wave_t[lane] : 0u;
+            const uint32_t sc = wave32_scan_inc(wc, lane);
+            const uint32_t st = wave32_scan_inc(wt, lane);
+            if (lane < 16) {
+                s_wave_c[lane] = sc;
+                s_wave_t[lane] = st;
+            }
+        }
+        __syncthreads();
+
+        const uint32_t w_off_c = (wave > 0) ? s_wave_c[wave - 1] : 0u;
+        const uint32_t w_off_t = (wave > 0) ? s_wave_t[wave - 1] : 0u;
+        if (e < num_experts) {
+            const uint32_t e_off = run_off + w_off_c + inc_c - c;
+            s_offsets[e] = e_off;
+            const uint32_t t0 = run_task + w_off_t + inc_t - nt;
+            for (uint32_t k = 0u; k < nt; ++k) {
+                const uint32_t st = e_off + k * task_bm;
+                const uint32_t cnt = min(task_bm, c - k * task_bm);
+                d_tasks[t0 + k] = MoeTask{static_cast<int32_t>(e), static_cast<int32_t>(st),
+                                          static_cast<int32_t>(cnt), 0};
+            }
+        }
+        run_off += s_wave_c[15];
+        run_task += s_wave_t[15];
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        d_num_tasks[0] = run_task;
+    }
+    for (uint32_t e = tid; e < num_experts; e += 512u) {
+        s_counts[e] = s_offsets[e];
+    }
+    for (uint32_t p = run_off + tid; p < num_routes; p += 512u) {
+        d_sorted_routes[p] = -1;
+    }
+    __syncthreads();
+
+    for (uint32_t r = tid; r < num_routes; r += 512u) {
+        const int32_t e = d_expert_ids[r];
+        if (e >= 0 && static_cast<uint32_t>(e) < num_experts) {
+            const uint32_t pos = atomicAdd(&s_counts[e], 1u);
+            d_sorted_routes[pos] = static_cast<int32_t>(r);
+        }
+    }
+}
+
+// ---------------- Path A: Fused Single-Token Decode (T = 1) ----------------
+// Pre-rotated x_rot is read via L1 cache (no redundant per-CTA H128 or s_x LDS).
+
+template <int Bits>
+__global__ __launch_bounds__(256) void moe_w1_fused_decode_kernel(
+    const uint8_t* __restrict__ d_w1_trellis,
+    const loader::ExpertDescriptor* __restrict__ d_w1_desc,
+    const uint16_t* __restrict__ d_w1_svh,
+    const loader::ExpertDescriptor* __restrict__ d_w2_desc,
+    const uint16_t* __restrict__ d_w2_suh,
+    const _Float16* __restrict__ d_x_rot,
+    const int32_t* __restrict__ d_expert_ids,
+    _Float16* __restrict__ d_h_rot,
+    uint32_t num_experts,
+    uint32_t I,
+    uint32_t H,
+    float clamp_scale) {
+    const uint32_t route = blockIdx.y;
+    const uint32_t col_blk = blockIdx.x;
+    const uint32_t col_base = col_blk * 128u;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    const int32_t e = d_expert_ids[route];
+    if (e < 0 || static_cast<uint32_t>(e) >= num_experts) {
+        if (wave == 0) {
+            const size_t out_base = static_cast<size_t>(route) * H + col_base;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                d_h_rot[out_base + lane + 32 * j] = _Float16(0.0f);
+            }
+        }
+        return;
+    }
+
+    __shared__ float s_y[128];
+
+    const loader::ExpertDescriptor w1d = d_w1_desc[e];
+    const int tile_n = __builtin_amdgcn_readfirstlane(static_cast<int>(col_blk) * 8 + wave);
+    const int k_tiles = static_cast<int>(I / 16u);
+    const int n_tiles = static_cast<int>(H / 16u);
+    const size_t tile_stride = static_cast<size_t>(n_tiles) * (Bits * 8);
+    const uint32_t* cur_ptr =
+        reinterpret_cast<const uint32_t*>(d_w1_trellis + w1d.trellis_byte_offset) +
+        static_cast<size_t>(tile_n) * (Bits * 8);
+    const auto* x_u32 = reinterpret_cast<const uint32_t*>(d_x_rot + static_cast<size_t>(route) * I);
+
+    using Reader = strix_trellis::packed_decode::SaddrLane<Bits>;
+    typename Reader::Raw raw = Reader::issue(cur_ptr);
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+
+    for (int k = 0; k < k_tiles; ++k) {
+        typename Reader::Raw next_raw{};
+        if (k + 1 < k_tiles) {
+            next_raw = Reader::issue(cur_ptr + tile_stride);
+        }
+        Reader tile(raw);
+        const int u_off = k * 8 + (lane & 3);
+        const Half2Vec act0 = __builtin_bit_cast(Half2Vec, x_u32[u_off]);
+        const Half2Vec act1 = __builtin_bit_cast(Half2Vec, x_u32[u_off + 4]);
+
+        const Half2Vec w0 = __builtin_bit_cast(
+            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<0>(), tile.template state<1>()));
+        const Half2Vec w1 = __builtin_bit_cast(
+            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<2>(), tile.template state<3>()));
+        const Half2Vec w2 = __builtin_bit_cast(
+            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<4>(), tile.template state<5>()));
+        const Half2Vec w3 = __builtin_bit_cast(
+            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<6>(), tile.template state<7>()));
+
+        sum0 = __builtin_amdgcn_fdot2(w0, act0, sum0, false);
+        sum0 = __builtin_amdgcn_fdot2(w1, act1, sum0, false);
+        sum1 = __builtin_amdgcn_fdot2(w2, act0, sum1, false);
+        sum1 = __builtin_amdgcn_fdot2(w3, act1, sum1, false);
+
+        raw = next_raw;
+        cur_ptr += tile_stride;
+    }
+
+    sum0 += __shfl_down(sum0, 2, 4);
+    sum0 += __shfl_down(sum0, 1, 4);
+    sum1 += __shfl_down(sum1, 2, 4);
+    sum1 += __shfl_down(sum1, 1, 4);
+    if (!(lane & 3)) {
+        const int c0 = wave * 16 + (lane >> 2);
+        s_y[c0] = sum0;
+        s_y[c0 + 8] = sum1;
+    }
+    __syncthreads();
+
+    if (wave == 0) {
+        const loader::ExpertDescriptor w2d = d_w2_desc[e];
+        const size_t svh_base = static_cast<size_t>(w1d.svh_elem_offset) + col_base;
+        const size_t suh_base = static_cast<size_t>(w2d.suh_elem_offset) + col_base;
+        const size_t out_base = static_cast<size_t>(route) * H + col_base;
+
+        float v[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            v[j] = s_y[lane + 32 * j];
+        }
+        strix_trellis::hadamard128(v);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int idx = lane + 32 * j;
+            const float act_in = v[j] * __half2float(__ushort_as_half(d_w1_svh[svh_base + idx]));
+            const float act_out = clamped_relu2(act_in, clamp_scale);
+            v[j] = act_out * __half2float(__ushort_as_half(d_w2_suh[suh_base + idx]));
+        }
+        strix_trellis::hadamard128(v);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            d_h_rot[out_base + lane + 32 * j] = _Float16(v[j]);
+        }
+    }
+}
+
+template <int Bits>
+__global__ __launch_bounds__(256) void moe_w2_fused_decode_kernel(
+    const uint8_t* __restrict__ d_w2_trellis,
+    const loader::ExpertDescriptor* __restrict__ d_w2_desc,
+    const uint16_t* __restrict__ d_w2_svh,
+    const _Float16* __restrict__ d_h_rot,
+    const int32_t* __restrict__ d_expert_ids,
+    float* __restrict__ d_out_routes,
+    uint32_t num_experts,
+    uint32_t H,
+    uint32_t I) {
+    const uint32_t route = blockIdx.y;
+    const uint32_t col_blk = blockIdx.x;
+    const uint32_t col_base = col_blk * 128u;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    const int32_t e = d_expert_ids[route];
+    if (e < 0 || static_cast<uint32_t>(e) >= num_experts) {
+        if (wave == 0) {
+            const size_t out_base = static_cast<size_t>(route) * I + col_base;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                d_out_routes[out_base + lane + 32 * j] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    __shared__ float s_y[128];
+
+    const loader::ExpertDescriptor w2d = d_w2_desc[e];
+    const int tile_n = __builtin_amdgcn_readfirstlane(static_cast<int>(col_blk) * 8 + wave);
+    const int k_tiles = static_cast<int>(H / 16u);
+    const int n_tiles = static_cast<int>(I / 16u);
+    const size_t tile_stride = static_cast<size_t>(n_tiles) * (Bits * 8);
+    const uint32_t* cur_ptr =
+        reinterpret_cast<const uint32_t*>(d_w2_trellis + w2d.trellis_byte_offset) +
+        static_cast<size_t>(tile_n) * (Bits * 8);
+    const auto* h_u32 = reinterpret_cast<const uint32_t*>(d_h_rot + static_cast<size_t>(route) * H);
+
+    // Direct L1-cached uint32_t reads — eliminates 32 per-chunk LDS barriers!
+    using Reader = strix_trellis::packed_decode::SaddrLane<Bits>;
+    typename Reader::Raw raw = Reader::issue(cur_ptr);
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+
+    for (int k = 0; k < k_tiles; ++k) {
+        typename Reader::Raw next_raw{};
+        if (k + 1 < k_tiles) {
+            next_raw = Reader::issue(cur_ptr + tile_stride);
+        }
+        Reader tile(raw);
+        const int u_off = k * 8 + (lane & 3);
+        const Half2Vec act0 = __builtin_bit_cast(Half2Vec, h_u32[u_off]);
+        const Half2Vec act1 = __builtin_bit_cast(Half2Vec, h_u32[u_off + 4]);
+
+        const Half2Vec w0 = __builtin_bit_cast(
+            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<0>(), tile.template state<1>()));
+        const Half2Vec w1 = __builtin_bit_cast(
+            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<2>(), tile.template state<3>()));
+        const Half2Vec w2 = __builtin_bit_cast(
+            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<4>(), tile.template state<5>()));
+        const Half2Vec w3 = __builtin_bit_cast(
+            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<6>(), tile.template state<7>()));
+
+        sum0 = __builtin_amdgcn_fdot2(w0, act0, sum0, false);
+        sum0 = __builtin_amdgcn_fdot2(w1, act1, sum0, false);
+        sum1 = __builtin_amdgcn_fdot2(w2, act0, sum1, false);
+        sum1 = __builtin_amdgcn_fdot2(w3, act1, sum1, false);
+
+        raw = next_raw;
+        cur_ptr += tile_stride;
+    }
+
+    sum0 += __shfl_down(sum0, 2, 4);
+    sum0 += __shfl_down(sum0, 1, 4);
+    sum1 += __shfl_down(sum1, 2, 4);
+    sum1 += __shfl_down(sum1, 1, 4);
+    if (!(lane & 3)) {
+        const int c0 = wave * 16 + (lane >> 2);
+        s_y[c0] = sum0;
+        s_y[c0 + 8] = sum1;
+    }
+    __syncthreads();
+
+    if (wave == 0) {
+        const size_t svh_base = static_cast<size_t>(w2d.svh_elem_offset) + col_base;
+        const size_t out_base = static_cast<size_t>(route) * I + col_base;
+        float v[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            v[j] = s_y[lane + 32 * j];
+        }
+        strix_trellis::hadamard128(v);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int idx = lane + 32 * j;
+            d_out_routes[out_base + idx] =
+                v[j] * __half2float(__ushort_as_half(d_w2_svh[svh_base + idx]));
+        }
+    }
+}
+
+// ---------------- Path B1: Grouped Multi-Token Decode (2 <= T <= 8) ----------------
+// Pre-rotated x_rot & direct L1-cached h_rot reads, MaxRows=4 or 8, fast count==1 branch.
+
+template <int Bits, int MaxRows>
+__global__ __launch_bounds__(256) void moe_w1_grouped_decode_kernel(
+    const uint8_t* __restrict__ d_w1_trellis,
+    const loader::ExpertDescriptor* __restrict__ d_w1_desc,
+    const uint16_t* __restrict__ d_w1_svh,
+    const loader::ExpertDescriptor* __restrict__ d_w2_desc,
+    const uint16_t* __restrict__ d_w2_suh,
+    const _Float16* __restrict__ d_x_rot,
+    const MoeTask* __restrict__ d_tasks,
+    const uint32_t* __restrict__ d_num_tasks,
+    _Float16* __restrict__ d_h_rot,
+    uint32_t I,
+    uint32_t H,
+    float clamp_scale) {
+    if (blockIdx.y >= d_num_tasks[0]) return;
+    const MoeTask task = d_tasks[blockIdx.y];
+    const int32_t e = task.expert_id;
+    const int start = task.start;
+    const int count = task.count;
+
+    const uint32_t col_blk = blockIdx.x;
+    const uint32_t col_base = col_blk * 128u;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float s_y[128];
+
+    const loader::ExpertDescriptor w1d = d_w1_desc[e];
+    const loader::ExpertDescriptor w2d = d_w2_desc[e];
+    const size_t svh_base = static_cast<size_t>(w1d.svh_elem_offset) + col_base;
+    const size_t suh_base = static_cast<size_t>(w2d.suh_elem_offset) + col_base;
+
+    const int tile_n = __builtin_amdgcn_readfirstlane(static_cast<int>(col_blk) * 8 + wave);
+    const int k_tiles = static_cast<int>(I / 16u);
+    const int n_tiles = static_cast<int>(H / 16u);
+    const size_t tile_stride = static_cast<size_t>(n_tiles) * (Bits * 8);
+    const uint32_t* cur_ptr =
+        reinterpret_cast<const uint32_t*>(d_w1_trellis + w1d.trellis_byte_offset) +
+        static_cast<size_t>(tile_n) * (Bits * 8);
+    const uint32_t x_u32_stride = I >> 1;
+    const auto* x_u32_base =
+        reinterpret_cast<const uint32_t*>(d_x_rot + static_cast<size_t>(start) * I);
+
+    using Reader = strix_trellis::packed_decode::SaddrLane<Bits>;
+    typename Reader::Raw raw = Reader::issue(cur_ptr);
+
+    // Fast path for unshared expert (very common during MTP verify N=2..4).
+    if (count == 1) {
+        float s0 = 0.0f;
+        float s1 = 0.0f;
+        for (int k = 0; k < k_tiles; ++k) {
+            typename Reader::Raw next_raw{};
+            if (k + 1 < k_tiles) {
+                next_raw = Reader::issue(cur_ptr + tile_stride);
+            }
+            Reader tile(raw);
+            const int u_off = k * 8 + (lane & 3);
+            const Half2Vec act0 = __builtin_bit_cast(Half2Vec, x_u32_base[u_off]);
+            const Half2Vec act1 = __builtin_bit_cast(Half2Vec, x_u32_base[u_off + 4]);
+            const Half2Vec w0 = __builtin_bit_cast(
+                Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<0>(), tile.template state<1>()));
+            const Half2Vec w1 = __builtin_bit_cast(
+                Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<2>(), tile.template state<3>()));
+            const Half2Vec w2 = __builtin_bit_cast(
+                Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<4>(), tile.template state<5>()));
+            const Half2Vec w3 = __builtin_bit_cast(
+                Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<6>(), tile.template state<7>()));
+            s0 = __builtin_amdgcn_fdot2(w0, act0, s0, false);
+            s0 = __builtin_amdgcn_fdot2(w1, act1, s0, false);
+            s1 = __builtin_amdgcn_fdot2(w2, act0, s1, false);
+            s1 = __builtin_amdgcn_fdot2(w3, act1, s1, false);
+            raw = next_raw;
+            cur_ptr += tile_stride;
+        }
+        s0 += __shfl_down(s0, 2, 4);
+        s0 += __shfl_down(s0, 1, 4);
+        s1 += __shfl_down(s1, 2, 4);
+        s1 += __shfl_down(s1, 1, 4);
+        if (!(lane & 3)) {
+            const int c0 = wave * 16 + (lane >> 2);
+            s_y[c0] = s0;
+            s_y[c0 + 8] = s1;
+        }
+        __syncthreads();
+        if (wave == 0) {
+            float v[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                v[j] = s_y[lane + 32 * j];
+            }
+            strix_trellis::hadamard128(v);
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int idx = lane + 32 * j;
+                const float act_in =
+                    v[j] * __half2float(__ushort_as_half(d_w1_svh[svh_base + idx]));
+                const float act_out = clamped_relu2(act_in, clamp_scale);
+                v[j] = act_out * __half2float(__ushort_as_half(d_w2_suh[suh_base + idx]));
+            }
+            strix_trellis::hadamard128(v);
+            const size_t out_base = static_cast<size_t>(start) * H + col_base;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                d_h_rot[out_base + lane + 32 * j] = _Float16(v[j]);
+            }
+        }
+        return;
+    }
+
+    float sums[MaxRows][2] = {};
+    for (int k = 0; k < k_tiles; ++k) {
+        typename Reader::Raw next_raw{};
+        if (k + 1 < k_tiles) {
+            next_raw = Reader::issue(cur_ptr + tile_stride);
+        }
+        Reader tile(raw);
+        const Half2Vec w0 = __builtin_bit_cast(
+            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<0>(), tile.template state<1>()));
+        const Half2Vec w1 = __builtin_bit_cast(
+            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<2>(), tile.template state<3>()));
+        const Half2Vec w2 = __builtin_bit_cast(
+            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<4>(), tile.template state<5>()));
+        const Half2Vec w3 = __builtin_bit_cast(
+            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<6>(), tile.template state<7>()));
+        const int u_off = k * 8 + (lane & 3);
+
+        #pragma unroll
+        for (int u = 0; u < MaxRows; ++u) {
+            if (u < count) {
+                const uint32_t* ar = x_u32_base + static_cast<size_t>(u) * x_u32_stride + u_off;
+                const Half2Vec act0 = __builtin_bit_cast(Half2Vec, ar[0]);
+                const Half2Vec act1 = __builtin_bit_cast(Half2Vec, ar[4]);
+                sums[u][0] = __builtin_amdgcn_fdot2(w0, act0, sums[u][0], false);
+                sums[u][0] = __builtin_amdgcn_fdot2(w1, act1, sums[u][0], false);
+                sums[u][1] = __builtin_amdgcn_fdot2(w2, act0, sums[u][1], false);
+                sums[u][1] = __builtin_amdgcn_fdot2(w3, act1, sums[u][1], false);
+            }
+        }
+        raw = next_raw;
+        cur_ptr += tile_stride;
+    }
+
+    #pragma unroll
+    for (int u = 0; u < MaxRows; ++u) {
+        if (u < count) {
+            float s0 = sums[u][0];
+            float s1 = sums[u][1];
+            s0 += __shfl_down(s0, 2, 4);
+            s0 += __shfl_down(s0, 1, 4);
+            s1 += __shfl_down(s1, 2, 4);
+            s1 += __shfl_down(s1, 1, 4);
+            if (!(lane & 3)) {
+                const int c0 = wave * 16 + (lane >> 2);
+                s_y[c0] = s0;
+                s_y[c0 + 8] = s1;
+            }
+            __syncthreads();
+            if (wave == 0) {
+                float v[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    v[j] = s_y[lane + 32 * j];
+                }
+                strix_trellis::hadamard128(v);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int idx = lane + 32 * j;
+                    const float act_in =
+                        v[j] * __half2float(__ushort_as_half(d_w1_svh[svh_base + idx]));
+                    const float act_out = clamped_relu2(act_in, clamp_scale);
+                    v[j] = act_out * __half2float(__ushort_as_half(d_w2_suh[suh_base + idx]));
+                }
+                strix_trellis::hadamard128(v);
+                const size_t out_base = static_cast<size_t>(start + u) * H + col_base;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    d_h_rot[out_base + lane + 32 * j] = _Float16(v[j]);
+                }
+            }
+            if (u + 1 < count) __syncthreads();
+        }
+    }
+}
+
+template <int Bits, int MaxRows>
+__global__ __launch_bounds__(256) void moe_w2_grouped_decode_kernel(
+    const uint8_t* __restrict__ d_w2_trellis,
+    const loader::ExpertDescriptor* __restrict__ d_w2_desc,
+    const uint16_t* __restrict__ d_w2_svh,
+    const _Float16* __restrict__ d_h_rot,
+    const int32_t* __restrict__ d_sorted_routes,
+    const MoeTask* __restrict__ d_tasks,
+    const uint32_t* __restrict__ d_num_tasks,
+    float* __restrict__ d_out_routes,
+    uint32_t H,
+    uint32_t I) {
+    if (blockIdx.y >= d_num_tasks[0]) return;
+    const MoeTask task = d_tasks[blockIdx.y];
+    const int32_t e = task.expert_id;
+    const int start = task.start;
+    const int count = task.count;
+
+    const uint32_t col_blk = blockIdx.x;
+    const uint32_t col_base = col_blk * 128u;
+    const int tid = threadIdx.x;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float s_y[128];
+    __shared__ int32_t s_routes[MaxRows];
+
+    if (tid < count) {
+        s_routes[tid] = d_sorted_routes[start + tid];
+    }
+
+    const loader::ExpertDescriptor w2d = d_w2_desc[e];
+    const size_t svh_base = static_cast<size_t>(w2d.svh_elem_offset) + col_base;
+    const int tile_n = __builtin_amdgcn_readfirstlane(static_cast<int>(col_blk) * 8 + wave);
+    const int k_tiles = static_cast<int>(H / 16u);
+    const int n_tiles = static_cast<int>(I / 16u);
+    const size_t tile_stride = static_cast<size_t>(n_tiles) * (Bits * 8);
+    const uint32_t* cur_ptr =
+        reinterpret_cast<const uint32_t*>(d_w2_trellis + w2d.trellis_byte_offset) +
+        static_cast<size_t>(tile_n) * (Bits * 8);
+    const uint32_t h_u32_stride = H >> 1;
+    const auto* h_u32_base =
+        reinterpret_cast<const uint32_t*>(d_h_rot + static_cast<size_t>(start) * H);
+
+    // Direct L1-cached uint32_t reads — eliminates all 32 per-chunk LDS barriers!
+    using Reader = strix_trellis::packed_decode::SaddrLane<Bits>;
+    typename Reader::Raw raw = Reader::issue(cur_ptr);
+
+    if (count == 1) {
+        float s0 = 0.0f;
+        float s1 = 0.0f;
+        for (int k = 0; k < k_tiles; ++k) {
+            typename Reader::Raw next_raw{};
+            if (k + 1 < k_tiles) {
+                next_raw = Reader::issue(cur_ptr + tile_stride);
+            }
+            Reader tile(raw);
+            const int u_off = k * 8 + (lane & 3);
+            const Half2Vec act0 = __builtin_bit_cast(Half2Vec, h_u32_base[u_off]);
+            const Half2Vec act1 = __builtin_bit_cast(Half2Vec, h_u32_base[u_off + 4]);
+            const Half2Vec w0 = __builtin_bit_cast(
+                Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<0>(), tile.template state<1>()));
+            const Half2Vec w1 = __builtin_bit_cast(
+                Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<2>(), tile.template state<3>()));
+            const Half2Vec w2 = __builtin_bit_cast(
+                Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<4>(), tile.template state<5>()));
+            const Half2Vec w3 = __builtin_bit_cast(
+                Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<6>(), tile.template state<7>()));
+            s0 = __builtin_amdgcn_fdot2(w0, act0, s0, false);
+            s0 = __builtin_amdgcn_fdot2(w1, act1, s0, false);
+            s1 = __builtin_amdgcn_fdot2(w2, act0, s1, false);
+            s1 = __builtin_amdgcn_fdot2(w3, act1, s1, false);
+            raw = next_raw;
+            cur_ptr += tile_stride;
+        }
+        s0 += __shfl_down(s0, 2, 4);
+        s0 += __shfl_down(s0, 1, 4);
+        s1 += __shfl_down(s1, 2, 4);
+        s1 += __shfl_down(s1, 1, 4);
+        if (!(lane & 3)) {
+            const int c0 = wave * 16 + (lane >> 2);
+            s_y[c0] = s0;
+            s_y[c0 + 8] = s1;
+        }
+        __syncthreads();
+        if (wave == 0) {
+            float v[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                v[j] = s_y[lane + 32 * j];
+            }
+            strix_trellis::hadamard128(v);
+            const int orig_route = s_routes[0];
+            const size_t out_base = static_cast<size_t>(orig_route) * I + col_base;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int idx = lane + 32 * j;
+                d_out_routes[out_base + idx] =
+                    v[j] * __half2float(__ushort_as_half(d_w2_svh[svh_base + idx]));
+            }
+        }
+        return;
+    }
+
+    float sums[MaxRows][2] = {};
+    for (int k = 0; k < k_tiles; ++k) {
+        typename Reader::Raw next_raw{};
+        if (k + 1 < k_tiles) {
+            next_raw = Reader::issue(cur_ptr + tile_stride);
+        }
+        Reader tile(raw);
+        const Half2Vec w0 = __builtin_bit_cast(
+            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<0>(), tile.template state<1>()));
+        const Half2Vec w1 = __builtin_bit_cast(
+            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<2>(), tile.template state<3>()));
+        const Half2Vec w2 = __builtin_bit_cast(
+            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<4>(), tile.template state<5>()));
+        const Half2Vec w3 = __builtin_bit_cast(
+            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<6>(), tile.template state<7>()));
+        const int u_off = k * 8 + (lane & 3);
+
+        #pragma unroll
+        for (int u = 0; u < MaxRows; ++u) {
+            if (u < count) {
+                const uint32_t* hr = h_u32_base + static_cast<size_t>(u) * h_u32_stride + u_off;
+                const Half2Vec act0 = __builtin_bit_cast(Half2Vec, hr[0]);
+                const Half2Vec act1 = __builtin_bit_cast(Half2Vec, hr[4]);
+                sums[u][0] = __builtin_amdgcn_fdot2(w0, act0, sums[u][0], false);
+                sums[u][0] = __builtin_amdgcn_fdot2(w1, act1, sums[u][0], false);
+                sums[u][1] = __builtin_amdgcn_fdot2(w2, act0, sums[u][1], false);
+                sums[u][1] = __builtin_amdgcn_fdot2(w3, act1, sums[u][1], false);
+            }
+        }
+        raw = next_raw;
+        cur_ptr += tile_stride;
+    }
+
+    #pragma unroll
+    for (int u = 0; u < MaxRows; ++u) {
+        if (u < count) {
+            float s0 = sums[u][0];
+            float s1 = sums[u][1];
+            s0 += __shfl_down(s0, 2, 4);
+            s0 += __shfl_down(s0, 1, 4);
+            s1 += __shfl_down(s1, 2, 4);
+            s1 += __shfl_down(s1, 1, 4);
+            if (!(lane & 3)) {
+                const int c0 = wave * 16 + (lane >> 2);
+                s_y[c0] = s0;
+                s_y[c0 + 8] = s1;
+            }
+            __syncthreads();
+            if (wave == 0) {
+                float v[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    v[j] = s_y[lane + 32 * j];
+                }
+                strix_trellis::hadamard128(v);
+                const int orig_route = s_routes[u];
+                const size_t out_base = static_cast<size_t>(orig_route) * I + col_base;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int idx = lane + 32 * j;
+                    d_out_routes[out_base + idx] =
+                        v[j] * __half2float(__ushort_as_half(d_w2_svh[svh_base + idx]));
+                }
+            }
+            if (u + 1 < count) __syncthreads();
+        }
+    }
+}
+
+// ---------------- Path B2: Grouped WMMA Prefill (BM=32 or BM=64) ----------------
+
+template <int Bits>
+struct WmmaRawLane {
+    uint32_t a = 0, b = 0, c = 0;
+    __device__ __forceinline__ void load(const uint32_t* data) {
+        constexpr int count = Bits * 8;
+        const int start = ((threadIdx.x & 31) * 8 + 1) * Bits + 256 * Bits - 16;
+        const int index = start / 32 - count;
+        a = data[index < 0 ? index + count : index];
+        b = data[index + 1 >= count ? index + 1 - count : index + 1];
+        c = data[index + 2 >= count ? index + 2 - count : index + 2];
+    }
+};
+
+template <int Bits>
+struct WmmaStream {
+    uint32_t high, low, tail;
+    __device__ __forceinline__ explicit WmmaStream(const WmmaRawLane<Bits>& r) {
+        const int shift = ((((threadIdx.x & 31) * 8 + 1) * Bits + 256 * Bits - 16) & 31);
+        high = (r.a << shift) | (r.b >> (32 - shift));
+        low = (r.b << shift) | (r.c >> (32 - shift));
+        tail = r.c << shift;
+    }
+    template <int J>
+    __device__ __forceinline__ uint32_t state() const {
+        constexpr int offset = J * Bits;
+        if constexpr (offset <= 16) return (high >> (16 - offset)) & 65535u;
+        else if constexpr (offset < 32) return ((high << (offset - 16)) | (low >> (48 - offset))) & 65535u;
+        else if constexpr (offset <= 48) return (low >> (48 - offset)) & 65535u;
+        else return ((low << (offset - 48)) | (tail >> (80 - offset))) & 65535u;
+    }
+};
+
+template <int Bits, bool FusedW1, int BM>
+__global__ __launch_bounds__(256) void moe_grouped_wmma_kernel(
+    const uint8_t* __restrict__ d_trellis,
+    const loader::ExpertDescriptor* __restrict__ d_desc,
+    const uint16_t* __restrict__ d_svh,
+    const loader::ExpertDescriptor* __restrict__ d_w2_desc,
+    const uint16_t* __restrict__ d_w2_suh,
+    const _Float16* __restrict__ d_a,
+    const int32_t* __restrict__ d_sorted_routes,
+    const MoeTask* __restrict__ d_tasks,
+    const uint32_t* __restrict__ d_num_tasks,
+    void* __restrict__ d_out,
+    uint32_t K_dim,
+    uint32_t N_dim,
+    uint32_t top_k,
+    bool shared_suh_index,
+    float clamp_scale) {
+    if (blockIdx.y >= d_num_tasks[0]) return;
+    const MoeTask task = d_tasks[blockIdx.y];
+    const int32_t e = task.expert_id;
+    const int start = task.start;
+    const int count = task.count;
+
+    constexpr int BN = 128;
+    constexpr int KT = 2;
+    constexpr int BK = 16 * KT;                       // 32
+    constexpr int STRIDE = BK + 8;                    // 40 halves = 80 B (16 B aligned)
+    constexpr int MT = BM / 16;                       // 2 (BM=32) or 4 (BM=64)
+    constexpr int kAChunks = BM * (BK / 8);           // 128 (BM=32) or 256 (BM=64)
+    constexpr int kStageHalves = (BM + BN) * STRIDE;  // 6400 (BM=32) or 7680 (BM=64)
+    constexpr int FSTRIDE = BN + 4;                   // 132 floats
+    static_assert(16 * FSTRIDE * 4 <= 2 * kStageHalves * 2, "epilogue staging exceeds LDS");
+
+    __shared__ alignas(16) _Float16 lds[2 * kStageHalves];
+    __shared__ int s_row_idx[BM];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);  // 0..7
+    const int col_blk = static_cast<int>(blockIdx.x);
+    const int first_col = col_blk * BN;
+    const int tiles_n = static_cast<int>(N_dim / 16u);
+    const int tiles_k = static_cast<int>(K_dim / 16u);
+    const int stages = (tiles_k + KT - 1) / KT;
+
+    if (tid < BM) {
+        if (tid < count) {
+            const int32_t orig_r = d_sorted_routes[start + tid];
+            s_row_idx[tid] = (FusedW1 && shared_suh_index)
+                                 ? static_cast<int>(static_cast<uint32_t>(orig_r) / top_k)
+                                 : (FusedW1 ? (start + tid) : orig_r);
+        } else {
+            s_row_idx[tid] = 0;
+        }
+    }
+    __syncthreads();
+
+    const loader::ExpertDescriptor desc = d_desc[e];
+    const uint32_t* packed = reinterpret_cast<const uint32_t*>(d_trellis + desc.trellis_byte_offset);
+
+    U4 a_reg;
+    WmmaRawLane<Bits> q_reg[2];
+
+    auto fetch = [&](int stage) {
+        const int k0 = stage * KT;
+        if (tid < kAChunks) {
+            const int r = tid >> 2;
+            const int part = tid & 3;
+            const bool valid = (r < count) && (k0 + (part >> 1) < tiles_k);
+            const int a_row = (FusedW1 && shared_suh_index) ? s_row_idx[r] : (start + r);
+            a_reg = valid ? *reinterpret_cast<const U4*>(
+                                d_a + static_cast<size_t>(a_row) * K_dim +
+                                static_cast<size_t>(k0) * 16u + part * 8)
+                          : U4{0u, 0u, 0u, 0u};
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int kt = i;
+            const int nt = wave;
+            if (k0 + kt < tiles_k) {
+                q_reg[i].load(packed + (static_cast<size_t>(k0 + kt) * tiles_n +
+                                        (first_col / 16 + nt)) * (Bits * 8));
+            }
+        }
+    };
+
+    auto store = [&](int stage, int buffer) {
+        const int k0 = stage * KT;
+        _Float16* as = lds + buffer * kStageHalves;
+        _Float16* bs = as + BM * STRIDE;
+        if (tid < kAChunks) {
+            const int r = tid >> 2;
+            const int part = tid & 3;
+            *reinterpret_cast<U4*>(as + r * STRIDE + part * 8) = a_reg;
+        }
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int kt = i;
+            const int nt = wave;
+            if (k0 + kt < tiles_k) {
+                WmmaStream<Bits> s(q_reg[i]);
+                const int r0 = 2 * (lane & 3);
+                const int c = lane >> 2;
+                _Float16* base = bs + (nt * 16 + c) * STRIDE + kt * 16 + r0;
+                *reinterpret_cast<uint32_t*>(base) = __builtin_bit_cast(
+                    uint32_t, strix_trellis::packed_decode::mul1_half2(
+                                  s.template state<0>(), s.template state<1>()));
+                *reinterpret_cast<uint32_t*>(base + 8) = __builtin_bit_cast(
+                    uint32_t, strix_trellis::packed_decode::mul1_half2(
+                                  s.template state<2>(), s.template state<3>()));
+                *reinterpret_cast<uint32_t*>(base + 8 * STRIDE) = __builtin_bit_cast(
+                    uint32_t, strix_trellis::packed_decode::mul1_half2(
+                                  s.template state<4>(), s.template state<5>()));
+                *reinterpret_cast<uint32_t*>(base + 8 * STRIDE + 8) = __builtin_bit_cast(
+                    uint32_t, strix_trellis::packed_decode::mul1_half2(
+                                  s.template state<6>(), s.template state<7>()));
+            }
+        }
+    };
+
+    Float8 acc[MT] = {};
+    if (stages > 0) {
+        fetch(0);
+        store(0, 0);
+        __syncthreads();
+    }
+
+    for (int stage = 0; stage < stages; ++stage) {
+        const int buffer = stage & 1;
+        if (stage + 1 < stages) {
+            fetch(stage + 1);
+        }
+        const _Float16* as = lds + buffer * kStageHalves;
+        const _Float16* bs = as + BM * STRIDE;
+        const int k0 = stage * KT;
+        #pragma unroll
+        for (int kt = 0; kt < KT; ++kt) {
+            if (k0 + kt < tiles_k) {
+                const Frag right = *reinterpret_cast<const Frag*>(
+                    bs + (wave * 16 + (lane & 15)) * STRIDE + kt * 16);
+                #pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    if (mt * 16 < count) {
+                        const Frag left = *reinterpret_cast<const Frag*>(
+                            as + (mt * 16 + (lane & 15)) * STRIDE + kt * 16);
+                        acc[mt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+                            __builtin_bit_cast(Half16, left), __builtin_bit_cast(Half16, right), acc[mt]);
+                    }
+                }
+            }
+        }
+        if (stage + 1 < stages) {
+            store(stage + 1, buffer ^ 1);
+        }
+        __syncthreads();
+    }
+
+    float* f = reinterpret_cast<float*>(lds);
+    const size_t svh_base = static_cast<size_t>(desc.svh_elem_offset) + first_col;
+    const size_t suh_base = FusedW1
+                                ? (static_cast<size_t>(d_w2_desc[e].suh_elem_offset) + first_col)
+                                : 0u;
+
+    #pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        if (mt * 16 < count) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                f[(2 * j + (lane >> 4)) * FSTRIDE + wave * 16 + (lane & 15)] = acc[mt][j];
+            }
+            __syncthreads();
+
+            for (int p = 0; p < 2; ++p) {
+                const int r_loc = wave * 2 + p;
+                const int row_in_task = mt * 16 + r_loc;
+                if (row_in_task < count) {
+                    float v[4];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        v[j] = f[r_loc * FSTRIDE + lane + 32 * j];
+                    }
+                    strix_trellis::hadamard128(v);
+                    if constexpr (FusedW1) {
+                        auto* dst = static_cast<_Float16*>(d_out) +
+                                    static_cast<size_t>(start + row_in_task) * N_dim + first_col;
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const int idx = lane + 32 * j;
+                            const float act_in =
+                                v[j] * __half2float(__ushort_as_half(d_svh[svh_base + idx]));
+                            const float act_out = clamped_relu2(act_in, clamp_scale);
+                            v[j] = act_out * __half2float(__ushort_as_half(d_w2_suh[suh_base + idx]));
+                        }
+                        strix_trellis::hadamard128(v);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            dst[lane + 32 * j] = _Float16(v[j]);
+                        }
+                    } else {
+                        auto* dst = static_cast<float*>(d_out) +
+                                    static_cast<size_t>(s_row_idx[row_in_task]) * N_dim + first_col;
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const int idx = lane + 32 * j;
+                            dst[idx] = v[j] * __half2float(__ushort_as_half(d_svh[svh_base + idx]));
+                        }
+                    }
+                }
+            }
+            if ((mt + 1) * 16 < count) {
+                __syncthreads();
+            }
+        }
+    }
+}
+
+// ---------------- Generic Fallback (mixed bits / non-mul1 / E > 2048) ----------------
 
 template <int Bits, bool Mul1>
 __device__ __forceinline__ void run_tile_matvec(
@@ -138,20 +1221,18 @@ __device__ __forceinline__ void run_tile_matvec(
         for (int pair = 0; pair < 4; ++pair) {
             uint32_t a;
             uint32_t b;
-            if constexpr (true) {
-                if (pair == 0) {
-                    a = tile.template state<0>();
-                    b = tile.template state<1>();
-                } else if (pair == 1) {
-                    a = tile.template state<2>();
-                    b = tile.template state<3>();
-                } else if (pair == 2) {
-                    a = tile.template state<4>();
-                    b = tile.template state<5>();
-                } else {
-                    a = tile.template state<6>();
-                    b = tile.template state<7>();
-                }
+            if (pair == 0) {
+                a = tile.template state<0>();
+                b = tile.template state<1>();
+            } else if (pair == 1) {
+                a = tile.template state<2>();
+                b = tile.template state<3>();
+            } else if (pair == 2) {
+                a = tile.template state<4>();
+                b = tile.template state<5>();
+            } else {
+                a = tile.template state<6>();
+                b = tile.template state<7>();
             }
             Half2Vec w;
             if constexpr (Mul1) {
@@ -344,6 +1425,8 @@ __global__ __launch_bounds__(32) void moe_w2_finish_reduce_kernel(
     }
 }
 
+// ---------------- Host Dispatch Helpers ----------------
+
 bool bank_all_mul1(const loader::ExpertBankGpu& bank) noexcept {
     for (const auto& d : bank.layout.descriptors) {
         if (d.codebook != static_cast<uint16_t>(STRIX_CODEBOOK_MUL1)) {
@@ -400,6 +1483,102 @@ hipError_t launch_bank_matvec(
     return hipGetLastError();
 }
 
+template <int Bits>
+hipError_t launch_w1_t1(const Exl3MoeParams& params, const MoeWorkspace& ws,
+                        uint32_t I, uint32_t H, hipStream_t stream) {
+    moe_w1_fused_decode_kernel<Bits><<<dim3(H / 128u, params.top_k), dim3(256), 0, stream>>>(
+        params.w1_bank->d_trellis, params.w1_bank->d_descriptors,
+        params.w1_bank->d_svh, params.w2_bank->d_descriptors, params.w2_bank->d_suh,
+        ws.x_rot, params.d_expert_ids, ws.h_rot,
+        params.w1_bank->layout.num_experts, I, H, params.act_clamp_scale);
+    return hipGetLastError();
+}
+
+template <int Bits>
+hipError_t launch_w2_t1(const Exl3MoeParams& params, const MoeWorkspace& ws,
+                        uint32_t I, uint32_t H, hipStream_t stream) {
+    moe_w2_fused_decode_kernel<Bits><<<dim3(I / 128u, params.top_k), dim3(256), 0, stream>>>(
+        params.w2_bank->d_trellis, params.w2_bank->d_descriptors, params.w2_bank->d_svh,
+        ws.h_rot, params.d_expert_ids, ws.out_routes,
+        params.w1_bank->layout.num_experts, H, I);
+    return hipGetLastError();
+}
+
+template <int Bits, int MaxRows>
+hipError_t launch_w1_grouped_dec(const Exl3MoeParams& params, const MoeWorkspace& ws,
+                                 uint32_t max_tasks, uint32_t I, uint32_t H, hipStream_t stream) {
+    moe_w1_grouped_decode_kernel<Bits, MaxRows><<<dim3(H / 128u, max_tasks), dim3(256), 0, stream>>>(
+        params.w1_bank->d_trellis, params.w1_bank->d_descriptors,
+        params.w1_bank->d_svh, params.w2_bank->d_descriptors, params.w2_bank->d_suh,
+        ws.x_rot, ws.tasks, ws.num_tasks, ws.h_rot, I, H, params.act_clamp_scale);
+    return hipGetLastError();
+}
+
+template <int Bits, int MaxRows>
+hipError_t launch_w2_grouped_dec(const Exl3MoeParams& params, const MoeWorkspace& ws,
+                                 uint32_t max_tasks, uint32_t I, uint32_t H, hipStream_t stream) {
+    moe_w2_grouped_decode_kernel<Bits, MaxRows><<<dim3(I / 128u, max_tasks), dim3(256), 0, stream>>>(
+        params.w2_bank->d_trellis, params.w2_bank->d_descriptors, params.w2_bank->d_svh,
+        ws.h_rot, ws.sorted_routes, ws.tasks, ws.num_tasks, ws.out_routes, H, I);
+    return hipGetLastError();
+}
+
+template <int Bits, bool FusedW1, int BM>
+hipError_t launch_grouped_wmma(const Exl3MoeParams& params, const MoeWorkspace& ws,
+                               uint32_t max_tasks, uint32_t K_dim, uint32_t N_dim,
+                               bool shared_suh_idx, hipStream_t stream) {
+    if constexpr (FusedW1) {
+        moe_grouped_wmma_kernel<Bits, true, BM><<<dim3(N_dim / 128u, max_tasks), dim3(256), 0, stream>>>(
+            params.w1_bank->d_trellis, params.w1_bank->d_descriptors, params.w1_bank->d_svh,
+            params.w2_bank->d_descriptors, params.w2_bank->d_suh, ws.x_rot,
+            ws.sorted_routes, ws.tasks, ws.num_tasks, ws.h_rot,
+            K_dim, N_dim, params.top_k, shared_suh_idx, params.act_clamp_scale);
+    } else {
+        moe_grouped_wmma_kernel<Bits, false, BM><<<dim3(N_dim / 128u, max_tasks), dim3(256), 0, stream>>>(
+            params.w2_bank->d_trellis, params.w2_bank->d_descriptors, params.w2_bank->d_svh,
+            nullptr, nullptr, ws.h_rot,
+            ws.sorted_routes, ws.tasks, ws.num_tasks, ws.out_routes,
+            K_dim, N_dim, params.top_k, false, 0.0f);
+    }
+    return hipGetLastError();
+}
+
+#define DISPATCH_B2_8(BITS_VAL, FN, ...) \
+    switch (BITS_VAL) {                  \
+        case 2: rc = FN<2>(__VA_ARGS__); break; \
+        case 3: rc = FN<3>(__VA_ARGS__); break; \
+        case 4: rc = FN<4>(__VA_ARGS__); break; \
+        case 5: rc = FN<5>(__VA_ARGS__); break; \
+        case 6: rc = FN<6>(__VA_ARGS__); break; \
+        case 7: rc = FN<7>(__VA_ARGS__); break; \
+        case 8: rc = FN<8>(__VA_ARGS__); break; \
+        default: return hipErrorInvalidValue;   \
+    }
+
+#define DISPATCH_B2_8_ROWS(BITS_VAL, FN, MAXR, ...) \
+    switch (BITS_VAL) {                             \
+        case 2: rc = FN<2, MAXR>(__VA_ARGS__); break; \
+        case 3: rc = FN<3, MAXR>(__VA_ARGS__); break; \
+        case 4: rc = FN<4, MAXR>(__VA_ARGS__); break; \
+        case 5: rc = FN<5, MAXR>(__VA_ARGS__); break; \
+        case 6: rc = FN<6, MAXR>(__VA_ARGS__); break; \
+        case 7: rc = FN<7, MAXR>(__VA_ARGS__); break; \
+        case 8: rc = FN<8, MAXR>(__VA_ARGS__); break; \
+        default: return hipErrorInvalidValue;         \
+    }
+
+#define DISPATCH_B2_8_WMMA(BITS_VAL, FUSED, BM, ...) \
+    switch (BITS_VAL) {                              \
+        case 2: rc = launch_grouped_wmma<2, FUSED, BM>(__VA_ARGS__); break; \
+        case 3: rc = launch_grouped_wmma<3, FUSED, BM>(__VA_ARGS__); break; \
+        case 4: rc = launch_grouped_wmma<4, FUSED, BM>(__VA_ARGS__); break; \
+        case 5: rc = launch_grouped_wmma<5, FUSED, BM>(__VA_ARGS__); break; \
+        case 6: rc = launch_grouped_wmma<6, FUSED, BM>(__VA_ARGS__); break; \
+        case 7: rc = launch_grouped_wmma<7, FUSED, BM>(__VA_ARGS__); break; \
+        case 8: rc = launch_grouped_wmma<8, FUSED, BM>(__VA_ARGS__); break; \
+        default: return hipErrorInvalidValue;                               \
+    }
+
 }  // namespace
 
 size_t exl3_moe_workspace_bytes(
@@ -440,53 +1619,156 @@ hipError_t launch_exl3_moe(
 
     const MoeWorkspace ws = layout_workspace(params.d_workspace, params.num_tokens, params.top_k, I, H);
     const uint32_t num_routes = params.num_tokens * params.top_k;
+    const bool fast_ok = l1.uniform_bits && l2.uniform_bits &&
+                         l1.min_bits >= 2u && l1.min_bits <= 8u &&
+                         l2.min_bits >= 2u && l2.min_bits <= 8u &&
+                         l1.num_experts <= kMaxFastExperts &&
+                         bank_all_mul1(*params.w1_bank) &&
+                         bank_all_mul1(*params.w2_bank);
 
-    moe_prepare_input_kernel<<<dim3(I / 128u, num_routes), dim3(32), 0, stream>>>(
-        params.d_input,
-        params.d_expert_ids,
-        params.w1_bank->d_descriptors,
-        params.w1_bank->d_suh,
-        ws.x_rot,
-        l1.num_experts,
-        params.top_k,
-        I);
-    hipError_t rc = hipGetLastError();
-    if (rc != hipSuccess) return rc;
+    if (fast_ok) {
+        hipError_t rc = hipSuccess;
+        if (params.num_tokens == 1u) {
+            // Path A: Prepare input once + fused single-token decode (direct L1 loads, no raw_w1).
+            moe_prepare_input_kernel<<<
+                dim3(I / 128u, (num_routes + 3u) / 4u), dim3(128), 0, stream>>>(
+                params.d_input, params.d_expert_ids, params.w1_bank->d_descriptors,
+                params.w1_bank->d_suh, ws.x_rot, num_routes, l1.num_experts, params.top_k, I);
+            rc = hipGetLastError();
+            if (rc != hipSuccess) return rc;
+            DISPATCH_B2_8(l1.min_bits, launch_w1_t1, params, ws, I, H, stream);
+            if (rc != hipSuccess) return rc;
+            DISPATCH_B2_8(l2.min_bits, launch_w2_t1, params, ws, I, H, stream);
+            if (rc != hipSuccess) return rc;
+        } else if (params.num_tokens <= 8u) {
+            // Path B1: Device bucket sort + pre-rotated input + grouped multi-token decode.
+            const bool use_r4 = (params.num_tokens <= 4u);
+            const uint32_t task_bm = use_r4 ? 4u : 8u;
+            moe_bucket_sort_kernel<<<dim3(1), dim3(512), 0, stream>>>(
+                params.d_expert_ids, num_routes, l1.num_experts, task_bm,
+                ws.sorted_routes, ws.tasks, ws.num_tasks);
+            rc = hipGetLastError();
+            if (rc != hipSuccess) return rc;
 
-    rc = launch_bank_matvec(
-        *params.w1_bank, params.d_expert_ids, ws.x_rot, ws.raw_w1, num_routes, stream);
-    if (rc != hipSuccess) return rc;
+            moe_prepare_input_sorted_kernel<<<
+                dim3(I / 128u, (num_routes + 3u) / 4u), dim3(128), 0, stream>>>(
+                params.d_input, params.d_expert_ids, ws.sorted_routes,
+                params.w1_bank->d_descriptors, params.w1_bank->d_suh, ws.x_rot,
+                num_routes, l1.num_experts, params.top_k, I);
+            rc = hipGetLastError();
+            if (rc != hipSuccess) return rc;
 
-    moe_w1_act_prepare_w2_kernel<<<dim3(H / 128u, num_routes), dim3(32), 0, stream>>>(
-        ws.raw_w1,
-        params.d_expert_ids,
-        params.w1_bank->d_descriptors,
-        params.w1_bank->d_svh,
-        params.w2_bank->d_descriptors,
-        params.w2_bank->d_suh,
-        ws.h_rot,
-        l1.num_experts,
-        H,
-        params.act_clamp_scale);
-    rc = hipGetLastError();
-    if (rc != hipSuccess) return rc;
+            const uint32_t max_tasks = std::min<uint32_t>(num_routes, l1.num_experts + (num_routes / task_bm));
+            if (use_r4) {
+                DISPATCH_B2_8_ROWS(l1.min_bits, launch_w1_grouped_dec, 4, params, ws, max_tasks, I, H, stream);
+                if (rc != hipSuccess) return rc;
+                DISPATCH_B2_8_ROWS(l2.min_bits, launch_w2_grouped_dec, 4, params, ws, max_tasks, I, H, stream);
+            } else {
+                DISPATCH_B2_8_ROWS(l1.min_bits, launch_w1_grouped_dec, 8, params, ws, max_tasks, I, H, stream);
+                if (rc != hipSuccess) return rc;
+                DISPATCH_B2_8_ROWS(l2.min_bits, launch_w2_grouped_dec, 8, params, ws, max_tasks, I, H, stream);
+            }
+            if (rc != hipSuccess) return rc;
+        } else {
+            // Path B2: Device bucket sort + register-blocked double-buffered WMMA prefill (BM=32 or BM=64).
+            const bool use_bm64 = (params.num_tokens >= 128u);
+            const uint32_t task_bm = use_bm64 ? 64u : 32u;
+            moe_bucket_sort_kernel<<<dim3(1), dim3(512), 0, stream>>>(
+                params.d_expert_ids, num_routes, l1.num_experts, task_bm,
+                ws.sorted_routes, ws.tasks, ws.num_tasks);
+            rc = hipGetLastError();
+            if (rc != hipSuccess) return rc;
 
-    rc = launch_bank_matvec(
-        *params.w2_bank, params.d_expert_ids, ws.h_rot, ws.raw_w2, num_routes, stream);
-    if (rc != hipSuccess) return rc;
+            const bool shared_suh = l1.shared_suh;
+            if (shared_suh) {
+                moe_prepare_input_shared_kernel<<<
+                    dim3(I / 128u, (params.num_tokens + 3u) / 4u), dim3(128), 0, stream>>>(
+                    params.d_input, params.w1_bank->d_suh, ws.x_rot, params.num_tokens, I);
+            } else {
+                moe_prepare_input_sorted_kernel<<<
+                    dim3(I / 128u, (num_routes + 3u) / 4u), dim3(128), 0, stream>>>(
+                    params.d_input, params.d_expert_ids, ws.sorted_routes,
+                    params.w1_bank->d_descriptors, params.w1_bank->d_suh, ws.x_rot,
+                    num_routes, l1.num_experts, params.top_k, I);
+            }
+            rc = hipGetLastError();
+            if (rc != hipSuccess) return rc;
 
-    moe_w2_finish_reduce_kernel<<<dim3(I / 128u, params.num_tokens), dim3(32), 0, stream>>>(
-        ws.raw_w2,
-        params.d_expert_ids,
-        params.d_expert_weights,
-        params.w2_bank->d_descriptors,
-        params.w2_bank->d_svh,
-        params.d_output,
-        l1.num_experts,
-        params.top_k,
-        I,
-        params.routed_scale);
-    return hipGetLastError();
+            const uint32_t max_tasks = std::min<uint32_t>(num_routes, l1.num_experts + (num_routes / task_bm));
+            if (use_bm64) {
+                DISPATCH_B2_8_WMMA(l1.min_bits, true, 64, params, ws, max_tasks, I, H, shared_suh, stream);
+                if (rc != hipSuccess) return rc;
+                DISPATCH_B2_8_WMMA(l2.min_bits, false, 64, params, ws, max_tasks, H, I, false, stream);
+            } else {
+                DISPATCH_B2_8_WMMA(l1.min_bits, true, 32, params, ws, max_tasks, I, H, shared_suh, stream);
+                if (rc != hipSuccess) return rc;
+                DISPATCH_B2_8_WMMA(l2.min_bits, false, 32, params, ws, max_tasks, H, I, false, stream);
+            }
+            if (rc != hipSuccess) return rc;
+        }
+
+        moe_weighted_reduce_kernel<<<dim3((I + 255u) / 256u, params.num_tokens), dim3(256), 0, stream>>>(
+            ws.out_routes, params.d_expert_ids, params.d_expert_weights, params.d_output,
+            l1.num_experts, params.top_k, I, params.routed_scale);
+        return hipGetLastError();
+    }
+
+    // Generic fallback for mixed-bit / non-mul1 / E > 2048 banks (sliced to <=64 tokens for raw_w1).
+    for (uint32_t tok0 = 0; tok0 < params.num_tokens; tok0 += kFallbackSliceTokens) {
+        const uint32_t ct = std::min<uint32_t>(kFallbackSliceTokens, params.num_tokens - tok0);
+        const uint32_t r0 = tok0 * params.top_k;
+        const uint32_t cr = ct * params.top_k;
+
+        moe_prepare_input_kernel<<<dim3(I / 128u, (cr + 3u) / 4u), dim3(128), 0, stream>>>(
+            params.d_input + static_cast<size_t>(tok0) * I,
+            params.d_expert_ids + r0,
+            params.w1_bank->d_descriptors,
+            params.w1_bank->d_suh,
+            ws.x_rot,
+            cr,
+            l1.num_experts,
+            params.top_k,
+            I);
+        hipError_t rc = hipGetLastError();
+        if (rc != hipSuccess) return rc;
+
+        rc = launch_bank_matvec(
+            *params.w1_bank, params.d_expert_ids + r0, ws.x_rot, ws.raw_w1, cr, stream);
+        if (rc != hipSuccess) return rc;
+
+        moe_w1_act_prepare_w2_kernel<<<dim3(H / 128u, cr), dim3(32), 0, stream>>>(
+            ws.raw_w1,
+            params.d_expert_ids + r0,
+            params.w1_bank->d_descriptors,
+            params.w1_bank->d_svh,
+            params.w2_bank->d_descriptors,
+            params.w2_bank->d_suh,
+            ws.h_rot,
+            l1.num_experts,
+            H,
+            params.act_clamp_scale);
+        rc = hipGetLastError();
+        if (rc != hipSuccess) return rc;
+
+        rc = launch_bank_matvec(
+            *params.w2_bank, params.d_expert_ids + r0, ws.h_rot, ws.out_routes, cr, stream);
+        if (rc != hipSuccess) return rc;
+
+        moe_w2_finish_reduce_kernel<<<dim3(I / 128u, ct), dim3(32), 0, stream>>>(
+            ws.out_routes,
+            params.d_expert_ids + r0,
+            params.d_expert_weights + r0,
+            params.w2_bank->d_descriptors,
+            params.w2_bank->d_svh,
+            params.d_output + static_cast<size_t>(tok0) * I,
+            l1.num_experts,
+            params.top_k,
+            I,
+            params.routed_scale);
+        rc = hipGetLastError();
+        if (rc != hipSuccess) return rc;
+    }
+    return hipSuccess;
 }
 
 }  // namespace spule::kernels

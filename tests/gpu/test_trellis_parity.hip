@@ -296,6 +296,32 @@ int main() {
     all_ok &= run_case(ctx, 3072, 1024, 5, 16, true);
     all_ok &= run_case(ctx, 3072, 4096, 6, 1, false);
     all_ok &= run_case(ctx, 3072, 4096, 6, 16, true);
+    // M3 K2..K8 mul1 coverage across GEMV fast paths (B=1,2,4) and tiled WMMA (B=32,64,128,256)
+    all_ok &= run_case(ctx, 512, 1024, 2, 1, false);
+    all_ok &= run_case(ctx, 512, 1024, 2, 2, false);
+    all_ok &= run_case(ctx, 512, 1024, 2, 4, false);
+    all_ok &= run_case(ctx, 512, 1024, 2, 32, true);
+    all_ok &= run_case(ctx, 512, 1024, 2, 128, true);
+    all_ok &= run_case(ctx, 512, 1024, 3, 1, false);
+    all_ok &= run_case(ctx, 512, 1024, 3, 3, false);
+    all_ok &= run_case(ctx, 512, 1024, 3, 32, true);
+    all_ok &= run_case(ctx, 512, 1024, 3, 128, true);
+    all_ok &= run_case(ctx, 512, 1024, 4, 64, true);
+    all_ok &= run_case(ctx, 512, 1024, 4, 256, true);
+    all_ok &= run_case(ctx, 512, 1024, 5, 32, true);
+    all_ok &= run_case(ctx, 512, 1024, 5, 128, true);
+    all_ok &= run_case(ctx, 512, 1024, 6, 64, true);
+    all_ok &= run_case(ctx, 512, 1024, 6, 128, true);
+    all_ok &= run_case(ctx, 512, 1024, 8, 2, false);
+    all_ok &= run_case(ctx, 512, 1024, 8, 4, false);
+    all_ok &= run_case(ctx, 512, 1024, 8, 32, true);
+    all_ok &= run_case(ctx, 512, 1024, 8, 64, true);
+    all_ok &= run_case(ctx, 512, 1024, 8, 128, true);
+    all_ok &= run_case(ctx, 512, 1024, 8, 256, true);
+    all_ok &= run_case(ctx, 3072, 768, 6, 1, false);
+    all_ok &= run_case(ctx, 3072, 768, 6, 4, false);
+    all_ok &= run_case(ctx, 3072, 768, 6, 32, true);
+    all_ok &= run_case(ctx, 3072, 768, 6, 64, true);
 
     (void)strix_context_destroy(ctx);
     std::printf("test_trellis_parity: %s\n", all_ok ? "PASS" : "FAIL");

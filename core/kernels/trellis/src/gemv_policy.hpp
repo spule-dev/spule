@@ -47,6 +47,10 @@ inline int measured_vector_splits(int input,int output,int bits,int codebook,int
         if(input==4096 && output==1024 && (rows==1 || rows==4 || rows==8)) return 16;
         if(input==5120 && output==2304 && rows==8) return 8;
     }
-    return output<=1024?32:(output<=4096 && input>=4096?16:4);
+    if (output >= 65536) return 1;
+    if (output <= 512) return 32;
+    if (output <= 1024) return 16;
+    if (output <= 2048) return 8;
+    return (output <= 4096 && input >= 4096) ? 16 : 4;
 }
 } // namespace strix_trellis

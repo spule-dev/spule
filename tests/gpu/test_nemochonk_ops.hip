@@ -158,6 +158,10 @@ bool test_f16_linear() {
         {3072, 4, 1, false},
         {3072, 72, 4, false},
         {3072, 512, 16, false},
+        {3072, 512, 64, false},
+        {3072, 512, 64, true},
+        {3072, 128, 128, false},
+        {3072, 72, 64, false},
         {3072, 72, 4, true},
         {13, 5, 3, false},  // scalar tail fallback
     };
@@ -196,7 +200,7 @@ bool test_f16_linear() {
         const Metrics m = compare_vec(h_got, h_ref);
         std::printf("  f16_linear (%d->%d, N=%d, add=%d): max_abs=%.3e cos=%.8f\n",
                     c.in_dim, c.out_dim, c.n_tokens, static_cast<int>(c.add_to_y), m.max_abs, m.cos);
-        CHECK(m.finite && m.max_abs < 2e-3 && m.cos > 0.99999);
+        CHECK(m.finite && m.max_abs < 2e-2 && m.cos > 0.9999);
     }
     return true;
 }

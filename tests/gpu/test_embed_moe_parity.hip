@@ -274,7 +274,8 @@ bool test_synth_moe(
     int T,
     float clamp_scale,
     float routed_scale,
-    hipStream_t stream) {
+    hipStream_t stream,
+    bool shared_suh = false) {
     uint64_t rng = 0xBEEF0001ull ^ (static_cast<uint64_t>(I) << 20) ^
                    (static_cast<uint64_t>(E) << 8) ^ static_cast<uint64_t>(T);
 
@@ -314,6 +315,9 @@ bool test_synth_moe(
     for (int e = 0; e < E; ++e) {
         w1_data[e] = make_linear(I, H, expert_bits[e], 0.14f);
         w2_data[e] = make_linear(H, I, expert_bits[e], 0.14f);
+        if (shared_suh && e > 0) {
+            w1_data[e].suh = w1_data[0].suh;
+        }
     }
 
     spule::loader::Exl3ExpertGroupSpec g1;
@@ -806,7 +810,19 @@ int main(int argc, char** argv) {
     all_ok &= test_synth_moe(
         "synth_moe_uniform_k4_t4", 768, 4096, 16, std::vector<int>(16, 4), 10, 4, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
+        "synth_moe_uniform_k4_t48", 768, 4096, 16, std::vector<int>(16, 4), 10, 48, 16.0f, 3.16f, stream);
+    all_ok &= test_synth_moe(
+        "synth_moe_shared_suh_k4_t24", 768, 4096, 16, std::vector<int>(16, 4), 10, 24, 16.0f, 3.16f, stream, true);
+    all_ok &= test_synth_moe(
+        "synth_moe_uniform_k2_t16", 256, 512, 8, std::vector<int>(8, 2), 4, 16, 16.0f, 3.16f, stream);
+    all_ok &= test_synth_moe(
+        "synth_moe_uniform_k3_t16", 256, 512, 8, std::vector<int>(8, 3), 4, 16, 16.0f, 3.16f, stream);
+    all_ok &= test_synth_moe(
+        "synth_moe_uniform_k8_t16", 256, 512, 8, std::vector<int>(8, 8), 4, 16, 16.0f, 3.16f, stream);
+    all_ok &= test_synth_moe(
         "synth_moe_mixed_bits", 256, 512, 8, {3, 4, 5, 6, 3, 4, 5, 6}, 4, 2, 16.0f, 3.16f, stream);
+    all_ok &= test_synth_moe(
+        "synth_moe_wmma_bm64_t140", 256, 512, 8, std::vector<int>(8, 4), 4, 140, 16.0f, 3.16f, stream);
 
     if (!real_model_dir.empty()) {
         all_ok &= test_real_model(real_model_dir, stream);

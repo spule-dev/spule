@@ -201,6 +201,17 @@ template<int Bits,int Load,bool Fast> static hipError_t exact_rows(const DeviceW
     #undef RUN
     return hipGetLastError();
 }
+template<int Bits> static hipError_t launch_mul1_fast(const DeviceWeights& w,
+    const _Float16* x,float* y,int rows,int total_rows,int splits,hipStream_t stream) {
+    dim3 grid((w.output/16+3)/4,splits),block(128);
+    if(rows==1) gemv_lds_kernel<Bits,true,1,1,true,true><<<grid,block,0,stream>>>(w.trellis,x,y,w.input,w.output,rows,total_rows,splits,w.codebook);
+    else if(rows==2) gemv_lds_kernel<Bits,true,2,1,true,true><<<grid,block,0,stream>>>(w.trellis,x,y,w.input,w.output,rows,total_rows,splits,w.codebook);
+    else if(rows==3) gemv_lds_kernel<Bits,true,3,2,true,true><<<grid,block,0,stream>>>(w.trellis,x,y,w.input,w.output,rows,total_rows,splits,w.codebook);
+    else if(rows==4) gemv_lds_kernel<Bits,true,4,2,true,true><<<grid,block,0,stream>>>(w.trellis,x,y,w.input,w.output,rows,total_rows,splits,w.codebook);
+    else if(rows==8) gemv_lds_kernel<Bits,true,8,2,true,true><<<grid,block,0,stream>>>(w.trellis,x,y,w.input,w.output,rows,total_rows,splits,w.codebook);
+    else gemv_lds_kernel<Bits,true,8,2,false,true><<<grid,block,0,stream>>>(w.trellis,x,y,w.input,w.output,rows,total_rows,splits,w.codebook);
+    return hipGetLastError();
+}
 hipError_t launch_gemv_lds_core(const DeviceWeights& w,const _Float16* x,float* y,
     int rows,int total_rows,int splits,hipStream_t stream) {
     if(k2_multirow_candidate(w.input,w.output,w.bits,w.codebook,rows,total_rows,splits,
@@ -259,6 +270,23 @@ hipError_t launch_gemv_lds_core(const DeviceWeights& w,const _Float16* x,float* 
         if(w.bits==5) {STATIC_R8(5);} else {STATIC_R8(6);}
         #undef STATIC_R8
         return hipGetLastError();
+    }
+    // General Fast=true (SaddrLane + mul1_half2 + readfirstlane) path for K2..K8 mul1.
+    if(w.codebook==2 && w.bits>=2 && w.bits<=8 && rows>=1 && rows<=8 &&
+       !(reinterpret_cast<uintptr_t>(x)&3u)) {
+        if(!w.trellis || !x || !y || total_rows<rows || splits<1 ||
+           w.input<=0 || w.output<=0 || w.input%16 || w.output%16)
+            return hipErrorInvalidValue;
+        switch(w.bits) {
+        case 2: return launch_mul1_fast<2>(w,x,y,rows,total_rows,splits,stream);
+        case 3: return launch_mul1_fast<3>(w,x,y,rows,total_rows,splits,stream);
+        case 4: return launch_mul1_fast<4>(w,x,y,rows,total_rows,splits,stream);
+        case 5: return launch_mul1_fast<5>(w,x,y,rows,total_rows,splits,stream);
+        case 6: return launch_mul1_fast<6>(w,x,y,rows,total_rows,splits,stream);
+        case 7: return launch_mul1_fast<7>(w,x,y,rows,total_rows,splits,stream);
+        case 8: return launch_mul1_fast<8>(w,x,y,rows,total_rows,splits,stream);
+        default: break;
+        }
     }
     // Same-turn measurements favor batched LDS for multirow mul1 K5/K6.
     // Small rows and unmeasured formats keep the independently copied core.

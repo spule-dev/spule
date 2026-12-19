@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <hip/hip_runtime.h>
@@ -110,6 +111,23 @@ struct MqaCacheBuf {
     uint16_t* idx_fp16 = nullptr;  // [max_ctx, idx_dim]
 };
 
+struct SessionGraphSet {
+    bool ready = false;
+    std::vector<hipGraphExec_t> segs;
+};
+
+struct MtpCostParams {
+    float row_cost = 0.16f;
+    float step_cost = 0.11f;
+    float gamma = 1.3f;
+};
+
+struct MtpCostState {
+    float e = 1.0f;
+    float p = 1.0f;
+    float c = 1.0f;
+};
+
 struct NemoChonkSession {
     std::vector<float*> gdp_conv_state;  // [n_gdp][3 * channels]
     std::vector<float*> gdp_ssm_state;   // [n_gdp][n_heads * d_state * v_head_dim]
@@ -118,6 +136,9 @@ struct NemoChonkSession {
 
     float* d_last_hidden = nullptr;  // [D]
     float* d_last_logits = nullptr;  // [vocab_size]
+
+    SessionGraphSet trunk_graphs[8];
+    hipGraphExec_t mtp_tail_graph[2] = {nullptr, nullptr};
 
     uint32_t max_context = 0;
     uint32_t pos = 0;
@@ -135,7 +156,8 @@ struct NemoChonkSession {
 
 class NemoChonkEngine {
 public:
-    static constexpr int kMaxPrefillChunk = 128;
+    static constexpr int kMaxPrefillChunk = 2048;
+    static constexpr int kMaxRadixRows = 128;
     static constexpr int kMaxVerifyTokens = 8;
 
     NemoChonkEngine() = default;
@@ -181,13 +203,65 @@ private:
     bool ensure_strix_ws(size_t need_bytes, std::string& err);
     bool ensure_idx_scores_cap(size_t need_floats, std::string& err);
 
+    struct LinearPlanKey {
+        strix_weights w = nullptr;
+        const float* d_in = nullptr;
+        float* d_out = nullptr;
+        int rows = 0;
+        bool operator==(const LinearPlanKey& o) const noexcept {
+            return w == o.w && d_in == o.d_in && d_out == o.d_out && rows == o.rows;
+        }
+    };
+    struct LinearPlanKeyHash {
+        size_t operator()(const LinearPlanKey& k) const noexcept {
+            size_t h = reinterpret_cast<uintptr_t>(k.w);
+            h ^= reinterpret_cast<uintptr_t>(k.d_in) * 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+            h ^= reinterpret_cast<uintptr_t>(k.d_out) * 0xBF58476D1CE4E5B9ull + (h << 6) + (h >> 2);
+            h ^= static_cast<size_t>(k.rows) * 0x94D049BB133111EBull + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+
     bool run_dense_exl3(strix_weights w,
                         const float* d_in,
                         float* d_out,
                         int rows,
                         int in_dim,
                         int out_dim,
-                        std::string& err);
+                        std::string& err,
+                        bool allow_plan = true);
+
+    bool run_trunk_layer_post_mixer(size_t il,
+                                    int n_tokens,
+                                    std::string& err);
+
+    bool run_trunk_segment(NemoChonkSession& session,
+                           size_t seg_idx,
+                           int n_tokens,
+                           bool compute_logits,
+                           bool all_logits,
+                           bool record_gdp_steps,
+                           float* d_logits_out,
+                           float* d_hidden_out,
+                           std::string& err);
+
+    bool ensure_trunk_graphs(NemoChonkSession& session,
+                             int n_tokens,
+                             bool all_logits,
+                             bool record_gdp_steps,
+                             std::string& err);
+
+    bool forward_trunk_decode(NemoChonkSession& session,
+                              const uint32_t* host_tokens,
+                              int n_tokens,
+                              bool all_logits,
+                              bool record_gdp_steps,
+                              float* d_logits_out,
+                              float* d_hidden_out,
+                              std::string& err);
+
+    bool run_mtp_tail(int slot, std::string& err);
+    bool ensure_mtp_tail_graph(NemoChonkSession& session, int slot, std::string& err);
 
     bool run_mqa_block(const MqaLayerWeights& w,
                        const float* d_x,
@@ -227,7 +301,9 @@ private:
                             uint32_t token,
                             const float* d_h_in,
                             float* d_h_out,
+                            int slot,
                             uint32_t* out_token,
+                            float* out_prob,
                             std::string& err);
 
     bool sample_logits(NemoChonkSession& session,
@@ -237,6 +313,7 @@ private:
                        std::string& err);
 
     bool argmax_gpu(const float* d_logits, uint32_t* out_token, std::string& err);
+    bool read_argmax_conf(uint32_t* out_token, float* out_prob, std::string& err);
 
     template <typename T>
     bool alloc_dev(T*& ptr, size_t count, bool track_weight, std::string& err);
@@ -244,8 +321,35 @@ private:
     bool alloc_mqa_cache(MqaCacheBuf& c, std::string& err);
     void free_mqa_cache(MqaCacheBuf& c) noexcept;
 
+    enum ProfCat : int {
+        PROF_EMBED_HC = 0,
+        PROF_GDP_DENSE,
+        PROF_GDP_REC,
+        PROF_MQA_DENSE,
+        PROF_MQA_IDX_ATTN,
+        PROF_DENSE_FFN,
+        PROF_MOE_ROUTER_SHARED,
+        PROF_MOE_ROUTED,
+        PROF_LM_HEAD,
+        PROF_MTP_DRAFT,
+        PROF_MTP_CACHE,
+        PROF_COUNT
+    };
+    struct ProfEventPair {
+        int cat = 0;
+        hipEvent_t start = nullptr;
+        hipEvent_t stop = nullptr;
+    };
+
+    void prof_begin(int cat);
+    void prof_end();
+    void prof_flush();
+    void prof_reset_totals();
+    void prof_print(const char* tag, uint32_t steps, uint32_t toks) const;
+
     loader::HfModelConfig cfg_;
     uint32_t max_context_ = 4096;
+    uint32_t prefill_chunk_ = kMaxPrefillChunk;
     uint32_t n_gdp_ = 0;
     uint32_t n_mqa_ = 0;
     uint32_t gdp_channels_ = 0;
@@ -253,6 +357,23 @@ private:
     bool kv_fp8_ = true;
     uint64_t weight_bytes_ = 0;
     uint64_t pool_bytes_ = 0;
+
+    bool profile_enabled_ = false;
+    int prof_depth_ = 0;
+    int prof_open_slot_ = -1;
+    size_t prof_used_ = 0;
+    std::vector<ProfEventPair> prof_slots_;
+    double prof_ms_[PROF_COUNT]{};
+    uint32_t prof_dec_steps_ = 0;
+    uint32_t prof_dec_toks_ = 0;
+
+    bool use_graphs_ = true;
+    bool capturing_graph_ = false;
+    std::vector<size_t> mqa_layer_indices_;
+    std::unordered_map<LinearPlanKey, strix_linear_plan, LinearPlanKeyHash> linear_plans_;
+
+    bool mtp_adaptive_ = true;
+    MtpCostParams mtp_cost_{};
 
     hipStream_t stream_ = nullptr;
     strix_context strix_ctx_ = nullptr;
