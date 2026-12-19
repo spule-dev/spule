@@ -1,0 +1,1041 @@
+// Copyright 2026 spule-dev
+// SPDX-License-Identifier: Apache-2.0
+
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "kernels/common_ops.hpp"
+#include "kernels/gdp.hpp"
+#include "kernels/mqa_indexer.hpp"
+
+namespace {
+
+using namespace spule::kernels;
+
+#define HIP_OK(expr)                                                               \
+    do {                                                                           \
+        hipError_t _err = (expr);                                                  \
+        if (_err != hipSuccess) {                                                  \
+            std::fprintf(stderr, "HIP error %d (%s) at %s:%d: %s\n",               \
+                         static_cast<int>(_err), hipGetErrorString(_err),          \
+                         __FILE__, __LINE__, #expr);                               \
+            return false;                                                          \
+        }                                                                          \
+    } while (0)
+
+#define CHECK(cond)                                                                \
+    do {                                                                           \
+        if (!(cond)) {                                                             \
+            std::fprintf(stderr, "CHECK failed at %s:%d: %s\n",                    \
+                         __FILE__, __LINE__, #cond);                               \
+            return false;                                                          \
+        }                                                                          \
+    } while (0)
+
+uint64_t splitmix64(uint64_t& s) {
+    uint64_t z = (s += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+float rand_f32(uint64_t& s, float lo = -1.0f, float hi = 1.0f) {
+    const double u = static_cast<double>(splitmix64(s) >> 11) * (1.0 / 9007199254740992.0);
+    return static_cast<float>(lo + (hi - lo) * u);
+}
+
+uint16_t f32_to_f16_bits(float v) {
+    _Float16 h = static_cast<_Float16>(v);
+    uint16_t b = 0;
+    std::memcpy(&b, &h, 2);
+    return b;
+}
+
+float f16_bits_to_f32(uint16_t b) {
+    _Float16 h;
+    std::memcpy(&h, &b, 2);
+    return static_cast<float>(h);
+}
+
+float host_e4m3_to_f32(uint8_t c) {
+    const uint32_t mag = c & 0x7Fu;
+    const uint32_t sign = static_cast<uint32_t>(c & 0x80u) << 24;
+    if ((mag >> 3) != 0) {
+        const uint32_t bits = sign | ((mag << 20) + (120u << 23));
+        float f = 0.0f;
+        std::memcpy(&f, &bits, 4);
+        return f;
+    }
+    const float val = static_cast<float>(mag) * 0.001953125f;
+    return (c & 0x80u) ? -val : val;
+}
+
+struct Metrics {
+    double max_abs = 0.0;
+    double cos = 1.0;
+    bool finite = true;
+};
+
+Metrics compare_vec(const std::vector<float>& got, const std::vector<float>& ref) {
+    Metrics m{};
+    if (got.size() != ref.size()) {
+        m.finite = false;
+        m.max_abs = INFINITY;
+        m.cos = 0.0;
+        return m;
+    }
+    double dot = 0.0, ng = 0.0, nr = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) {
+            m.finite = false;
+            return m;
+        }
+        const double d = std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i]));
+        if (d > m.max_abs) m.max_abs = d;
+        dot += static_cast<double>(got[i]) * static_cast<double>(ref[i]);
+        ng += static_cast<double>(got[i]) * static_cast<double>(got[i]);
+        nr += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+    }
+    if (ng == 0.0 && nr == 0.0) {
+        m.cos = 1.0;
+    } else if (ng == 0.0 || nr == 0.0) {
+        m.cos = 0.0;
+    } else {
+        m.cos = dot / std::sqrt(ng * nr);
+    }
+    return m;
+}
+
+template <typename T>
+struct DevBuf {
+    T* ptr = nullptr;
+    size_t count = 0;
+    DevBuf() = default;
+    ~DevBuf() {
+        if (ptr) (void)hipFree(ptr);
+    }
+    DevBuf(const DevBuf&) = delete;
+    DevBuf& operator=(const DevBuf&) = delete;
+    bool alloc(size_t n) {
+        count = n;
+        if (n == 0) return true;
+        return hipMalloc(&ptr, n * sizeof(T)) == hipSuccess;
+    }
+    bool upload(const std::vector<T>& h) {
+        if (!ptr && !alloc(h.size())) return false;
+        return hipMemcpy(ptr, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice) == hipSuccess;
+    }
+    bool upload_raw(const T* h, size_t n) {
+        if (!ptr && !alloc(n)) return false;
+        return hipMemcpy(ptr, h, n * sizeof(T), hipMemcpyHostToDevice) == hipSuccess;
+    }
+    bool download(std::vector<T>& h) const {
+        h.resize(count);
+        if (count == 0) return true;
+        return hipMemcpy(h.data(), ptr, count * sizeof(T), hipMemcpyDeviceToHost) == hipSuccess;
+    }
+};
+
+// ---------------- 1. f16_linear ----------------
+bool test_f16_linear() {
+    uint64_t rng = 0x1111222233334444ull;
+    struct Case {
+        int in_dim;
+        int out_dim;
+        int n_tokens;
+        bool add_to_y;
+    };
+    const Case cases[] = {
+        {3072, 4, 1, false},
+        {3072, 72, 4, false},
+        {3072, 512, 16, false},
+        {3072, 72, 4, true},
+        {13, 5, 3, false},  // scalar tail fallback
+    };
+
+    for (const auto& c : cases) {
+        std::vector<uint16_t> h_w(static_cast<size_t>(c.out_dim) * c.in_dim);
+        std::vector<float> h_x(static_cast<size_t>(c.n_tokens) * c.in_dim);
+        std::vector<float> h_y0(static_cast<size_t>(c.n_tokens) * c.out_dim, 0.0f);
+        for (auto& v : h_w) v = f32_to_f16_bits(rand_f32(rng, -0.05f, 0.05f));
+        for (auto& v : h_x) v = rand_f32(rng, -1.0f, 1.0f);
+        if (c.add_to_y) {
+            for (auto& v : h_y0) v = rand_f32(rng, -0.5f, 0.5f);
+        }
+
+        std::vector<float> h_ref = h_y0;
+        for (int t = 0; t < c.n_tokens; ++t) {
+            for (int o = 0; o < c.out_dim; ++o) {
+                double acc = 0.0;
+                for (int k = 0; k < c.in_dim; ++k) {
+                    acc += static_cast<double>(f16_bits_to_f32(h_w[static_cast<size_t>(o) * c.in_dim + k])) *
+                           static_cast<double>(h_x[static_cast<size_t>(t) * c.in_dim + k]);
+                }
+                h_ref[static_cast<size_t>(t) * c.out_dim + o] =
+                    static_cast<float>((c.add_to_y ? h_y0[static_cast<size_t>(t) * c.out_dim + o] : 0.0f) + acc);
+            }
+        }
+
+        DevBuf<uint16_t> d_w;
+        DevBuf<float> d_x, d_y;
+        CHECK(d_w.upload(h_w) && d_x.upload(h_x) && d_y.upload(h_y0));
+        CHECK(launch_f16_linear(d_w.ptr, d_x.ptr, d_y.ptr, c.n_tokens, c.in_dim, c.out_dim, c.add_to_y, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+
+        std::vector<float> h_got;
+        CHECK(d_y.download(h_got));
+        const Metrics m = compare_vec(h_got, h_ref);
+        std::printf("  f16_linear (%d->%d, N=%d, add=%d): max_abs=%.3e cos=%.8f\n",
+                    c.in_dim, c.out_dim, c.n_tokens, static_cast<int>(c.add_to_y), m.max_abs, m.cos);
+        CHECK(m.finite && m.max_abs < 2e-3 && m.cos > 0.99999);
+    }
+    return true;
+}
+
+// ---------------- 2. 3-stream HC & common ops ----------------
+bool test_hc_and_common_ops() {
+    uint64_t rng = 0x5555666677778888ull;
+    const int n_tokens = 4;
+    const int d = 3072;
+    const float eps = 1e-5f;
+    const float max_forget = 0.1f;
+
+    std::vector<float> h_x(static_cast<size_t>(n_tokens) * d);
+    std::vector<float> h_upd(static_cast<size_t>(n_tokens) * d);
+    std::vector<float> h_nwa(d), h_nwb(d), h_lnb(d);
+    for (auto& v : h_x) v = rand_f32(rng, -1.5f, 1.5f);
+    for (auto& v : h_upd) v = rand_f32(rng, -0.8f, 0.8f);
+    for (auto& v : h_nwa) v = rand_f32(rng, 0.5f, 1.5f);
+    for (auto& v : h_nwb) v = rand_f32(rng, 0.5f, 1.5f);
+    for (auto& v : h_lnb) v = rand_f32(rng, -0.2f, 0.2f);
+
+    const float r_logit_a[3] = {-0.3f, 0.2f, 0.7f};
+    const float r_logit_b[3] = {0.5f, -0.6f, 0.1f};
+    const float w_logit[3] = {-0.4f, 0.1f, 0.8f};
+    const float ret_logit[3] = {-1.2f, 0.0f, 1.5f};
+
+    float rw_a[3], ww[3], mix[9], rw_b[3], ww_unused[3], mix_unused[9];
+    compute_hc_params(r_logit_a, w_logit, ret_logit, max_forget, rw_a, ww, mix);
+    compute_hc_params(r_logit_b, w_logit, ret_logit, max_forget, rw_b, ww_unused, mix_unused);
+
+    // CPU ref matching modeling_nemochonk.py WideResidual{Reader,Writer}
+    auto sig = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
+    std::vector<float> ref_streams(static_cast<size_t>(n_tokens) * 3 * d);
+    std::vector<float> ref_out_a(static_cast<size_t>(n_tokens) * d);
+    std::vector<float> ref_out_b(static_cast<size_t>(n_tokens) * d);
+    for (int t = 0; t < n_tokens; ++t) {
+        double ss_a = 0.0, ss_b = 0.0;
+        std::vector<double> ra(d), rb(d);
+        for (int i = 0; i < d; ++i) {
+            double s_new[3];
+            for (int k = 0; k < 3; ++k) {
+                const double g = 1.0 - max_forget * sig(-ret_logit[k]);
+                const double wk = 2.0 * sig(w_logit[k]);
+                s_new[k] = g * h_x[t * d + i] + wk * h_upd[t * d + i];
+                ref_streams[(t * 3 + k) * d + i] = static_cast<float>(s_new[k]);
+            }
+            double a = 0.0, b = 0.0;
+            for (int k = 0; k < 3; ++k) {
+                a += sig(r_logit_a[k]) * s_new[k];
+                b += sig(r_logit_b[k]) * s_new[k];
+            }
+            ra[i] = a;
+            rb[i] = b;
+            ss_a += a * a;
+            ss_b += b * b;
+        }
+        const double inv_a = 1.0 / std::sqrt(ss_a / d + eps);
+        const double inv_b = 1.0 / std::sqrt(ss_b / d + eps);
+        for (int i = 0; i < d; ++i) {
+            ref_out_a[t * d + i] = static_cast<float>(ra[i] * inv_a * h_nwa[i]);
+            ref_out_b[t * d + i] = static_cast<float>(rb[i] * inv_b * h_nwb[i]);
+        }
+    }
+
+    DevBuf<float> d_x, d_upd, d_streams, d_nwa, d_nwb, d_lnb, d_out_a, d_out_b, d_tmp;
+    DevBuf<float> d_mix, d_ww, d_rwa, d_rwb;
+    CHECK(d_x.upload(h_x) && d_upd.upload(h_upd) && d_nwa.upload(h_nwa) &&
+          d_nwb.upload(h_nwb) && d_lnb.upload(h_lnb));
+    CHECK(d_streams.alloc(ref_streams.size()) && d_out_a.alloc(ref_out_a.size()) &&
+          d_out_b.alloc(ref_out_b.size()) && d_tmp.alloc(static_cast<size_t>(n_tokens) * 2 * d));
+    CHECK(d_mix.upload_raw(mix, 9) && d_ww.upload_raw(ww, 3) &&
+          d_rwa.upload_raw(rw_a, 3) && d_rwb.upload_raw(rw_b, 3));
+
+    // Single write+read+rmsnorm
+    CHECK(launch_hc_init_streams(d_x.ptr, d_streams.ptr, n_tokens, d, nullptr));
+    CHECK(launch_hc_write_read_rmsnorm(d_streams.ptr, d_mix.ptr, d_ww.ptr, d_upd.ptr,
+                                       d_rwa.ptr, d_nwa.ptr, d_out_a.ptr, n_tokens, d, eps, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    std::vector<float> got_st, got_a, got_b;
+    CHECK(d_streams.download(got_st) && d_out_a.download(got_a));
+    Metrics ms = compare_vec(got_st, ref_streams);
+    Metrics ma = compare_vec(got_a, ref_out_a);
+    std::printf("  hc_write_read_rmsnorm: streams max_abs=%.3e, out max_abs=%.3e\n", ms.max_abs, ma.max_abs);
+    CHECK(ms.finite && ma.finite && ms.max_abs < 1e-5 && ma.max_abs < 1e-5);
+
+    // Pair write+read+rmsnorm
+    CHECK(launch_hc_init_streams(d_x.ptr, d_streams.ptr, n_tokens, d, nullptr));
+    CHECK(launch_hc_write_read_rmsnorm_pair(d_streams.ptr, d_mix.ptr, d_ww.ptr, d_upd.ptr,
+                                            d_rwa.ptr, d_nwa.ptr, d_out_a.ptr,
+                                            d_rwb.ptr, d_nwb.ptr, d_out_b.ptr,
+                                            n_tokens, d, eps, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    CHECK(d_streams.download(got_st) && d_out_a.download(got_a) && d_out_b.download(got_b));
+    ms = compare_vec(got_st, ref_streams);
+    ma = compare_vec(got_a, ref_out_a);
+    Metrics mb = compare_vec(got_b, ref_out_b);
+    std::printf("  hc_write_read_rmsnorm_pair: streams=%.3e out_a=%.3e out_b=%.3e\n",
+                ms.max_abs, ma.max_abs, mb.max_abs);
+    CHECK(ms.finite && ma.finite && mb.finite &&
+          ms.max_abs < 1e-5 && ma.max_abs < 1e-5 && mb.max_abs < 1e-5);
+
+    // LayerNorm, ClampedReluSqr, AddF32, MtpConcatNorms, ArgmaxConfidence
+    CHECK(launch_layernorm(d_x.ptr, d_nwa.ptr, d_lnb.ptr, d_out_a.ptr, n_tokens, d, eps, nullptr));
+    CHECK(launch_clamped_relu_sqr(d_x.ptr, d_out_b.ptr, static_cast<size_t>(n_tokens) * d, 16.0f, nullptr));
+    CHECK(launch_mtp_concat_norms(d_x.ptr, d_nwa.ptr, d_upd.ptr, d_nwb.ptr, d_tmp.ptr, n_tokens, d, eps, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+
+    std::vector<float> ref_ln(static_cast<size_t>(n_tokens) * d);
+    std::vector<float> ref_crelu(static_cast<size_t>(n_tokens) * d);
+    std::vector<float> ref_cat(static_cast<size_t>(n_tokens) * 2 * d);
+    for (int t = 0; t < n_tokens; ++t) {
+        double mean = 0.0, var = 0.0, sse = 0.0, ssh = 0.0;
+        for (int i = 0; i < d; ++i) {
+            mean += h_x[t * d + i];
+            sse += static_cast<double>(h_x[t * d + i]) * h_x[t * d + i];
+            ssh += static_cast<double>(h_upd[t * d + i]) * h_upd[t * d + i];
+        }
+        mean /= d;
+        for (int i = 0; i < d; ++i) {
+            const double diff = h_x[t * d + i] - mean;
+            var += diff * diff;
+        }
+        const double inv_std = 1.0 / std::sqrt(var / d + eps);
+        const double inv_e = 1.0 / std::sqrt(sse / d + eps);
+        const double inv_h = 1.0 / std::sqrt(ssh / d + eps);
+        for (int i = 0; i < d; ++i) {
+            ref_ln[t * d + i] = static_cast<float>((h_x[t * d + i] - mean) * inv_std * h_nwa[i] + h_lnb[i]);
+            const float xv = h_x[t * d + i];
+            const float tv = (xv <= 0.0f) ? 0.0f : (16.0f * std::tanh(xv / 16.0f));
+            ref_crelu[t * d + i] = tv * tv;
+            ref_cat[t * 2 * d + i] = static_cast<float>(h_x[t * d + i] * inv_e * h_nwa[i]);
+            ref_cat[t * 2 * d + d + i] = static_cast<float>(h_upd[t * d + i] * inv_h * h_nwb[i]);
+        }
+    }
+    std::vector<float> got_cat;
+    CHECK(d_out_a.download(got_a) && d_out_b.download(got_b) && d_tmp.download(got_cat));
+    const Metrics mln = compare_vec(got_a, ref_ln);
+    const Metrics mcl = compare_vec(got_b, ref_crelu);
+    const Metrics mcat = compare_vec(got_cat, ref_cat);
+    std::printf("  layernorm=%.3e clamped_relu2=%.3e mtp_concat_norms=%.3e\n",
+                mln.max_abs, mcl.max_abs, mcat.max_abs);
+    CHECK(mln.max_abs < 1e-5 && mcl.max_abs < 1e-5 && mcat.max_abs < 1e-5);
+
+    // Argmax confidence check
+    const int vocab = 10000;
+    std::vector<float> h_logits(vocab, -3.0f);
+    h_logits[4321] = 10.0f;
+    h_logits[1234] = 9.0f;
+    DevBuf<float> d_logits, d_bmax, d_bsum, d_prob;
+    DevBuf<int32_t> d_bidx, d_id;
+    CHECK(d_logits.upload(h_logits));
+    CHECK(d_bmax.alloc(ArgmaxScratch::kBlocks) && d_bsum.alloc(ArgmaxScratch::kBlocks) &&
+          d_bidx.alloc(ArgmaxScratch::kBlocks) && d_id.alloc(1) && d_prob.alloc(1));
+    ArgmaxScratch asc{d_bmax.ptr, d_bidx.ptr, d_bsum.ptr, d_id.ptr, d_prob.ptr};
+    CHECK(launch_argmax_confidence(d_logits.ptr, vocab, asc, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    std::vector<int32_t> got_id;
+    std::vector<float> got_prob;
+    CHECK(d_id.download(got_id) && d_prob.download(got_prob));
+    double ref_sum = 0.0;
+    for (float v : h_logits) ref_sum += std::exp(static_cast<double>(v) - 10.0);
+    const float ref_prob = static_cast<float>(1.0 / ref_sum);
+    std::printf("  argmax_conf: id=%d (exp 4321) prob=%.6f (exp %.6f)\n", got_id[0], got_prob[0], ref_prob);
+    CHECK(got_id[0] == 4321 && std::fabs(got_prob[0] - ref_prob) < 1e-4f);
+    return true;
+}
+
+// ---------------- 3. moe_route_topk ----------------
+bool test_moe_route_topk() {
+    uint64_t rng = 0x9999AAAABBBBCCCCull;
+    const int n_tokens = 4;
+    const int E = 512;
+    const int top_k = 10;
+    const float scale = 3.16f;
+
+    std::vector<float> h_logits(static_cast<size_t>(n_tokens) * E);
+    std::vector<float> h_bias(E);
+    for (auto& v : h_logits) v = rand_f32(rng, -4.0f, 4.0f);
+    for (auto& v : h_bias) v = rand_f32(rng, -0.3f, 0.3f);
+
+    std::vector<int32_t> ref_ids(static_cast<size_t>(n_tokens) * top_k);
+    std::vector<float> ref_w(static_cast<size_t>(n_tokens) * top_k);
+    for (int t = 0; t < n_tokens; ++t) {
+        std::vector<std::pair<double, int>> cands(E);
+        std::vector<double> probs(E);
+        for (int e = 0; e < E; ++e) {
+            const double lg = h_logits[t * E + e];
+            const double pr = 1.0 / (1.0 + std::exp(-lg));
+            probs[e] = pr;
+            cands[e] = {pr + h_bias[e], e};
+        }
+        std::stable_sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        });
+        double wsum = 0.0;
+        for (int k = 0; k < top_k; ++k) {
+            ref_ids[t * top_k + k] = cands[k].second;
+            wsum += probs[cands[k].second];
+        }
+        for (int k = 0; k < top_k; ++k) {
+            ref_w[t * top_k + k] = static_cast<float>(probs[cands[k].second] * (scale / wsum));
+        }
+    }
+
+    DevBuf<float> d_logits, d_bias, d_w;
+    DevBuf<int32_t> d_ids;
+    CHECK(d_logits.upload(h_logits) && d_bias.upload(h_bias));
+    CHECK(d_ids.alloc(ref_ids.size()) && d_w.alloc(ref_w.size()));
+    CHECK(launch_moe_route_topk(d_logits.ptr, d_bias.ptr, d_ids.ptr, d_w.ptr,
+                                n_tokens, E, top_k, false, true, scale, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+
+    std::vector<int32_t> got_ids;
+    std::vector<float> got_w;
+    CHECK(d_ids.download(got_ids) && d_w.download(got_w));
+    for (size_t i = 0; i < ref_ids.size(); ++i) {
+        CHECK(got_ids[i] == ref_ids[i]);
+    }
+    const Metrics mw = compare_vec(got_w, ref_w);
+    std::printf("  moe_route_topk (E=512, topk=10, scale=3.16): exact IDs, w max_abs=%.3e\n", mw.max_abs);
+    CHECK(mw.finite && mw.max_abs < 1e-5);
+    return true;
+}
+
+// ---------------- 4. GDP (HF [H, P, D] axis order) ----------------
+void cpu_gdp_conv1d_silu(const std::vector<float>& q,
+                         const std::vector<float>& k,
+                         const std::vector<float>& v,
+                         const std::vector<float>& conv_w,
+                         std::vector<float>& conv_state,
+                         std::vector<float>& mixed_out,
+                         int n_tokens,
+                         int q_dim,
+                         int k_dim,
+                         int v_dim) {
+    const int C = q_dim + k_dim + v_dim;
+    mixed_out.assign(static_cast<size_t>(n_tokens) * C, 0.0f);
+    for (int c = 0; c < C; ++c) {
+        double h0 = conv_state[0 * C + c];
+        double h1 = conv_state[1 * C + c];
+        double h2 = conv_state[2 * C + c];
+        const double w0 = conv_w[c * 4 + 0];
+        const double w1 = conv_w[c * 4 + 1];
+        const double w2 = conv_w[c * 4 + 2];
+        const double w3 = conv_w[c * 4 + 3];
+        for (int t = 0; t < n_tokens; ++t) {
+            double x = 0.0;
+            if (c < q_dim) x = q[t * q_dim + c];
+            else if (c < q_dim + k_dim) x = k[t * k_dim + (c - q_dim)];
+            else x = v[t * v_dim + (c - q_dim - k_dim)];
+            const double acc = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x;
+            mixed_out[t * C + c] = static_cast<float>(acc / (1.0 + std::exp(-acc)));
+            h0 = h1;
+            h1 = h2;
+            h2 = x;
+        }
+        conv_state[0 * C + c] = static_cast<float>(h0);
+        conv_state[1 * C + c] = static_cast<float>(h1);
+        conv_state[2 * C + c] = static_cast<float>(h2);
+    }
+}
+
+void cpu_gdp_recurrence_hpd(const std::vector<float>& mixed_qkv,
+                            const std::vector<float>& alpha_proj,
+                            const std::vector<float>& beta_proj,
+                            const std::vector<float>& ssm_a,
+                            const std::vector<float>& dt_bias,
+                            std::vector<float>& ssm_state,
+                            std::vector<float>& out,
+                            int n_tokens,
+                            int H,
+                            int D,
+                            int V,
+                            int P,
+                            float decay_min) {
+    const int q_dim = H * D;
+    const int k_dim = H * P * D;
+    const int v_dim = H * P * V;
+    const int C = q_dim + k_dim + v_dim;
+    out.assign(static_cast<size_t>(n_tokens) * H * V, 0.0f);
+    const double q_scale = 1.0 / std::sqrt(static_cast<double>(D));
+
+    for (int t = 0; t < n_tokens; ++t) {
+        const float* mt = &mixed_qkv[static_cast<size_t>(t) * C];
+        for (int hi = 0; hi < H; ++hi) {
+            double* st_base = nullptr;
+            (void)st_base;
+            std::vector<double> S(static_cast<size_t>(D) * V);
+            for (int i = 0; i < D * V; ++i) {
+                S[i] = ssm_state[static_cast<size_t>(hi) * D * V + i];
+            }
+            const double x = static_cast<double>(alpha_proj[t * H + hi]) + dt_bias[hi];
+            const double sp = x > 20.0 ? x : std::log1p(std::exp(x));
+            double g = sp * ssm_a[hi];
+            if (decay_min < 0.0f) g = std::min(std::max(g, static_cast<double>(decay_min)), 0.0);
+            const double decay = std::exp(g);
+            for (double& sv : S) sv *= decay;
+
+            for (int step = 0; step < P; ++step) {
+                const float* k_raw = mt + q_dim + (hi * P + step) * D;
+                double kn2 = 0.0;
+                for (int i = 0; i < D; ++i) kn2 += static_cast<double>(k_raw[i]) * k_raw[i];
+                const double k_inv = 1.0 / std::sqrt(kn2 + 1e-6);
+                std::vector<double> k(D);
+                for (int i = 0; i < D; ++i) k[i] = k_raw[i] * k_inv;
+
+                const double beta_raw = beta_proj[t * (H * P) + hi * P + step];
+                const double beta = 1.0 / (1.0 + std::exp(-beta_raw));
+                const float* v_raw = mt + q_dim + k_dim + (hi * P + step) * V;
+
+                std::vector<double> delta(V, 0.0);
+                for (int j = 0; j < V; ++j) {
+                    double pred = 0.0;
+                    for (int i = 0; i < D; ++i) pred += S[i * V + j] * k[i];
+                    delta[j] = beta * (static_cast<double>(v_raw[j]) - pred);
+                }
+                for (int i = 0; i < D; ++i) {
+                    for (int j = 0; j < V; ++j) {
+                        S[i * V + j] += k[i] * delta[j];
+                    }
+                }
+            }
+
+            const float* q_raw = mt + hi * D;
+            double qn2 = 0.0;
+            for (int i = 0; i < D; ++i) qn2 += static_cast<double>(q_raw[i]) * q_raw[i];
+            const double q_inv = (1.0 / std::sqrt(qn2 + 1e-6)) * q_scale;
+            for (int j = 0; j < V; ++j) {
+                double o = 0.0;
+                for (int i = 0; i < D; ++i) o += S[i * V + j] * (q_raw[i] * q_inv);
+                out[(t * H + hi) * V + j] = static_cast<float>(o);
+            }
+            for (int i = 0; i < D * V; ++i) {
+                ssm_state[static_cast<size_t>(hi) * D * V + i] = static_cast<float>(S[i]);
+            }
+        }
+    }
+}
+
+bool test_gdp() {
+    uint64_t rng = 0x13579BDF2468ACE0ull;
+    const int H = 4;  // small head count keeps CPU ref fast while matching exact D=128, V=64, P=3
+    const int D = 128;
+    const int V = 64;
+    const int P = 3;
+    const int q_dim = H * D;
+    const int k_dim = H * P * D;
+    const int v_dim = H * P * V;
+    const int C = q_dim + k_dim + v_dim;
+    const float decay_min = -4.0f;
+
+    std::vector<float> conv_w(static_cast<size_t>(C) * 4);
+    std::vector<float> a_log(H), ssm_a(H), dt_bias(H), ssm_norm(H * V);
+    for (auto& v : conv_w) v = rand_f32(rng, -0.5f, 0.5f);
+    for (int hi = 0; hi < H; ++hi) {
+        a_log[hi] = rand_f32(rng, -2.0f, 0.3f);
+        ssm_a[hi] = -std::exp(a_log[hi]);  // precomputed -expf(A_log[hi])
+        dt_bias[hi] = rand_f32(rng, -1.0f, 0.5f);
+    }
+    for (auto& v : ssm_norm) v = rand_f32(rng, 0.5f, 1.5f);
+
+    // (1) Conv1d + recurrent N=4 (multi-token and sequential 1-tok) vs CPU [H, P, D] ref
+    {
+        const int N = 4;
+        std::vector<float> q(N * q_dim), k(N * k_dim), v(N * v_dim);
+        std::vector<float> alpha(N * H), beta(N * H * P), gate(N * H * V);
+        std::vector<float> init_conv(3 * C), init_ssm(H * D * V);
+        for (auto& x : q) x = rand_f32(rng, -1.0f, 1.0f);
+        for (auto& x : k) x = rand_f32(rng, -1.0f, 1.0f);
+        for (auto& x : v) x = rand_f32(rng, -1.0f, 1.0f);
+        for (auto& x : alpha) x = rand_f32(rng, -1.5f, 1.5f);
+        for (auto& x : beta) x = rand_f32(rng, -1.5f, 1.5f);
+        for (auto& x : gate) x = rand_f32(rng, -1.5f, 1.5f);
+        for (auto& x : init_conv) x = rand_f32(rng, -0.5f, 0.5f);
+        for (auto& x : init_ssm) x = rand_f32(rng, -0.2f, 0.2f);
+
+        auto ref_conv = init_conv;
+        auto ref_ssm = init_ssm;
+        std::vector<float> ref_mixed, ref_out;
+        cpu_gdp_conv1d_silu(q, k, v, conv_w, ref_conv, ref_mixed, N, q_dim, k_dim, v_dim);
+        cpu_gdp_recurrence_hpd(ref_mixed, alpha, beta, ssm_a, dt_bias, ref_ssm, ref_out, N, H, D, V, P, decay_min);
+
+        DevBuf<float> d_q, d_k, d_v, d_cw, d_cs, d_mix, d_a, d_b, d_sa, d_dt, d_ssm, d_out;
+        DevBuf<float> d_step_conv, d_step_ssm, d_gate, d_snorm;
+        CHECK(d_q.upload(q) && d_k.upload(k) && d_v.upload(v) && d_cw.upload(conv_w));
+        CHECK(d_cs.upload(init_conv) && d_mix.alloc(N * C));
+        CHECK(d_a.upload(alpha) && d_b.upload(beta) && d_sa.upload(ssm_a) && d_dt.upload(dt_bias));
+        CHECK(d_ssm.upload(init_ssm) && d_out.alloc(N * H * V));
+        CHECK(d_step_conv.alloc(N * 3 * C) && d_step_ssm.alloc(N * H * D * V));
+        CHECK(d_gate.upload(gate) && d_snorm.upload(ssm_norm));
+
+        CHECK(launch_gdp_conv1d_silu(d_q.ptr, d_k.ptr, d_v.ptr, d_cw.ptr, d_cs.ptr, d_mix.ptr,
+                                     N, q_dim, k_dim, v_dim, 4, true, nullptr, d_step_conv.ptr));
+        CHECK(launch_gdp_recurrence(d_mix.ptr, d_a.ptr, d_b.ptr, d_sa.ptr, d_dt.ptr, d_ssm.ptr,
+                                    d_out.ptr, N, H, D, V, P, decay_min, true, nullptr, d_step_ssm.ptr));
+        HIP_OK(hipDeviceSynchronize());
+
+        std::vector<float> got_mix, got_out, got_ssm;
+        CHECK(d_mix.download(got_mix) && d_out.download(got_out) && d_ssm.download(got_ssm));
+        const Metrics mm = compare_vec(got_mix, ref_mixed);
+        const Metrics mo = compare_vec(got_out, ref_out);
+        const Metrics ms = compare_vec(got_ssm, ref_ssm);
+        std::printf("  gdp_rec (N=4 [H,P,D]): conv=%.3e out max_abs=%.3e cos=%.8f ssm=%.3e\n",
+                    mm.max_abs, mo.max_abs, mo.cos, ms.max_abs);
+        CHECK(mm.finite && mo.finite && ms.finite &&
+              mo.max_abs < 1e-3 && mo.cos > 0.99999 && ms.max_abs < 1e-3);
+
+        // (3) O(1) rollback at step 1 (post-token 1, i.e., after 2 tokens) vs fresh N=2 run
+        std::vector<float> all_step_conv, all_step_ssm;
+        CHECK(d_step_conv.download(all_step_conv) && d_step_ssm.download(all_step_ssm));
+        std::vector<float> rb_conv(all_step_conv.begin() + 1 * 3 * C,
+                                   all_step_conv.begin() + 2 * 3 * C);
+        std::vector<float> rb_ssm(all_step_ssm.begin() + 1 * H * D * V,
+                                  all_step_ssm.begin() + 2 * H * D * V);
+
+        CHECK(d_cs.upload(init_conv) && d_ssm.upload(init_ssm));
+        CHECK(launch_gdp_conv1d_silu(d_q.ptr, d_k.ptr, d_v.ptr, d_cw.ptr, d_cs.ptr, d_mix.ptr,
+                                     2, q_dim, k_dim, v_dim, 4, true, nullptr));
+        CHECK(launch_gdp_recurrence(d_mix.ptr, d_a.ptr, d_b.ptr, d_sa.ptr, d_dt.ptr, d_ssm.ptr,
+                                    d_out.ptr, 2, H, D, V, P, decay_min, true, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        std::vector<float> fresh_conv, fresh_ssm;
+        CHECK(d_cs.download(fresh_conv) && d_ssm.download(fresh_ssm));
+        const Metrics mrc = compare_vec(rb_conv, fresh_conv);
+        const Metrics mrs = compare_vec(rb_ssm, fresh_ssm);
+        std::printf("  gdp_rollback (step 1 vs fresh N=2): conv=%.3e ssm=%.3e\n", mrc.max_abs, mrs.max_abs);
+        CHECK(mrc.finite && mrs.finite && mrc.max_abs < 1e-6 && mrs.max_abs < 1e-6);
+
+        // Sequential 1-token x 4 vs multi-token N=4
+        CHECK(d_cs.upload(init_conv) && d_ssm.upload(init_ssm));
+        std::vector<float> seq_out(N * H * V);
+        for (int t = 0; t < N; ++t) {
+            CHECK(launch_gdp_conv1d_silu(d_q.ptr + t * q_dim, d_k.ptr + t * k_dim, d_v.ptr + t * v_dim,
+                                         d_cw.ptr, d_cs.ptr, d_mix.ptr, 1, q_dim, k_dim, v_dim, 4, true, nullptr));
+            CHECK(launch_gdp_recurrence(d_mix.ptr, d_a.ptr + t * H, d_b.ptr + t * H * P,
+                                        d_sa.ptr, d_dt.ptr, d_ssm.ptr, d_out.ptr,
+                                        1, H, D, V, P, decay_min, true, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            HIP_OK(hipMemcpy(seq_out.data() + t * H * V, d_out.ptr,
+                             static_cast<size_t>(H * V) * sizeof(float), hipMemcpyDeviceToHost));
+        }
+        const Metrics mseq = compare_vec(seq_out, ref_out);
+        std::printf("  gdp_seq (1x4 vs CPU): max_abs=%.3e cos=%.8f\n", mseq.max_abs, mseq.cos);
+        CHECK(mseq.finite && mseq.max_abs < 1e-3 && mseq.cos > 0.99999);
+
+        // Gate + RMSNorm check
+        CHECK(d_out.upload(ref_out));
+        CHECK(launch_gdp_gate_rmsnorm(d_out.ptr, d_gate.ptr, d_snorm.ptr, N, H, V, 1e-5f, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        std::vector<float> got_gated, ref_gated(N * H * V);
+        CHECK(d_out.download(got_gated));
+        for (int t = 0; t < N; ++t) {
+            for (int hi = 0; hi < H; ++hi) {
+                double ss = 0.0;
+                std::vector<double> tmp(V);
+                for (int j = 0; j < V; ++j) {
+                    const int idx = (t * H + hi) * V + j;
+                    const double gv = gate[idx];
+                    tmp[j] = ref_out[idx] * (gv / (1.0 + std::exp(-gv)));
+                    ss += tmp[j] * tmp[j];
+                }
+                const double inv = 1.0 / std::sqrt(ss / V + 1e-5);
+                for (int j = 0; j < V; ++j) {
+                    ref_gated[(t * H + hi) * V + j] =
+                        static_cast<float>(tmp[j] * inv * ssm_norm[hi * V + j]);
+                }
+            }
+        }
+        const Metrics mg = compare_vec(got_gated, ref_gated);
+        std::printf("  gdp_gate_rmsnorm: max_abs=%.3e cos=%.8f\n", mg.max_abs, mg.cos);
+        CHECK(mg.finite && mg.max_abs < 1e-5 && mg.cos > 0.99999);
+    }
+
+    // (2) Chunkwise-WY WMMA N=32 (2x16) vs CPU ref & recurrent
+    {
+        const int N = 32;
+        const int n_chunks = 2;
+        std::vector<float> mixed(static_cast<size_t>(N) * C);
+        std::vector<float> alpha(N * H), beta(N * H * P), init_ssm(H * D * V);
+        for (auto& x : mixed) x = rand_f32(rng, -1.0f, 1.0f);
+        for (auto& x : alpha) x = rand_f32(rng, -1.5f, 1.0f);
+        for (auto& x : beta) x = rand_f32(rng, -1.5f, 1.0f);
+        for (auto& x : init_ssm) x = rand_f32(rng, -0.2f, 0.2f);
+
+        auto ref_ssm = init_ssm;
+        std::vector<float> ref_out;
+        cpu_gdp_recurrence_hpd(mixed, alpha, beta, ssm_a, dt_bias, ref_ssm, ref_out, N, H, D, V, P, decay_min);
+
+        DevBuf<float> d_mix, d_a, d_b, d_sa, d_dt, d_ssm_rec, d_out_rec, d_ssm_wy, d_out_wy;
+        DevBuf<float> ws_u, ws_gend;
+        DevBuf<uint16_t> ws_w, ws_kt, ws_qd, ws_aqk;
+        CHECK(d_mix.upload(mixed) && d_a.upload(alpha) && d_b.upload(beta) &&
+              d_sa.upload(ssm_a) && d_dt.upload(dt_bias));
+        CHECK(d_ssm_rec.upload(init_ssm) && d_out_rec.alloc(N * H * V));
+        CHECK(d_ssm_wy.upload(init_ssm) && d_out_wy.alloc(N * H * V));
+        CHECK(ws_u.alloc(H * n_chunks * 48 * 64) && ws_w.alloc(H * n_chunks * 48 * 128) &&
+              ws_kt.alloc(H * n_chunks * 128 * 48) && ws_qd.alloc(H * n_chunks * 16 * 128) &&
+              ws_aqk.alloc(H * n_chunks * 16 * 48) && ws_gend.alloc(H * n_chunks));
+        GdpChunkScratch sc{ws_u.ptr, ws_w.ptr, ws_kt.ptr, ws_qd.ptr, ws_aqk.ptr, ws_gend.ptr, n_chunks};
+
+        CHECK(launch_gdp_recurrence(d_mix.ptr, d_a.ptr, d_b.ptr, d_sa.ptr, d_dt.ptr, d_ssm_rec.ptr,
+                                    d_out_rec.ptr, N, H, D, V, P, decay_min, true, nullptr, nullptr, nullptr));
+        CHECK(launch_gdp_recurrence(d_mix.ptr, d_a.ptr, d_b.ptr, d_sa.ptr, d_dt.ptr, d_ssm_wy.ptr,
+                                    d_out_wy.ptr, N, H, D, V, P, decay_min, true, nullptr, nullptr, &sc));
+        HIP_OK(hipDeviceSynchronize());
+
+        std::vector<float> got_rec, got_wy, got_ssm_wy;
+        CHECK(d_out_rec.download(got_rec) && d_out_wy.download(got_wy) && d_ssm_wy.download(got_ssm_wy));
+        const Metrics m_wy_cpu = compare_vec(got_wy, ref_out);
+        const Metrics m_wy_rec = compare_vec(got_wy, got_rec);
+        const Metrics m_wy_ssm = compare_vec(got_ssm_wy, ref_ssm);
+        std::printf("  gdp_chunkwise_wy (N=32 [H,P,D]): vs_cpu max_abs=%.3e cos=%.8f | vs_rec=%.3e | ssm=%.3e\n",
+                    m_wy_cpu.max_abs, m_wy_cpu.cos, m_wy_rec.max_abs, m_wy_ssm.max_abs);
+        CHECK(m_wy_cpu.finite && m_wy_rec.finite && m_wy_ssm.finite &&
+              m_wy_cpu.max_abs < 5e-3 && m_wy_cpu.cos > 0.9999 &&
+              m_wy_rec.max_abs < 5e-3 && m_wy_rec.cos > 0.9999);
+    }
+    return true;
+}
+
+// ---------------- 5. MQA + FP8 KV + Lightning Indexer Top-K ----------------
+std::vector<float> cpu_mqa_f32(const std::vector<float>& q,
+                               const std::vector<float>& k_cache,
+                               const std::vector<float>& v_cache,
+                               const std::vector<int32_t>* topk,
+                               int pos0,
+                               int n_tokens,
+                               int n_heads,
+                               int head_dim,
+                               int top_k,
+                               float scale) {
+    std::vector<float> out(static_cast<size_t>(n_tokens) * n_heads * head_dim, 0.0f);
+    for (int t = 0; t < n_tokens; ++t) {
+        const int valid_kv = pos0 + t + 1;
+        const int n_keys = topk ? top_k : valid_kv;
+        for (int h = 0; h < n_heads; ++h) {
+            const float* qh = &q[(static_cast<size_t>(t) * n_heads + h) * head_dim];
+            std::vector<double> scores;
+            std::vector<int> pos_list;
+            double m = -DBL_MAX;
+            for (int i = 0; i < n_keys; ++i) {
+                const int p = topk ? (*topk)[static_cast<size_t>(t) * top_k + i] : i;
+                if (p < 0 || p >= valid_kv) continue;
+                double dot = 0.0;
+                const float* kp = &k_cache[static_cast<size_t>(p) * head_dim];
+                for (int d = 0; d < head_dim; ++d) dot += static_cast<double>(qh[d]) * kp[d];
+                dot *= scale;
+                scores.push_back(dot);
+                pos_list.push_back(p);
+                if (dot > m) m = dot;
+            }
+            double l = 0.0;
+            std::vector<double> acc(head_dim, 0.0);
+            for (size_t i = 0; i < scores.size(); ++i) {
+                const double w = std::exp(scores[i] - m);
+                l += w;
+                const float* vp = &v_cache[static_cast<size_t>(pos_list[i]) * head_dim];
+                for (int d = 0; d < head_dim; ++d) acc[d] += w * vp[d];
+            }
+            const double inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
+            for (int d = 0; d < head_dim; ++d) {
+                out[(static_cast<size_t>(t) * n_heads + h) * head_dim + d] =
+                    static_cast<float>(acc[d] * inv_l);
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<float> cpu_dequant_kv_fp8(const std::vector<uint8_t>& raw, int kv_len, bool is_v) {
+    std::vector<float> out(static_cast<size_t>(kv_len) * 256);
+    for (int p = 0; p < kv_len; ++p) {
+        const uint8_t* row = raw.data() + static_cast<size_t>(p) * kFp8KvRowBytes;
+        float sc[4];
+        std::memcpy(sc, row + 512, 16);
+        const int base = is_v ? 256 : 0;
+        const int sbase = is_v ? 2 : 0;
+        for (int g = 0; g < 2; ++g) {
+            for (int d = 0; d < 128; ++d) {
+                out[static_cast<size_t>(p) * 256 + g * 128 + d] =
+                    host_e4m3_to_f32(row[base + g * 128 + d]) * sc[sbase + g];
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<float> cpu_dequant_idx_fp8(const std::vector<uint8_t>& raw, int kv_len) {
+    std::vector<float> out(static_cast<size_t>(kv_len) * 128);
+    for (int p = 0; p < kv_len; ++p) {
+        const uint8_t* row = raw.data() + static_cast<size_t>(p) * kFp8IdxRowBytes;
+        float sc = 0.0f;
+        std::memcpy(&sc, row + 128, 4);
+        for (int d = 0; d < 128; ++d) {
+            out[static_cast<size_t>(p) * 128 + d] = host_e4m3_to_f32(row[d]) * sc;
+        }
+    }
+    return out;
+}
+
+bool test_mqa_and_indexer() {
+    uint64_t rng = 0xCAFEBABE01234567ull;
+    const int n_heads = 16;
+    const int head_dim = 256;
+    const int idx_heads = 4;
+    const int idx_dim = 128;
+    const float mqa_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    DevBuf<float> d_split_buf;
+    CHECK(d_split_buf.alloc(MqaSplitScratch::Elems()));
+    MqaSplitScratch split_sc{d_split_buf.ptr};
+
+    // Part A: Dense causal (kv_len=32, N=16 prefill + N=1 decode) for FP16 & FP8
+    {
+        const int kv_len = 32;
+        std::vector<float> h_k(kv_len * head_dim), h_v(kv_len * head_dim);
+        for (auto& x : h_k) x = rand_f32(rng, -1.0f, 1.0f);
+        for (auto& x : h_v) x = rand_f32(rng, -1.0f, 1.0f);
+
+        DevBuf<float> d_k, d_v;
+        DevBuf<uint16_t> d_kc16, d_vc16;
+        DevBuf<uint8_t> d_kvc8;
+        CHECK(d_k.upload(h_k) && d_v.upload(h_v));
+        CHECK(d_kc16.alloc(kv_len * head_dim) && d_vc16.alloc(kv_len * head_dim));
+        CHECK(d_kvc8.alloc(static_cast<size_t>(kv_len) * kFp8KvRowBytes));
+        CHECK(launch_kv_cache_append_fp16(d_k.ptr, d_v.ptr, d_kc16.ptr, d_vc16.ptr, 0, kv_len, head_dim, nullptr));
+        CHECK(launch_kv_cache_append_fp8(d_k.ptr, d_v.ptr, d_kvc8.ptr, 0, kv_len, head_dim, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+
+        std::vector<uint8_t> raw_kv8;
+        CHECK(d_kvc8.download(raw_kv8));
+        auto k8_deq = cpu_dequant_kv_fp8(raw_kv8, kv_len, false);
+        auto v8_deq = cpu_dequant_kv_fp8(raw_kv8, kv_len, true);
+
+        const int cases[2][2] = {{16, 16}, {31, 1}};  // {pos0, n_tokens}
+        for (const auto& cs : cases) {
+            const int pos0 = cs[0], nt = cs[1];
+            std::vector<float> h_q(nt * n_heads * head_dim);
+            for (auto& x : h_q) x = rand_f32(rng, -1.0f, 1.0f);
+            DevBuf<float> d_q, d_out;
+            CHECK(d_q.upload(h_q) && d_out.alloc(h_q.size()));
+
+            auto ref16 = cpu_mqa_f32(h_q, h_k, h_v, nullptr, pos0, nt, n_heads, head_dim, 0, mqa_scale);
+            auto ref8 = cpu_mqa_f32(h_q, k8_deq, v8_deq, nullptr, pos0, nt, n_heads, head_dim, 0, mqa_scale);
+
+            CHECK(launch_mqa_attention(d_q.ptr, d_kc16.ptr, d_vc16.ptr, nullptr, d_out.ptr,
+                                       pos0, nt, n_heads, head_dim, 0, mqa_scale, nullptr, false, &split_sc, true));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> got;
+            CHECK(d_out.download(got));
+            Metrics m16 = compare_vec(got, ref16);
+            std::printf("  mqa_dense_fp16 (pos0=%d, N=%d): max_abs=%.3e cos=%.8f\n", pos0, nt, m16.max_abs, m16.cos);
+            CHECK(m16.finite && m16.cos > 0.9995);
+
+            CHECK(launch_mqa_attention_fp8(d_q.ptr, d_kvc8.ptr, nullptr, d_out.ptr,
+                                           pos0, nt, n_heads, head_dim, 0, mqa_scale, nullptr, &split_sc, true));
+            HIP_OK(hipDeviceSynchronize());
+            CHECK(d_out.download(got));
+            Metrics m8 = compare_vec(got, ref8);
+            Metrics m8_vs_f32 = compare_vec(got, ref16);
+            std::printf("  mqa_dense_fp8  (pos0=%d, N=%d): vs_deq=%.8f (max=%.3e) vs_f32=%.8f\n",
+                        pos0, nt, m8.cos, m8.max_abs, m8_vs_f32.cos);
+            CHECK(m8.finite && m8.cos > 0.9995);
+        }
+    }
+
+    // Part B: Sparse Top-K (kv_len=2500 > 2048, top_k=2048, N=1, N=4 & N=16 sparse WMMA, tiled=false/true)
+    {
+        const int kv_len = 2500;
+        const int top_k = 2048;
+        std::vector<float> h_k(static_cast<size_t>(kv_len) * head_dim);
+        std::vector<float> h_v(static_cast<size_t>(kv_len) * head_dim);
+        std::vector<float> h_ik(static_cast<size_t>(kv_len) * idx_dim);
+        for (auto& x : h_k) x = rand_f32(rng, -0.5f, 0.5f);
+        for (auto& x : h_v) x = rand_f32(rng, -0.5f, 0.5f);
+        for (auto& x : h_ik) x = rand_f32(rng, -0.8f, 0.8f);
+
+        DevBuf<float> d_k, d_v, d_ik;
+        DevBuf<uint8_t> d_kvc8, d_ikc8;
+        CHECK(d_k.upload(h_k) && d_v.upload(h_v) && d_ik.upload(h_ik));
+        CHECK(d_kvc8.alloc(static_cast<size_t>(kv_len) * kFp8KvRowBytes));
+        CHECK(d_ikc8.alloc(static_cast<size_t>(kv_len) * kFp8IdxRowBytes));
+        CHECK(launch_kv_cache_append_fp8(d_k.ptr, d_v.ptr, d_kvc8.ptr, 0, kv_len, head_dim, nullptr));
+        CHECK(launch_idx_cache_append_fp8(d_ik.ptr, d_ikc8.ptr, 0, kv_len, idx_dim, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+
+        std::vector<uint8_t> raw_kv8, raw_ik8;
+        CHECK(d_kvc8.download(raw_kv8) && d_ikc8.download(raw_ik8));
+        auto k8_deq = cpu_dequant_kv_fp8(raw_kv8, kv_len, false);
+        auto v8_deq = cpu_dequant_kv_fp8(raw_kv8, kv_len, true);
+        auto ik8_deq = cpu_dequant_idx_fp8(raw_ik8, kv_len);
+
+        DevBuf<RadixScratch> d_radix;
+        CHECK(d_radix.alloc(16));
+
+        for (int nt : {1, 4, 16}) {
+            const int pos0 = kv_len - nt;
+            std::vector<float> h_q(static_cast<size_t>(nt) * n_heads * head_dim);
+            std::vector<float> h_iq(static_cast<size_t>(nt) * idx_heads * idx_dim);
+            std::vector<float> h_iw(static_cast<size_t>(nt) * idx_heads);
+            for (auto& x : h_q) x = rand_f32(rng, -0.8f, 0.8f);
+            for (auto& x : h_iq) x = rand_f32(rng, -0.8f, 0.8f);
+            for (auto& x : h_iw) x = rand_f32(rng, 0.2f, 1.5f);
+
+            DevBuf<float> d_q, d_iq, d_iw, d_scores, d_out;
+            DevBuf<int32_t> d_idx;
+            CHECK(d_q.upload(h_q) && d_iq.upload(h_iq) && d_iw.upload(h_iw));
+            CHECK(d_scores.alloc(static_cast<size_t>(nt) * kv_len));
+            CHECK(d_idx.alloc(static_cast<size_t>(nt) * top_k));
+            CHECK(d_out.alloc(h_q.size()));
+
+            // Verify indexer scores for tiled=false and tiled=true against dequantized CPU ref.
+            std::vector<float> ref_scores(static_cast<size_t>(nt) * kv_len, -FLT_MAX);
+            const double idx_scale = 1.0 / std::sqrt(static_cast<double>(idx_heads * idx_dim));
+            for (int t = 0; t < nt; ++t) {
+                for (int j = 0; j <= pos0 + t; ++j) {
+                    double total = 0.0;
+                    for (int h = 0; h < idx_heads; ++h) {
+                        double dot = 0.0;
+                        for (int d = 0; d < idx_dim; ++d) {
+                            dot += static_cast<double>(h_iq[(t * idx_heads + h) * idx_dim + d]) *
+                                   ik8_deq[static_cast<size_t>(j) * idx_dim + d];
+                        }
+                        if (dot > 0.0) total += dot * (h_iw[t * idx_heads + h] * idx_scale);
+                    }
+                    ref_scores[static_cast<size_t>(t) * kv_len + j] = static_cast<float>(total);
+                }
+            }
+
+            std::vector<int32_t> selected_ids;
+            for (bool tiled : {false, true}) {
+                CHECK(launch_indexer_scores_fp8(d_iq.ptr, d_iw.ptr, d_ikc8.ptr, d_scores.ptr,
+                                                pos0, nt, idx_heads, idx_dim, kv_len, nullptr, tiled));
+                CHECK(launch_indexer_select(d_scores.ptr, d_idx.ptr, pos0, nt, top_k, kv_len, nullptr, d_radix.ptr));
+                HIP_OK(hipDeviceSynchronize());
+
+                std::vector<float> got_scores;
+                CHECK(d_scores.download(got_scores) && d_idx.download(selected_ids));
+                double max_sc_diff = 0.0;
+                for (int t = 0; t < nt; ++t) {
+                    for (int j = 0; j < kv_len; ++j) {
+                        const float g = got_scores[static_cast<size_t>(t) * kv_len + j];
+                        const float r = ref_scores[static_cast<size_t>(t) * kv_len + j];
+                        if (j > pos0 + t) {
+                            CHECK(g == -FLT_MAX);
+                        } else {
+                            CHECK(std::isfinite(g));
+                            max_sc_diff = std::max(max_sc_diff, std::fabs(static_cast<double>(g) - r));
+                        }
+                    }
+                    // Verify selected top_k indices are valid, unique, and >= cutoff score.
+                    std::vector<uint8_t> seen(kv_len, 0);
+                    float min_sel = FLT_MAX;
+                    for (int k = 0; k < top_k; ++k) {
+                        const int id = selected_ids[static_cast<size_t>(t) * top_k + k];
+                        CHECK(id >= 0 && id <= pos0 + t && !seen[id]);
+                        seen[id] = 1;
+                        min_sel = std::min(min_sel, got_scores[static_cast<size_t>(t) * kv_len + id]);
+                    }
+                    for (int j = 0; j <= pos0 + t; ++j) {
+                        if (!seen[j]) {
+                            CHECK(got_scores[static_cast<size_t>(t) * kv_len + j] <= min_sel + 1e-6f);
+                        }
+                    }
+                }
+                std::printf("  indexer_fp8 (kv=%d, N=%d, tiled=%d): score_max_abs=%.3e topk_ok\n",
+                            kv_len, nt, static_cast<int>(tiled), max_sc_diff);
+                CHECK(max_sc_diff < ((tiled && nt >= 5) ? 1e-2 : 1e-4));
+            }
+
+            // Sparse MQA FP8 (both Split-KV/WMMA path and fallback kernel)
+            auto ref_sp = cpu_mqa_f32(h_q, k8_deq, v8_deq, &selected_ids, pos0, nt, n_heads, head_dim, top_k, mqa_scale);
+            for (bool wmma : {false, true}) {
+                CHECK(launch_mqa_attention_fp8(d_q.ptr, d_kvc8.ptr, d_idx.ptr, d_out.ptr,
+                                               pos0, nt, n_heads, head_dim, top_k, mqa_scale,
+                                               nullptr, &split_sc, wmma));
+                HIP_OK(hipDeviceSynchronize());
+                std::vector<float> got_sp;
+                CHECK(d_out.download(got_sp));
+                const Metrics msp = compare_vec(got_sp, ref_sp);
+                std::printf("  mqa_sparse_fp8 (kv=%d, topk=%d, N=%d, wmma=%d): max_abs=%.3e cos=%.8f\n",
+                            kv_len, top_k, nt, static_cast<int>(wmma), msp.max_abs, msp.cos);
+                CHECK(msp.finite && msp.cos > 0.9995);
+            }
+        }
+    }
+
+    // Part C: Exercise multi-block RadixScratch path (pos0 >= 8192) for N=1 and N=4
+    {
+        const int kv_len = 8256;
+        const int top_k = 2048;
+        for (int nt : {1, 4}) {
+            const int pos0 = kv_len - nt;
+            std::vector<float> h_scores(static_cast<size_t>(nt) * kv_len, -FLT_MAX);
+            for (int t = 0; t < nt; ++t) {
+                for (int j = 0; j <= pos0 + t; ++j) {
+                    h_scores[static_cast<size_t>(t) * kv_len + j] = rand_f32(rng, -5.0f, 5.0f);
+                }
+            }
+            DevBuf<float> d_scores;
+            DevBuf<int32_t> d_idx;
+            DevBuf<RadixScratch> d_radix;
+            CHECK(d_scores.upload(h_scores) &&
+                  d_idx.alloc(static_cast<size_t>(nt) * top_k) &&
+                  d_radix.alloc(static_cast<size_t>(nt)));
+            CHECK(launch_indexer_select(d_scores.ptr, d_idx.ptr, pos0, nt, top_k, kv_len, nullptr, d_radix.ptr));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<int32_t> got_ids;
+            CHECK(d_idx.download(got_ids));
+            for (int t = 0; t < nt; ++t) {
+                std::vector<uint8_t> seen(kv_len, 0);
+                float min_sel = FLT_MAX;
+                for (int k = 0; k < top_k; ++k) {
+                    const int id = got_ids[static_cast<size_t>(t) * top_k + k];
+                    CHECK(id >= 0 && id <= pos0 + t && !seen[id]);
+                    seen[id] = 1;
+                    min_sel = std::min(min_sel, h_scores[static_cast<size_t>(t) * kv_len + id]);
+                }
+                for (int j = 0; j <= pos0 + t; ++j) {
+                    if (!seen[j]) CHECK(h_scores[static_cast<size_t>(t) * kv_len + j] <= min_sel);
+                }
+            }
+            std::printf("  indexer_select_multiblock_radix (pos0=%d, N=%d, topk=%d): ok\n", pos0, nt, top_k);
+        }
+    }
+
+    return true;
+}
+
+}  // namespace
+
+int main() {
+    std::printf("spule_test_nemochonk_ops:\n");
+    if (!test_f16_linear()) return 1;
+    if (!test_hc_and_common_ops()) return 1;
+    if (!test_moe_route_topk()) return 1;
+    if (!test_gdp()) return 1;
+    if (!test_mqa_and_indexer()) return 1;
+    std::printf("ALL NEMOCHONK OPS TESTS PASSED\n");
+    return 0;
+}

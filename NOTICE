@@ -21,6 +21,11 @@ Third-party notices and format references:
   https://github.com/turboderp-org/exllamav3
   EXL3 quantization format and trellis/QTIP specification.
 
+- nemochonk-gufo-extension (MIT License)
+  Copyright (c) 2026 NemoChonk Gufo Extension Contributors
+  GDP (Gated DeltaProduct), MQA/DSA Lightning Indexer (FP8 E4M3+UE8M0 & FP16),
+  and 3-stream Hyper-Connection HIP kernels ported into core/kernels/{common_ops,gdp,mqa_indexer}.hip.
+
 - neuhaus/donnerkeule
   https://github.com/neuhaus/donnerkeule
   USB4 RDMA kernel driver and userspace ecosystem for 2-node TP=2 execution.

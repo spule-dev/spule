@@ -115,13 +115,17 @@ add_library(spule_core STATIC
   core/dist/noop_comm.cpp
   core/engine/hip_probe.hip
   core/engine/spule_api.cpp
+  core/kernels/common_ops.hip
   core/kernels/exl3_embed.hip
   core/kernels/exl3_moe.hip
+  core/kernels/gdp.hip
+  core/kernels/mqa_indexer.hip
   core/loader/json_lite.cpp
   core/loader/safetensors_mmap.cpp
   core/loader/hf_config.cpp
   core/loader/exl3_loader.cpp
   core/loader/expert_bank_packer.cpp
+  core/models/nemochonk_model.cpp
 )
 add_library(spule::core ALIAS spule_core)
 
@@ -219,6 +223,17 @@ if(SPULE_BUILD_TESTS)
   target_link_libraries(spule_test_embed_moe_parity PRIVATE spule_core)
   target_compile_options(spule_test_embed_moe_parity PRIVATE -O3 -ffp-contract=off -Wno-unused-command-line-argument)
   set_target_properties(spule_test_embed_moe_parity PROPERTIES
+    BUILD_RPATH "${SPULE_ROCM_LIB_DIR}"
+  )
+
+  add_executable(spule_test_nemochonk_ops tests/gpu/test_nemochonk_ops.hip)
+  target_include_directories(spule_test_nemochonk_ops
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/core"
+  )
+  target_link_libraries(spule_test_nemochonk_ops PRIVATE spule_core)
+  target_compile_options(spule_test_nemochonk_ops PRIVATE -O3 -ffp-contract=off -Wno-unused-command-line-argument)
+  set_target_properties(spule_test_nemochonk_ops PROPERTIES
     BUILD_RPATH "${SPULE_ROCM_LIB_DIR}"
   )
 endif()

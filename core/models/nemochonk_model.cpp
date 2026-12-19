@@ -1,0 +1,1898 @@
+// Copyright 2026 spule-dev
+// SPDX-License-Identifier: Apache-2.0
+
+#include "models/nemochonk_model.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <numeric>
+#include <unordered_map>
+
+#include "kernels/exl3_moe.hpp"
+#include "loader/exl3_loader.hpp"
+#include "loader/safetensors_mmap.hpp"
+
+namespace spule::models {
+
+namespace {
+
+constexpr size_t kDefaultStrixWsBytes = 64u * 1024u * 1024u;
+constexpr size_t kMaxIdxScoresBytes = 64u * 1024u * 1024u;
+constexpr size_t kMaxRecentTokens = 2048u;
+
+inline bool is_cancelled(uint8_t* cancel) {
+    if (cancel == nullptr) return false;
+    return std::atomic_ref<uint8_t>(*cancel).load(std::memory_order_relaxed) != 0;
+}
+
+float fp16_to_f32(uint16_t bits) noexcept {
+    _Float16 h;
+    std::memcpy(&h, &bits, sizeof(h));
+    return static_cast<float>(h);
+}
+
+uint16_t f32_to_fp16(float val) noexcept {
+    _Float16 h = static_cast<_Float16>(val);
+    uint16_t bits = 0;
+    std::memcpy(&bits, &h, sizeof(bits));
+    return bits;
+}
+
+float bf16_to_f32(uint16_t bits) noexcept {
+    const uint32_t u = static_cast<uint32_t>(bits) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+uint64_t xorshift64star(uint64_t& s) noexcept {
+    if (s == 0) s = 0x9E3779B97F4A7C15ull;
+    uint64_t x = s;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    s = x;
+    return x * 0x2545F4914F6CDD1Dull;
+}
+
+double rand_uniform01(uint64_t& s) noexcept {
+    return static_cast<double>(xorshift64star(s) >> 11) * (1.0 / 9007199254740992.0);
+}
+
+bool decode_view_to_f32(const loader::TensorView& tv, std::vector<float>& out, std::string& err) {
+    size_t n = 1;
+    for (int64_t d : tv.shape) {
+        if (d < 0) {
+            err = "negative tensor dimension in " + tv.name;
+            return false;
+        }
+        n *= static_cast<size_t>(d);
+    }
+    out.resize(n);
+    if (tv.dtype == loader::DType::F32) {
+        if (tv.nbytes != n * sizeof(float)) {
+            err = "F32 byte size mismatch for " + tv.name;
+            return false;
+        }
+        std::memcpy(out.data(), tv.data, n * sizeof(float));
+        return true;
+    }
+    if (tv.dtype == loader::DType::F16) {
+        if (tv.nbytes != n * sizeof(uint16_t)) {
+            err = "F16 byte size mismatch for " + tv.name;
+            return false;
+        }
+        const auto* src = reinterpret_cast<const uint16_t*>(tv.data);
+        for (size_t i = 0; i < n; ++i) out[i] = fp16_to_f32(src[i]);
+        return true;
+    }
+    if (tv.dtype == loader::DType::BF16) {
+        if (tv.nbytes != n * sizeof(uint16_t)) {
+            err = "BF16 byte size mismatch for " + tv.name;
+            return false;
+        }
+        const auto* src = reinterpret_cast<const uint16_t*>(tv.data);
+        for (size_t i = 0; i < n; ++i) out[i] = bf16_to_f32(src[i]);
+        return true;
+    }
+    err = "unsupported dtype for F32 conversion: " + tv.name;
+    return false;
+}
+
+double ms_between(
+    std::chrono::steady_clock::time_point t0,
+    std::chrono::steady_clock::time_point t1) {
+    return std::chrono::duration<double, std::milli>(t1 - t0).count();
+}
+
+}  // namespace
+
+NemoChonkSession::~NemoChonkSession() {
+    for (float* p : gdp_conv_state) {
+        if (p) (void)hipFree(p);
+    }
+    for (float* p : gdp_ssm_state) {
+        if (p) (void)hipFree(p);
+    }
+    for (MqaCacheBuf& c : mqa_cache) {
+        if (c.kv_fp8) (void)hipFree(c.kv_fp8);
+        if (c.idx_fp8) (void)hipFree(c.idx_fp8);
+        if (c.k_fp16) (void)hipFree(c.k_fp16);
+        if (c.v_fp16) (void)hipFree(c.v_fp16);
+        if (c.idx_fp16) (void)hipFree(c.idx_fp16);
+    }
+    if (mtp_cache.kv_fp8) (void)hipFree(mtp_cache.kv_fp8);
+    if (mtp_cache.idx_fp8) (void)hipFree(mtp_cache.idx_fp8);
+    if (mtp_cache.k_fp16) (void)hipFree(mtp_cache.k_fp16);
+    if (mtp_cache.v_fp16) (void)hipFree(mtp_cache.v_fp16);
+    if (mtp_cache.idx_fp16) (void)hipFree(mtp_cache.idx_fp16);
+    if (d_last_hidden) (void)hipFree(d_last_hidden);
+    if (d_last_logits) (void)hipFree(d_last_logits);
+}
+
+NemoChonkEngine::~NemoChonkEngine() {
+    if (stream_) (void)hipStreamSynchronize(stream_);
+    for (void* p : owned_scratch_allocs_) {
+        if (p) (void)hipFree(p);
+    }
+    if (d_idx_scores_) (void)hipFree(d_idx_scores_);
+    if (d_strix_ws_) (void)hipFree(d_strix_ws_);
+    for (void* p : owned_weight_allocs_) {
+        if (p) (void)hipFree(p);
+    }
+    embed_.release();
+    for (auto& L : layers_) {
+        L.moe.w1_bank.release();
+        L.moe.w2_bank.release();
+    }
+    mtp_.moe.w1_bank.release();
+    mtp_.moe.w2_bank.release();
+    for (strix_weights w : owned_strix_weights_) {
+        if (w) (void)strix_weights_destroy(w);
+    }
+    if (strix_ctx_) (void)strix_context_destroy(strix_ctx_);
+    if (stream_) (void)hipStreamDestroy(stream_);
+}
+
+template <typename T>
+bool NemoChonkEngine::alloc_dev(T*& ptr, size_t count, bool track_weight, std::string& err) {
+    ptr = nullptr;
+    if (count == 0) return true;
+    const size_t bytes = count * sizeof(T);
+    void* raw = nullptr;
+    const hipError_t rc = hipMalloc(&raw, bytes);
+    if (rc != hipSuccess) {
+        err = std::string("hipMalloc failed (") + std::to_string(bytes) +
+              " B): " + hipGetErrorString(rc);
+        return false;
+    }
+    ptr = static_cast<T*>(raw);
+    if (track_weight) {
+        owned_weight_allocs_.push_back(raw);
+        weight_bytes_ += bytes;
+    } else {
+        owned_scratch_allocs_.push_back(raw);
+        pool_bytes_ += bytes;
+    }
+    return true;
+}
+
+void NemoChonkEngine::free_mqa_cache(MqaCacheBuf& c) noexcept {
+    if (c.kv_fp8) (void)hipFree(c.kv_fp8);
+    if (c.idx_fp8) (void)hipFree(c.idx_fp8);
+    if (c.k_fp16) (void)hipFree(c.k_fp16);
+    if (c.v_fp16) (void)hipFree(c.v_fp16);
+    if (c.idx_fp16) (void)hipFree(c.idx_fp16);
+    c = MqaCacheBuf{};
+}
+
+bool NemoChonkEngine::alloc_mqa_cache(MqaCacheBuf& c, std::string& err) {
+    c = MqaCacheBuf{};
+    const size_t ctx = max_context_;
+    if (kv_fp8_) {
+        if (hipMalloc(&c.kv_fp8, ctx * kernels::kFp8KvRowBytes) != hipSuccess ||
+            hipMalloc(&c.idx_fp8, ctx * kernels::kFp8IdxRowBytes) != hipSuccess) {
+            free_mqa_cache(c);
+            err = "out of memory allocating FP8 MQA/indexer KV cache";
+            return false;
+        }
+    } else {
+        const size_t kv_bytes = ctx * static_cast<size_t>(cfg_.head_dim) * sizeof(uint16_t);
+        const size_t idx_bytes = ctx * static_cast<size_t>(cfg_.dsa_head_dim) * sizeof(uint16_t);
+        if (hipMalloc(&c.k_fp16, kv_bytes) != hipSuccess ||
+            hipMalloc(&c.v_fp16, kv_bytes) != hipSuccess ||
+            hipMalloc(&c.idx_fp16, idx_bytes) != hipSuccess) {
+            free_mqa_cache(c);
+            err = "out of memory allocating FP16 MQA/indexer KV cache";
+            return false;
+        }
+    }
+    return true;
+}
+
+SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err) {
+    if (!loader::load_hf_config(cfg.model_path, cfg_, err)) {
+        return SPULE_ERR_IO;
+    }
+    if (cfg_.model_type != "nemochonk" && cfg_.model_type != "nemochonk_text") {
+        err = "unsupported model_type for NemoChonkEngine: " + cfg_.model_type;
+        return SPULE_ERR_UNSUPPORTED_MODEL;
+    }
+    if (cfg_.wide_residual_num_streams != 3u) {
+        err = "expected wide_residual_num_streams == 3, got " +
+              std::to_string(cfg_.wide_residual_num_streams);
+        return SPULE_ERR_UNSUPPORTED_MODEL;
+    }
+
+    std::vector<loader::LayerSpec> parsed_specs;
+    if (!loader::parse_hybrid_layer_pattern(cfg_.hybrid_layer_pattern, parsed_specs, err)) {
+        return SPULE_ERR_UNSUPPORTED_MODEL;
+    }
+    if (cfg_.num_hidden_layers != 0 && parsed_specs.size() != cfg_.num_hidden_layers) {
+        err = "hybrid_layer_pattern layer count mismatch";
+        return SPULE_ERR_UNSUPPORTED_MODEL;
+    }
+    cfg_.num_hidden_layers = static_cast<uint32_t>(parsed_specs.size());
+
+    max_context_ = cfg.max_context ? cfg.max_context : 4096u;
+    if (cfg_.max_position_embeddings > 0 && max_context_ > cfg_.max_position_embeddings) {
+        max_context_ = cfg_.max_position_embeddings;
+    }
+    kv_fp8_ = (cfg.kv_fp8 != 0);
+    mtp_drafts_ = cfg.enable_mtp ? cfg.mtp_drafts : 0u;
+    gdp_channels_ = cfg_.num_qk_heads * cfg_.qk_head_dim +
+                    cfg_.num_qk_heads * cfg_.num_householder * cfg_.qk_head_dim +
+                    cfg_.num_v_heads * cfg_.num_householder * cfg_.v_head_dim;
+
+    loader::SafetensorsArchive archive;
+    if (!archive.open(cfg.model_path, err)) {
+        return SPULE_ERR_IO;
+    }
+    loader::Exl3ModelInventory inv;
+    if (!loader::build_exl3_inventory(archive, inv, err)) {
+        return SPULE_ERR_IO;
+    }
+
+    if (hipSetDevice(0) != hipSuccess || hipStreamCreate(&stream_) != hipSuccess) {
+        err = "failed to initialize HIP device 0 stream";
+        return SPULE_ERR_HIP;
+    }
+    strix_context_desc sctx_desc{};
+    sctx_desc.struct_size = sizeof(sctx_desc);
+    sctx_desc.abi_version = STRIX_TRELLIS_ABI_VERSION;
+    sctx_desc.device_ordinal = 0;
+    const strix_status s_rc = strix_context_create(&sctx_desc, &strix_ctx_);
+    if (s_rc != STRIX_SUCCESS) {
+        err = std::string("strix_context_create failed: ") + strix_status_string(s_rc);
+        return SPULE_ERR_HIP;
+    }
+
+    // Build lookup tables for O(1) tensor lookup.
+    std::unordered_map<std::string_view, const loader::Exl3LinearSpec*> dense_map;
+    dense_map.reserve(inv.dense_linears.size());
+    for (const auto& lin : inv.dense_linears) {
+        dense_map.emplace(lin.prefix, &lin);
+    }
+
+    std::unordered_map<std::string_view, const loader::TensorView*> comp_map;
+    comp_map.reserve(inv.companions.size());
+    for (const auto& c : inv.companions) {
+        comp_map.emplace(c.tensor->name, c.tensor);
+    }
+
+    std::map<std::pair<std::string, std::string>, const loader::Exl3ExpertGroupSpec*> exp_map;
+    for (const auto& g : inv.expert_groups) {
+        exp_map.emplace(std::make_pair(g.layer_prefix, g.proj_name), &g);
+    }
+
+    auto prepare_dense = [&](const std::string& prefix, strix_weights& out) -> bool {
+        auto it = dense_map.find(prefix);
+        if (it == dense_map.end()) {
+            err = "missing EXL3 linear tensor: " + prefix;
+            return false;
+        }
+        if (!loader::prepare_dense_exl3_linear(strix_ctx_, *it->second, stream_, &out, err)) {
+            return false;
+        }
+        owned_strix_weights_.push_back(out);
+        const void* span_ptr = nullptr;
+        uint64_t span_bytes = 0;
+        if (strix_weights_device_span(out, &span_ptr, &span_bytes) == STRIX_SUCCESS) {
+            weight_bytes_ += span_bytes;
+        }
+        return true;
+    };
+
+    auto upload_f32_vec = [&](const std::string& name, size_t expected, float*& d_out) -> bool {
+        auto it = comp_map.find(name);
+        if (it == comp_map.end()) {
+            err = "missing companion tensor: " + name;
+            return false;
+        }
+        std::vector<float> host;
+        if (!decode_view_to_f32(*it->second, host, err)) {
+            return false;
+        }
+        if (host.size() != expected) {
+            err = "shape mismatch for " + name + " (expected " + std::to_string(expected) +
+                  ", got " + std::to_string(host.size()) + ")";
+            return false;
+        }
+        if (!alloc_dev(d_out, expected, true, err)) return false;
+        if (hipMemcpyAsync(d_out, host.data(), expected * sizeof(float),
+                           hipMemcpyHostToDevice, stream_) != hipSuccess) {
+            err = "H2D copy failed for " + name;
+            return false;
+        }
+        return true;
+    };
+
+    auto upload_f16_mat = [&](const std::string& name,
+                              size_t rows,
+                              size_t cols,
+                              uint16_t*& d_out) -> bool {
+        auto it = comp_map.find(name);
+        if (it == comp_map.end()) {
+            err = "missing F16 matrix tensor: " + name;
+            return false;
+        }
+        const loader::TensorView& tv = *it->second;
+        const size_t expected = rows * cols;
+        if (tv.shape.size() != 2 || static_cast<size_t>(tv.shape[0]) != rows ||
+            static_cast<size_t>(tv.shape[1]) != cols) {
+            err = "matrix shape mismatch for " + name;
+            return false;
+        }
+        if (!alloc_dev(d_out, expected, true, err)) return false;
+        if (tv.dtype == loader::DType::F16) {
+            if (hipMemcpyAsync(d_out, tv.data, expected * sizeof(uint16_t),
+                               hipMemcpyHostToDevice, stream_) != hipSuccess) {
+                err = "H2D copy failed for " + name;
+                return false;
+            }
+            return true;
+        }
+        std::vector<float> f32;
+        if (!decode_view_to_f32(tv, f32, err)) return false;
+        std::vector<uint16_t> f16(expected);
+        for (size_t i = 0; i < expected; ++i) f16[i] = f32_to_fp16(f32[i]);
+        if (hipMemcpyAsync(d_out, f16.data(), expected * sizeof(uint16_t),
+                           hipMemcpyHostToDevice, stream_) != hipSuccess) {
+            err = "H2D copy failed for converted " + name;
+            return false;
+        }
+        return hipStreamSynchronize(stream_) == hipSuccess;
+    };
+
+    auto upload_gdp_a_neg_exp = [&](const std::string& name, size_t n_heads, float*& d_out) -> bool {
+        auto it = comp_map.find(name);
+        if (it == comp_map.end()) {
+            err = "missing GDP A_log tensor: " + name;
+            return false;
+        }
+        std::vector<float> host;
+        if (!decode_view_to_f32(*it->second, host, err)) return false;
+        if (host.size() != n_heads) {
+            err = "GDP A_log size mismatch for " + name;
+            return false;
+        }
+        for (float& v : host) {
+            v = -std::exp(v);
+        }
+        if (!alloc_dev(d_out, n_heads, true, err)) return false;
+        if (hipMemcpyAsync(d_out, host.data(), n_heads * sizeof(float),
+                           hipMemcpyHostToDevice, stream_) != hipSuccess) {
+            err = "H2D copy failed for " + name;
+            return false;
+        }
+        return hipStreamSynchronize(stream_) == hipSuccess;
+    };
+
+    auto upload_hc_reader = [&](const std::string& logit_name, float*& d_read_w) -> bool {
+        auto it = comp_map.find(logit_name);
+        if (it == comp_map.end()) {
+            err = "missing HC read_logit tensor: " + logit_name;
+            return false;
+        }
+        std::vector<float> logits;
+        if (!decode_view_to_f32(*it->second, logits, err) || logits.size() != 3) {
+            err = "invalid HC read_logit tensor: " + logit_name;
+            return false;
+        }
+        float rw[3];
+        for (int i = 0; i < 3; ++i) {
+            rw[i] = 1.0f / (1.0f + std::exp(-logits[i]));
+        }
+        if (!alloc_dev(d_read_w, 3, true, err)) return false;
+        if (hipMemcpyAsync(d_read_w, rw, sizeof(rw), hipMemcpyHostToDevice, stream_) != hipSuccess) {
+            err = "H2D copy failed for " + logit_name;
+            return false;
+        }
+        return hipStreamSynchronize(stream_) == hipSuccess;
+    };
+
+    auto upload_hc_connection = [&](const std::string& prefix,
+                                    float*& d_read_w,
+                                    float*& d_write_w,
+                                    float*& d_mix) -> bool {
+        const std::string r_name = prefix + ".reader.read_logit";
+        const std::string w_name = prefix + ".writer.write_logit";
+        const std::string ret_name = prefix + ".writer.retention_logit";
+        auto it_r = comp_map.find(r_name);
+        auto it_w = comp_map.find(w_name);
+        auto it_ret = comp_map.find(ret_name);
+        if (it_r == comp_map.end() || it_w == comp_map.end() || it_ret == comp_map.end()) {
+            err = "missing HC connection tensors under " + prefix;
+            return false;
+        }
+        std::vector<float> rl, wl, retl;
+        if (!decode_view_to_f32(*it_r->second, rl, err) ||
+            !decode_view_to_f32(*it_w->second, wl, err) ||
+            !decode_view_to_f32(*it_ret->second, retl, err) ||
+            rl.size() != 3 || wl.size() != 3 || retl.size() != 3) {
+            err = "invalid HC connection tensor shapes under " + prefix;
+            return false;
+        }
+        float rw[3], ww[3], mix[9];
+        kernels::compute_hc_params(
+            rl.data(), wl.data(), retl.data(),
+            static_cast<float>(cfg_.wide_residual_max_forget),
+            rw, ww, mix);
+        if (!alloc_dev(d_read_w, 3, true, err) ||
+            !alloc_dev(d_write_w, 3, true, err) ||
+            !alloc_dev(d_mix, 9, true, err)) {
+            return false;
+        }
+        if (hipMemcpyAsync(d_read_w, rw, sizeof(rw), hipMemcpyHostToDevice, stream_) != hipSuccess ||
+            hipMemcpyAsync(d_write_w, ww, sizeof(ww), hipMemcpyHostToDevice, stream_) != hipSuccess ||
+            hipMemcpyAsync(d_mix, mix, sizeof(mix), hipMemcpyHostToDevice, stream_) != hipSuccess) {
+            err = "H2D copy failed for HC connection " + prefix;
+            return false;
+        }
+        return hipStreamSynchronize(stream_) == hipSuccess;
+    };
+
+    auto load_mqa_weights = [&](const std::string& pfx, MqaLayerWeights& w) -> bool {
+        const size_t D = cfg_.hidden_size;
+        const size_t idx_h = cfg_.dsa_n_heads;
+        const size_t idx_d = cfg_.dsa_head_dim;
+        return prepare_dense(pfx + ".mixer.q_proj", w.q_proj) &&
+               prepare_dense(pfx + ".mixer.k_proj", w.k_proj) &&
+               prepare_dense(pfx + ".mixer.v_proj", w.v_proj) &&
+               prepare_dense(pfx + ".mixer.o_proj", w.o_proj) &&
+               upload_f32_vec(pfx + ".mixer.indexer_q_input_norm.weight", D, w.idx_q_in_norm_w) &&
+               upload_f32_vec(pfx + ".mixer.indexer_q_input_norm.bias", D, w.idx_q_in_norm_b) &&
+               upload_f32_vec(pfx + ".mixer.indexer_k_norm.weight", idx_d, w.idx_k_norm_w) &&
+               upload_f32_vec(pfx + ".mixer.indexer_k_norm.bias", idx_d, w.idx_k_norm_b) &&
+               upload_f16_mat(pfx + ".mixer.indexer_wq_b.weight", idx_h * idx_d, D, w.idx_wq_b_f16) &&
+               upload_f16_mat(pfx + ".mixer.indexer_wk.weight", idx_d, D, w.idx_wk_f16) &&
+               upload_f16_mat(pfx + ".mixer.indexer_weights_proj.weight", idx_h, D, w.idx_wproj_f16);
+    };
+
+    auto load_moe_weights = [&](const std::string& pfx, bool has_reader, MoeLayerWeights& w) -> bool {
+        const size_t D = cfg_.hidden_size;
+        const size_t E = cfg_.num_routed_experts;
+        const size_t latent = cfg_.moe_expert_latent_dim;
+        const std::string ffn_pfx = pfx + ".ffn";
+        if (has_reader) {
+            if (!upload_hc_reader(ffn_pfx + ".shortcut_moe_reader.read_logit", w.shortcut_read_w)) {
+                return false;
+            }
+        }
+        if (!upload_f32_vec(ffn_pfx + ".shortcut_moe_pre_norm.weight", D, w.shortcut_pre_norm) ||
+            !upload_f16_mat(ffn_pfx + ".gate.weight", E, D, w.gate_f16) ||
+            !upload_f32_vec(ffn_pfx + ".router_biases", E, w.router_biases) ||
+            !upload_f32_vec(ffn_pfx + ".routed_expert_norm.weight", latent, w.routed_norm) ||
+            !prepare_dense(ffn_pfx + ".routed_expert_down_proj", w.routed_down) ||
+            !prepare_dense(ffn_pfx + ".routed_expert_up_proj", w.routed_up) ||
+            !prepare_dense(ffn_pfx + ".shared_w1", w.shared_w1) ||
+            !prepare_dense(ffn_pfx + ".shared_w2", w.shared_w2)) {
+            return false;
+        }
+        auto it1 = exp_map.find({ffn_pfx, "w1"});
+        auto it2 = exp_map.find({ffn_pfx, "w2"});
+        if (it1 == exp_map.end() || it2 == exp_map.end()) {
+            err = "missing MoE expert banks under " + ffn_pfx;
+            return false;
+        }
+        if (!loader::pack_expert_bank_to_gpu(*it1->second, stream_, w.w1_bank, err) ||
+            !loader::pack_expert_bank_to_gpu(*it2->second, stream_, w.w2_bank, err)) {
+            return false;
+        }
+        weight_bytes_ += w.w1_bank.layout.total_trellis_bytes +
+                         w.w1_bank.layout.total_suh_bytes +
+                         w.w1_bank.layout.total_svh_bytes +
+                         w.w2_bank.layout.total_trellis_bytes +
+                         w.w2_bank.layout.total_suh_bytes +
+                         w.w2_bank.layout.total_svh_bytes;
+        return true;
+    };
+
+    // 1. Embeddings, final readout/norm, lm_head.
+    const loader::Exl3EmbedSpec* emb_spec = nullptr;
+    for (const auto& es : inv.embeddings) {
+        if (es.prefix == "model.language_model.embed_tokens") {
+            emb_spec = &es;
+            break;
+        }
+    }
+    if (!emb_spec) {
+        err = "missing quantized embedding model.language_model.embed_tokens";
+        return SPULE_ERR_UNSUPPORTED_MODEL;
+    }
+    if (!kernels::upload_exl3_embed(*emb_spec, stream_, embed_, err)) {
+        return SPULE_ERR_HIP;
+    }
+    weight_bytes_ += emb_spec->trellis->nbytes + emb_spec->signs->nbytes;
+
+    if (!upload_hc_reader("model.language_model.wide_residual_readout.read_logit", d_final_read_w_) ||
+        !upload_f32_vec("model.language_model.norm.weight", cfg_.hidden_size, d_final_norm_) ||
+        !prepare_dense("lm_head", lm_head_)) {
+        return SPULE_ERR_IO;
+    }
+
+    // 2. Trunk layers (skipping vision weights in M2).
+    layers_.resize(parsed_specs.size());
+    n_gdp_ = 0;
+    n_mqa_ = 0;
+    for (size_t il = 0; il < parsed_specs.size(); ++il) {
+        TrunkLayer& L = layers_[il];
+        L.spec = parsed_specs[il];
+        const std::string pfx = "model.language_model.layers." + std::to_string(il);
+
+        if (!upload_hc_connection(pfx + ".attention_connection",
+                                  L.attn_read_w, L.attn_write_w, L.attn_mix) ||
+            !upload_f32_vec(pfx + ".attention_norm.weight", cfg_.hidden_size, L.attn_norm)) {
+            return SPULE_ERR_IO;
+        }
+
+        if (L.spec.mixer == loader::MixerType::Gdp) {
+            L.gdp_slot = static_cast<int>(n_gdp_++);
+            const size_t H = cfg_.num_qk_heads;
+            const size_t P = cfg_.num_householder;
+            const size_t D = cfg_.hidden_size;
+            const size_t dv_tot = cfg_.num_v_heads * cfg_.v_head_dim;
+            if (!prepare_dense(pfx + ".mixer.q_proj", L.gdp.q_proj) ||
+                !prepare_dense(pfx + ".mixer.k_proj", L.gdp.k_proj) ||
+                !prepare_dense(pfx + ".mixer.v_proj", L.gdp.v_proj) ||
+                !prepare_dense(pfx + ".mixer.o_gate_proj", L.gdp.o_gate_proj) ||
+                !prepare_dense(pfx + ".mixer.o_proj", L.gdp.o_proj) ||
+                !upload_f16_mat(pfx + ".mixer.decay_proj.weight", H, D, L.gdp.decay_proj_f16) ||
+                !upload_f16_mat(pfx + ".mixer.beta_proj.weight", H * P, D, L.gdp.beta_proj_f16) ||
+                !upload_f32_vec(pfx + ".mixer.conv1d.weight",
+                                static_cast<size_t>(gdp_channels_) * cfg_.conv_kernel_size,
+                                L.gdp.conv1d_w) ||
+                !upload_gdp_a_neg_exp(pfx + ".mixer.A_log", H, L.gdp.ssm_a) ||
+                !upload_f32_vec(pfx + ".mixer.dt_bias", H, L.gdp.dt_bias) ||
+                !upload_f32_vec(pfx + ".mixer.o_norm.weight", dv_tot, L.gdp.o_norm)) {
+                return SPULE_ERR_IO;
+            }
+        } else {
+            L.mqa_slot = static_cast<int>(n_mqa_++);
+            if (!load_mqa_weights(pfx, L.mqa)) {
+                return SPULE_ERR_IO;
+            }
+        }
+
+        if (L.spec.ffn == loader::FfnType::Dense) {
+            if (!upload_hc_connection(pfx + ".ffn_connection",
+                                      L.ffn_read_w, L.ffn_write_w, L.ffn_mix) ||
+                !upload_f32_vec(pfx + ".ffn_norm.weight", cfg_.hidden_size, L.ffn_norm) ||
+                !prepare_dense(pfx + ".ffn.w1", L.dense_w1) ||
+                !prepare_dense(pfx + ".ffn.w2", L.dense_w2)) {
+                return SPULE_ERR_IO;
+            }
+        } else if (L.spec.ffn == loader::FfnType::Moe) {
+            if (!upload_hc_connection(pfx + ".ffn_connection",
+                                      L.ffn_read_w, L.ffn_write_w, L.ffn_mix) ||
+                !upload_f32_vec(pfx + ".ffn_norm.weight", cfg_.hidden_size, L.ffn_norm) ||
+                !load_moe_weights(pfx, true, L.moe)) {
+                return SPULE_ERR_IO;
+            }
+        }
+    }
+
+    // 3. Optional single-stream MTP layer (mtp.layers.0).
+    if (cfg.enable_mtp && cfg_.mtp_num_hidden_layers > 0 && dense_map.count("mtp.fc") > 0) {
+        const std::string mpfx = "mtp.layers.0";
+        if (!upload_f32_vec("mtp.pre_fc_norm_embedding.weight", cfg_.hidden_size, mtp_.pre_fc_norm_embed) ||
+            !upload_f32_vec("mtp.pre_fc_norm_hidden.weight", cfg_.hidden_size, mtp_.pre_fc_norm_hidden) ||
+            !prepare_dense("mtp.fc", mtp_.fc) ||
+            !upload_f32_vec(mpfx + ".attention_norm.weight", cfg_.hidden_size, mtp_.attn_norm) ||
+            !load_mqa_weights(mpfx, mtp_.mqa) ||
+            !upload_f32_vec(mpfx + ".ffn_norm.weight", cfg_.hidden_size, mtp_.ffn_norm) ||
+            !upload_f32_vec("mtp.norm.weight", cfg_.hidden_size, mtp_.final_norm)) {
+            return SPULE_ERR_IO;
+        }
+        mtp_.is_moe = cfg_.mtp_is_moe;
+        if (mtp_.is_moe) {
+            if (!load_moe_weights(mpfx, false, mtp_.moe)) {
+                return SPULE_ERR_IO;
+            }
+        } else {
+            if (!prepare_dense(mpfx + ".ffn.w1", mtp_.dense_w1) ||
+                !prepare_dense(mpfx + ".ffn.w2", mtp_.dense_w2)) {
+                return SPULE_ERR_IO;
+            }
+        }
+        mtp_.present = true;
+    }
+
+    if (hipStreamSynchronize(stream_) != hipSuccess) {
+        err = "hipStreamSynchronize failed after model upload";
+        return SPULE_ERR_HIP;
+    }
+
+    if (!alloc_scratch(err)) {
+        return SPULE_ERR_OUT_OF_MEMORY;
+    }
+    return SPULE_OK;
+}
+
+bool NemoChonkEngine::alloc_scratch(std::string& err) {
+    const size_t N = kMaxPrefillChunk;
+    const size_t D = cfg_.hidden_size;
+    const size_t H_gdp = cfg_.num_qk_heads;
+    const size_t P = cfg_.num_householder;
+    const size_t d_q = H_gdp * cfg_.qk_head_dim;
+    const size_t d_k = H_gdp * P * cfg_.qk_head_dim;
+    const size_t d_v = cfg_.num_v_heads * P * cfg_.v_head_dim;
+    const size_t d_g = cfg_.num_v_heads * cfg_.v_head_dim;
+    const size_t mqa_q_dim = static_cast<size_t>(cfg_.num_attention_heads) * cfg_.head_dim;
+    const size_t mqa_kv_dim = static_cast<size_t>(cfg_.num_key_value_heads) * cfg_.head_dim;
+    const size_t max_ff = std::max(cfg_.intermediate_size, cfg_.moe_expert_hidden_dim);
+
+    if (!alloc_dev(d_tokens_, N, false, err) ||
+        !alloc_dev(d_streams_, N * 3u * D, false, err) ||
+        !alloc_dev(d_cur_, N * D, false, err) ||
+        !alloc_dev(d_upd_, N * D, false, err) ||
+        !alloc_dev(d_shortcut_, N * D, false, err) ||
+        !alloc_dev(d_shared_out_, N * D, false, err) ||
+        !alloc_dev(d_tmp_d_, N * D, false, err)) {
+        return false;
+    }
+
+    // GDP scratch + chunkwise-WY WMMA workspace
+    const int max_chunks = kMaxPrefillChunk / kernels::GdpChunkScratch::kChunkTokens;
+    const size_t hc = H_gdp * static_cast<size_t>(max_chunks);
+    if (!alloc_dev(d_q_, N * d_q, false, err) ||
+        !alloc_dev(d_k_, N * d_k, false, err) ||
+        !alloc_dev(d_v_, N * d_v, false, err) ||
+        !alloc_dev(d_gate_, N * d_g, false, err) ||
+        !alloc_dev(d_alpha_, N * H_gdp, false, err) ||
+        !alloc_dev(d_beta_, N * H_gdp * P, false, err) ||
+        !alloc_dev(d_gdp_mixed_, N * gdp_channels_, false, err) ||
+        !alloc_dev(d_gdp_out_, N * d_g, false, err) ||
+        !alloc_dev(gdp_chunk_scratch_.u, hc * 48u * 64u, false, err) ||
+        !alloc_dev(gdp_chunk_scratch_.w, hc * 48u * 128u, false, err) ||
+        !alloc_dev(gdp_chunk_scratch_.k_t, hc * 128u * 48u, false, err) ||
+        !alloc_dev(gdp_chunk_scratch_.q_d, hc * 16u * 128u, false, err) ||
+        !alloc_dev(gdp_chunk_scratch_.a_qk, hc * 16u * 48u, false, err) ||
+        !alloc_dev(gdp_chunk_scratch_.g_end, hc, false, err)) {
+        return false;
+    }
+    gdp_chunk_scratch_.max_chunks = max_chunks;
+
+    // MQA + DSA scratch
+    if (!alloc_dev(d_mqa_q_, N * mqa_q_dim, false, err) ||
+        !alloc_dev(d_mqa_k_, N * mqa_kv_dim, false, err) ||
+        !alloc_dev(d_mqa_v_, N * mqa_kv_dim, false, err) ||
+        !alloc_dev(d_mqa_out_, N * mqa_q_dim, false, err) ||
+        !alloc_dev(d_idx_q_, N * cfg_.dsa_n_heads * cfg_.dsa_head_dim, false, err) ||
+        !alloc_dev(d_idx_k_, N * cfg_.dsa_head_dim, false, err) ||
+        !alloc_dev(d_idx_w_, N * cfg_.dsa_n_heads, false, err) ||
+        !alloc_dev(d_topk_idx_, N * cfg_.dsa_topk, false, err) ||
+        !alloc_dev(mqa_split_scratch_.buf, kernels::MqaSplitScratch::Elems(), false, err) ||
+        !alloc_dev(d_radix_scratch_, N, false, err)) {
+        return false;
+    }
+
+    // Indexer scores buffer capped at 64 MiB (sub-batched when larger).
+    const size_t want_scores =
+        std::min(kMaxIdxScoresBytes, N * static_cast<size_t>(max_context_) * sizeof(float));
+    if (!ensure_idx_scores_cap(std::max<size_t>(1, want_scores / sizeof(float)), err)) {
+        return false;
+    }
+
+    // Dense FFN / MoE scratch
+    if (!alloc_dev(d_ffn_mid_, N * max_ff, false, err) ||
+        !alloc_dev(d_router_logits_, N * cfg_.num_routed_experts, false, err) ||
+        !alloc_dev(d_moe_ids_, N * cfg_.num_experts_per_tok, false, err) ||
+        !alloc_dev(d_moe_w_, N * cfg_.num_experts_per_tok, false, err) ||
+        !alloc_dev(d_latent_in_, N * cfg_.moe_expert_latent_dim, false, err) ||
+        !alloc_dev(d_latent_out_, N * cfg_.moe_expert_latent_dim, false, err)) {
+        return false;
+    }
+    moe_ws_bytes_ = kernels::exl3_moe_workspace_bytes(
+        static_cast<uint32_t>(N),
+        cfg_.num_experts_per_tok,
+        cfg_.moe_expert_latent_dim,
+        cfg_.moe_expert_hidden_dim);
+    uint8_t* moe_ws_u8 = nullptr;
+    if (!alloc_dev(moe_ws_u8, moe_ws_bytes_, false, err)) return false;
+    d_moe_ws_ = moe_ws_u8;
+
+    // strix-trellis dynamic workspace (64 MiB initial)
+    if (!ensure_strix_ws(kDefaultStrixWsBytes, err)) return false;
+
+    // Logits & argmax
+    const size_t logit_rows = mtp_.present ? static_cast<size_t>(kMaxVerifyTokens) : 1u;
+    if (!alloc_dev(d_logits_, logit_rows * cfg_.vocab_size, false, err) ||
+        !alloc_dev(argmax_scratch_.block_max, kernels::ArgmaxScratch::kBlocks, false, err) ||
+        !alloc_dev(argmax_scratch_.block_idx, kernels::ArgmaxScratch::kBlocks, false, err) ||
+        !alloc_dev(argmax_scratch_.block_sum, kernels::ArgmaxScratch::kBlocks, false, err) ||
+        !alloc_dev(argmax_scratch_.out_id, 1, false, err) ||
+        !alloc_dev(argmax_scratch_.out_prob, 1, false, err)) {
+        return false;
+    }
+
+    // MTP scratch + verify rollback snapshots
+    if (mtp_.present) {
+        const size_t conv_per_tok = static_cast<size_t>(cfg_.conv_kernel_size - 1u) * gdp_channels_;
+        const size_t ssm_per_tok =
+            static_cast<size_t>(cfg_.num_qk_heads) * cfg_.qk_head_dim * cfg_.v_head_dim;
+        if (!alloc_dev(d_mtp_concat_, N * 2u * D, false, err) ||
+            !alloc_dev(d_mtp_x_, N * D, false, err) ||
+            !alloc_dev(d_mtp_res_, N * D, false, err) ||
+            !alloc_dev(d_mtp_h_a_, D, false, err) ||
+            !alloc_dev(d_mtp_h_b_, D, false, err) ||
+            !alloc_dev(d_chunk_h_, N * D, false, err) ||
+            !alloc_dev(d_step_conv_, static_cast<size_t>(n_gdp_) * kMaxVerifyTokens * conv_per_tok, false, err) ||
+            !alloc_dev(d_step_ssm_, static_cast<size_t>(n_gdp_) * kMaxVerifyTokens * ssm_per_tok, false, err)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool NemoChonkEngine::ensure_strix_ws(size_t need_bytes, std::string& err) {
+    if (need_bytes <= strix_ws_bytes_) return true;
+    if (stream_) (void)hipStreamSynchronize(stream_);
+    if (d_strix_ws_) {
+        (void)hipFree(d_strix_ws_);
+        pool_bytes_ -= strix_ws_bytes_;
+        d_strix_ws_ = nullptr;
+        strix_ws_bytes_ = 0;
+    }
+    const hipError_t rc = hipMalloc(&d_strix_ws_, need_bytes);
+    if (rc != hipSuccess) {
+        err = std::string("hipMalloc strix workspace failed: ") + hipGetErrorString(rc);
+        return false;
+    }
+    strix_ws_bytes_ = need_bytes;
+    pool_bytes_ += need_bytes;
+    return true;
+}
+
+bool NemoChonkEngine::ensure_idx_scores_cap(size_t need_floats, std::string& err) {
+    if (need_floats <= idx_scores_cap_floats_) return true;
+    if (stream_) (void)hipStreamSynchronize(stream_);
+    if (d_idx_scores_) {
+        (void)hipFree(d_idx_scores_);
+        pool_bytes_ -= idx_scores_cap_floats_ * sizeof(float);
+        d_idx_scores_ = nullptr;
+        idx_scores_cap_floats_ = 0;
+    }
+    void* raw = nullptr;
+    const size_t bytes = need_floats * sizeof(float);
+    const hipError_t rc = hipMalloc(&raw, bytes);
+    if (rc != hipSuccess) {
+        err = std::string("hipMalloc idx_scores failed: ") + hipGetErrorString(rc);
+        return false;
+    }
+    d_idx_scores_ = static_cast<float*>(raw);
+    idx_scores_cap_floats_ = need_floats;
+    pool_bytes_ += bytes;
+    return true;
+}
+
+bool NemoChonkEngine::run_dense_exl3(
+    strix_weights w,
+    const float* d_in,
+    float* d_out,
+    int rows,
+    int in_dim,
+    int out_dim,
+    std::string& err) {
+    strix_matmul_desc desc{};
+    strix_matmul_desc_init(&desc);
+    desc.weights = w;
+    desc.alpha = 1.0f;
+    desc.beta = 0.0f;
+
+    desc.input.data = const_cast<float*>(d_in);
+    desc.input.buffer_bytes = static_cast<uint64_t>(rows) * in_dim * sizeof(float);
+    desc.input.rank = 2;
+    desc.input.shape[0] = static_cast<uint64_t>(rows);
+    desc.input.shape[1] = static_cast<uint64_t>(in_dim);
+    desc.input.strides[0] = static_cast<uint64_t>(in_dim);
+    desc.input.strides[1] = 1;
+
+    desc.output.data = d_out;
+    desc.output.buffer_bytes = static_cast<uint64_t>(rows) * out_dim * sizeof(float);
+    desc.output.rank = 2;
+    desc.output.shape[0] = static_cast<uint64_t>(rows);
+    desc.output.shape[1] = static_cast<uint64_t>(out_dim);
+    desc.output.strides[0] = static_cast<uint64_t>(out_dim);
+    desc.output.strides[1] = 1;
+
+    uint64_t need_ws = 0;
+    strix_status rc = strix_matmul_workspace_bytes(strix_ctx_, &desc, &need_ws);
+    if (rc != STRIX_SUCCESS) {
+        err = std::string("strix_matmul_workspace_bytes failed: ") + strix_status_string(rc);
+        return false;
+    }
+    if (!ensure_strix_ws(static_cast<size_t>(need_ws), err)) return false;
+    desc.workspace = d_strix_ws_;
+    desc.workspace_bytes = strix_ws_bytes_;
+
+    strix_stream st{};
+    st.struct_size = sizeof(st);
+    st.abi_version = STRIX_TRELLIS_ABI_VERSION;
+    st.hip_stream = static_cast<void*>(stream_);
+
+    rc = (rows <= 8) ? strix_gemv(strix_ctx_, &desc, &st)
+                     : strix_gemm(strix_ctx_, &desc, &st);
+    if (rc != STRIX_SUCCESS) {
+        err = std::string("strix matmul failed: ") + strix_status_string(rc);
+        return false;
+    }
+    return true;
+}
+
+bool NemoChonkEngine::run_mqa_block(
+    const MqaLayerWeights& w,
+    const float* d_x,
+    const MqaCacheBuf& cache,
+    float* d_out,
+    int pos0,
+    int n_tokens,
+    bool cache_only,
+    std::string& err) {
+    const int D = static_cast<int>(cfg_.hidden_size);
+    const int n_heads = static_cast<int>(cfg_.num_attention_heads);
+    const int head_dim = static_cast<int>(cfg_.head_dim);
+    const int q_dim = n_heads * head_dim;
+    const int kv_dim = static_cast<int>(cfg_.num_key_value_heads) * head_dim;
+    const int idx_h = static_cast<int>(cfg_.dsa_n_heads);
+    const int idx_d = static_cast<int>(cfg_.dsa_head_dim);
+    const int top_k = static_cast<int>(cfg_.dsa_topk);
+    const float rms_eps = static_cast<float>(cfg_.rms_norm_eps);
+    const float dsa_eps = static_cast<float>(cfg_.dsa_norm_eps);
+    const float mqa_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    (void)rms_eps;
+
+    if (!run_dense_exl3(w.k_proj, d_x, d_mqa_k_, n_tokens, D, kv_dim, err) ||
+        !run_dense_exl3(w.v_proj, d_x, d_mqa_v_, n_tokens, D, kv_dim, err)) {
+        return false;
+    }
+    if (!kernels::launch_f16_linear(w.idx_wk_f16, d_x, d_idx_k_, n_tokens, D, idx_d, false, stream_) ||
+        !kernels::launch_layernorm(d_idx_k_, w.idx_k_norm_w, w.idx_k_norm_b, d_idx_k_,
+                                   n_tokens, idx_d, dsa_eps, stream_)) {
+        err = "indexer_wk / k_norm failed";
+        return false;
+    }
+    if (kv_fp8_) {
+        if (!kernels::launch_kv_cache_append_fp8(d_mqa_k_, d_mqa_v_, cache.kv_fp8,
+                                                 pos0, n_tokens, head_dim, stream_) ||
+            !kernels::launch_idx_cache_append_fp8(d_idx_k_, cache.idx_fp8,
+                                                  pos0, n_tokens, idx_d, stream_)) {
+            err = "FP8 KV/indexer cache append failed";
+            return false;
+        }
+    } else {
+        if (!kernels::launch_kv_cache_append_fp16(d_mqa_k_, d_mqa_v_, cache.k_fp16, cache.v_fp16,
+                                                  pos0, n_tokens, head_dim, stream_) ||
+            !kernels::launch_idx_cache_append_fp16(d_idx_k_, cache.idx_fp16,
+                                                   pos0, n_tokens, idx_d, stream_)) {
+            err = "FP16 KV/indexer cache append failed";
+            return false;
+        }
+    }
+    if (cache_only) return true;
+
+    if (!run_dense_exl3(w.q_proj, d_x, d_mqa_q_, n_tokens, D, q_dim, err)) {
+        return false;
+    }
+
+    const int stride = pos0 + n_tokens;
+    const int32_t* topk_ptr = nullptr;
+    if (stride > top_k) {
+        if (!kernels::launch_layernorm(d_x, w.idx_q_in_norm_w, w.idx_q_in_norm_b, d_tmp_d_,
+                                       n_tokens, D, dsa_eps, stream_) ||
+            !kernels::launch_f16_linear(w.idx_wq_b_f16, d_tmp_d_, d_idx_q_,
+                                        n_tokens, D, idx_h * idx_d, false, stream_) ||
+            !kernels::launch_f16_linear(w.idx_wproj_f16, d_x, d_idx_w_,
+                                        n_tokens, D, idx_h, false, stream_)) {
+            err = "DSA indexer Q/weight projections failed";
+            return false;
+        }
+        if (static_cast<size_t>(stride) > idx_scores_cap_floats_) {
+            if (!ensure_idx_scores_cap(static_cast<size_t>(stride), err)) return false;
+        }
+        const int rows_per_step =
+            std::max(1, static_cast<int>(idx_scores_cap_floats_ / static_cast<size_t>(stride)));
+        for (int r0 = 0; r0 < n_tokens; r0 += rows_per_step) {
+            const int rc = std::min(rows_per_step, n_tokens - r0);
+            const float* rq = d_idx_q_ + static_cast<size_t>(r0) * idx_h * idx_d;
+            const float* rw = d_idx_w_ + static_cast<size_t>(r0) * idx_h;
+            int32_t* ridx = d_topk_idx_ + static_cast<size_t>(r0) * top_k;
+            const bool sc_ok = kv_fp8_
+                ? kernels::launch_indexer_scores_fp8(
+                      rq, rw, cache.idx_fp8, d_idx_scores_,
+                      pos0 + r0, rc, idx_h, idx_d, stride, stream_, true)
+                : kernels::launch_indexer_scores(
+                      rq, rw, cache.idx_fp16, d_idx_scores_,
+                      pos0 + r0, rc, idx_h, idx_d, stride, stream_, true);
+            if (!sc_ok || !kernels::launch_indexer_select(
+                              d_idx_scores_, ridx, pos0 + r0, rc, top_k, stride,
+                              stream_, d_radix_scratch_)) {
+                err = "DSA indexer score/select failed";
+                return false;
+            }
+        }
+        topk_ptr = d_topk_idx_;
+    }
+
+    const bool attn_ok = kv_fp8_
+        ? kernels::launch_mqa_attention_fp8(
+              d_mqa_q_, cache.kv_fp8, topk_ptr, d_mqa_out_,
+              pos0, n_tokens, n_heads, head_dim, top_k, mqa_scale,
+              stream_, &mqa_split_scratch_, true)
+        : kernels::launch_mqa_attention(
+              d_mqa_q_, cache.k_fp16, cache.v_fp16, topk_ptr, d_mqa_out_,
+              pos0, n_tokens, n_heads, head_dim, top_k, mqa_scale,
+              stream_, false, &mqa_split_scratch_, true);
+    if (!attn_ok) {
+        err = "MQA attention launch failed";
+        return false;
+    }
+    return run_dense_exl3(w.o_proj, d_mqa_out_, d_out, n_tokens, q_dim, D, err);
+}
+
+bool NemoChonkEngine::run_moe_block(
+    const MoeLayerWeights& w,
+    const float* d_shared_in,
+    const float* d_shortcut_in,
+    float* d_out,
+    int n_tokens,
+    std::string& err) {
+    const int D = static_cast<int>(cfg_.hidden_size);
+    const int E = static_cast<int>(cfg_.num_routed_experts);
+    const int top_k = static_cast<int>(cfg_.num_experts_per_tok);
+    const int latent = static_cast<int>(cfg_.moe_expert_latent_dim);
+    const int moe_h = static_cast<int>(cfg_.moe_expert_hidden_dim);
+    const float clamp_scale = static_cast<float>(cfg_.squared_relu_tanh_clamp_scale);
+    const float routed_scale = static_cast<float>(cfg_.moe_routed_scale);
+    const bool bias_on_logits = (cfg_.moe_router_bias_space == "logit");
+    const float rms_eps = static_cast<float>(cfg_.rms_norm_eps);
+
+    // 1. Routed Shortcut MoE branch reads pre-attention shortcut input.
+    if (!kernels::launch_f16_linear(w.gate_f16, d_shortcut_in, d_router_logits_,
+                                    n_tokens, D, E, false, stream_) ||
+        !kernels::launch_moe_route_topk(d_router_logits_, w.router_biases, d_moe_ids_, d_moe_w_,
+                                        n_tokens, E, top_k, bias_on_logits, true,
+                                        routed_scale, stream_)) {
+        err = "MoE router launch failed";
+        return false;
+    }
+    if (!run_dense_exl3(w.routed_down, d_shortcut_in, d_latent_in_, n_tokens, D, latent, err)) {
+        return false;
+    }
+
+    // Do NOT double-scale: launch_moe_route_topk already multiplied weights by routed_scale.
+    kernels::Exl3MoeParams mp{};
+    mp.w1_bank = &w.w1_bank;
+    mp.w2_bank = &w.w2_bank;
+    mp.d_input = d_latent_in_;
+    mp.d_expert_ids = d_moe_ids_;
+    mp.d_expert_weights = d_moe_w_;
+    mp.d_output = d_latent_out_;
+    mp.d_workspace = d_moe_ws_;
+    mp.workspace_bytes = moe_ws_bytes_;
+    mp.num_tokens = static_cast<uint32_t>(n_tokens);
+    mp.top_k = static_cast<uint32_t>(top_k);
+    mp.activation = kernels::MoeActivation::ClampedRelu2;
+    mp.act_clamp_scale = clamp_scale;
+    mp.routed_scale = 1.0f;
+    const hipError_t moe_rc = kernels::launch_exl3_moe(mp, stream_);
+    if (moe_rc != hipSuccess) {
+        err = std::string("launch_exl3_moe failed: ") + hipGetErrorString(moe_rc);
+        return false;
+    }
+    if (!kernels::launch_rmsnorm(d_latent_out_, w.routed_norm, d_latent_out_,
+                                 n_tokens, latent, rms_eps, stream_)) {
+        err = "routed_expert_norm failed";
+        return false;
+    }
+    if (!run_dense_exl3(w.routed_up, d_latent_out_, d_out, n_tokens, latent, D, err)) {
+        return false;
+    }
+
+    // 2. Shared expert branch reads post-attention ffn_norm output.
+    if (!run_dense_exl3(w.shared_w1, d_shared_in, d_ffn_mid_, n_tokens, D, moe_h, err)) {
+        return false;
+    }
+    if (!kernels::launch_clamped_relu_sqr(
+            d_ffn_mid_, d_ffn_mid_, static_cast<size_t>(n_tokens) * moe_h, clamp_scale, stream_)) {
+        err = "shared expert clamped_relu_sqr failed";
+        return false;
+    }
+    if (!run_dense_exl3(w.shared_w2, d_ffn_mid_, d_shared_out_, n_tokens, moe_h, D, err)) {
+        return false;
+    }
+    if (!kernels::launch_add_f32(d_out, d_shared_out_, d_out, static_cast<size_t>(n_tokens) * D, stream_)) {
+        err = "MoE routed+shared add failed";
+        return false;
+    }
+    return true;
+}
+
+bool NemoChonkEngine::forward_trunk_chunk(
+    NemoChonkSession& session,
+    const uint32_t* host_tokens,
+    int n_tokens,
+    bool compute_logits,
+    bool all_logits,
+    bool record_gdp_steps,
+    float* d_logits_out,
+    float* d_hidden_out,
+    std::string& err) {
+    const int D = static_cast<int>(cfg_.hidden_size);
+    const int H_gdp = static_cast<int>(cfg_.num_qk_heads);
+    const int P = static_cast<int>(cfg_.num_householder);
+    const int d_state = static_cast<int>(cfg_.qk_head_dim);
+    const int v_hd = static_cast<int>(cfg_.v_head_dim);
+    const int q_dim = H_gdp * d_state;
+    const int k_dim = H_gdp * P * d_state;
+    const int v_dim = static_cast<int>(cfg_.num_v_heads) * P * v_hd;
+    const int g_dim = static_cast<int>(cfg_.num_v_heads) * v_hd;
+    const float rms_eps = static_cast<float>(cfg_.rms_norm_eps);
+    const float clamp_scale = static_cast<float>(cfg_.squared_relu_tanh_clamp_scale);
+    const float decay_min = static_cast<float>(cfg_.gdp_decay_lower_bound);
+    const int pos0 = static_cast<int>(session.pos);
+
+    if (hipMemcpyAsync(d_tokens_, host_tokens, static_cast<size_t>(n_tokens) * sizeof(uint32_t),
+                       hipMemcpyHostToDevice, stream_) != hipSuccess) {
+        err = "token H2D copy failed";
+        return false;
+    }
+    const hipError_t emb_rc = kernels::launch_exl3_embed_lookup(
+        embed_, d_tokens_, static_cast<uint32_t>(n_tokens), d_cur_, stream_);
+    if (emb_rc != hipSuccess) {
+        err = std::string("launch_exl3_embed_lookup failed: ") + hipGetErrorString(emb_rc);
+        return false;
+    }
+    if (!kernels::launch_hc_init_streams(d_cur_, d_streams_, n_tokens, D, stream_)) {
+        err = "launch_hc_init_streams failed";
+        return false;
+    }
+
+    // Prepare layer 0 input(s) from initial streams.
+    if (!layers_.empty()) {
+        const TrunkLayer& L0 = layers_[0];
+        const bool ok = (L0.spec.ffn == loader::FfnType::Moe)
+            ? kernels::launch_hc_read_rmsnorm_pair(
+                  d_streams_, L0.attn_read_w, L0.attn_norm, d_cur_,
+                  L0.moe.shortcut_read_w, L0.moe.shortcut_pre_norm, d_shortcut_,
+                  n_tokens, D, rms_eps, stream_)
+            : kernels::launch_hc_read_rmsnorm(
+                  d_streams_, L0.attn_read_w, L0.attn_norm, d_cur_,
+                  n_tokens, D, rms_eps, stream_);
+        if (!ok) {
+            err = "layer 0 HC read failed";
+            return false;
+        }
+    }
+
+    auto write_and_prep_next = [&](const float* mix, const float* write_w, size_t next_il) -> bool {
+        if (next_il < layers_.size()) {
+            const TrunkLayer& Ln = layers_[next_il];
+            const bool ok = (Ln.spec.ffn == loader::FfnType::Moe)
+                ? kernels::launch_hc_write_read_rmsnorm_pair(
+                      d_streams_, mix, write_w, d_upd_,
+                      Ln.attn_read_w, Ln.attn_norm, d_cur_,
+                      Ln.moe.shortcut_read_w, Ln.moe.shortcut_pre_norm, d_shortcut_,
+                      n_tokens, D, rms_eps, stream_)
+                : kernels::launch_hc_write_read_rmsnorm(
+                      d_streams_, mix, write_w, d_upd_,
+                      Ln.attn_read_w, Ln.attn_norm, d_cur_,
+                      n_tokens, D, rms_eps, stream_);
+            if (!ok) {
+                err = "HC write+read_next failed at layer " + std::to_string(next_il);
+                return false;
+            }
+            return true;
+        }
+        if (!kernels::launch_hc_write_read_rmsnorm(
+                d_streams_, mix, write_w, d_upd_,
+                d_final_read_w_, d_final_norm_, d_cur_,
+                n_tokens, D, rms_eps, stream_)) {
+            err = "final HC write+readout+norm failed";
+            return false;
+        }
+        return true;
+    };
+
+    const size_t conv_step_stride =
+        static_cast<size_t>(kMaxVerifyTokens) * (cfg_.conv_kernel_size - 1u) * gdp_channels_;
+    const size_t ssm_step_stride =
+        static_cast<size_t>(kMaxVerifyTokens) * H_gdp * d_state * v_hd;
+
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        const TrunkLayer& L = layers_[il];
+        if (L.spec.mixer == loader::MixerType::Gdp) {
+            if (!run_dense_exl3(L.gdp.q_proj, d_cur_, d_q_, n_tokens, D, q_dim, err) ||
+                !run_dense_exl3(L.gdp.k_proj, d_cur_, d_k_, n_tokens, D, k_dim, err) ||
+                !run_dense_exl3(L.gdp.v_proj, d_cur_, d_v_, n_tokens, D, v_dim, err) ||
+                !run_dense_exl3(L.gdp.o_gate_proj, d_cur_, d_gate_, n_tokens, D, g_dim, err)) {
+                return false;
+            }
+            if (!kernels::launch_f16_linear(L.gdp.decay_proj_f16, d_cur_, d_alpha_,
+                                            n_tokens, D, H_gdp, false, stream_) ||
+                !kernels::launch_f16_linear(L.gdp.beta_proj_f16, d_cur_, d_beta_,
+                                            n_tokens, D, H_gdp * P, false, stream_)) {
+                err = "GDP decay/beta projections failed";
+                return false;
+            }
+            float* step_conv_ptr = record_gdp_steps
+                ? (d_step_conv_ + static_cast<size_t>(L.gdp_slot) * conv_step_stride)
+                : nullptr;
+            float* step_ssm_ptr = record_gdp_steps
+                ? (d_step_ssm_ + static_cast<size_t>(L.gdp_slot) * ssm_step_stride)
+                : nullptr;
+            if (!kernels::launch_gdp_conv1d_silu(
+                    d_q_, d_k_, d_v_, L.gdp.conv1d_w,
+                    session.gdp_conv_state[L.gdp_slot], d_gdp_mixed_,
+                    n_tokens, q_dim, k_dim, v_dim, static_cast<int>(cfg_.conv_kernel_size),
+                    true, stream_, step_conv_ptr) ||
+                !kernels::launch_gdp_recurrence(
+                    d_gdp_mixed_, d_alpha_, d_beta_, L.gdp.ssm_a, L.gdp.dt_bias,
+                    session.gdp_ssm_state[L.gdp_slot], d_gdp_out_,
+                    n_tokens, H_gdp, d_state, v_hd, P, decay_min,
+                    true, stream_, step_ssm_ptr,
+                    record_gdp_steps ? nullptr : &gdp_chunk_scratch_) ||
+                !kernels::launch_gdp_gate_rmsnorm(
+                    d_gdp_out_, d_gate_, L.gdp.o_norm,
+                    n_tokens, H_gdp, v_hd, rms_eps, stream_)) {
+                err = "GDP conv/recurrence/gate failed at layer " + std::to_string(il);
+                return false;
+            }
+            if (!run_dense_exl3(L.gdp.o_proj, d_gdp_out_, d_upd_, n_tokens, g_dim, D, err)) {
+                return false;
+            }
+        } else {
+            if (!run_mqa_block(L.mqa, d_cur_, session.mqa_cache[L.mqa_slot],
+                               d_upd_, pos0, n_tokens, false, err)) {
+                return false;
+            }
+        }
+
+        if (L.spec.ffn == loader::FfnType::None) {
+            if (!write_and_prep_next(L.attn_mix, L.attn_write_w, il + 1)) return false;
+            continue;
+        }
+
+        if (!kernels::launch_hc_write_read_rmsnorm(
+                d_streams_, L.attn_mix, L.attn_write_w, d_upd_,
+                L.ffn_read_w, L.ffn_norm, d_cur_, n_tokens, D, rms_eps, stream_)) {
+            err = "HC attn_write+ffn_read failed at layer " + std::to_string(il);
+            return false;
+        }
+
+        if (L.spec.ffn == loader::FfnType::Dense) {
+            const int n_ff = static_cast<int>(cfg_.intermediate_size);
+            if (!run_dense_exl3(L.dense_w1, d_cur_, d_ffn_mid_, n_tokens, D, n_ff, err)) {
+                return false;
+            }
+            if (!kernels::launch_clamped_relu_sqr(
+                    d_ffn_mid_, d_ffn_mid_, static_cast<size_t>(n_tokens) * n_ff,
+                    clamp_scale, stream_)) {
+                err = "dense FFN clamped_relu_sqr failed";
+                return false;
+            }
+            if (!run_dense_exl3(L.dense_w2, d_ffn_mid_, d_upd_, n_tokens, n_ff, D, err)) {
+                return false;
+            }
+        } else {
+            if (!run_moe_block(L.moe, d_cur_, d_shortcut_, d_upd_, n_tokens, err)) {
+                return false;
+            }
+        }
+
+        if (!write_and_prep_next(L.ffn_mix, L.ffn_write_w, il + 1)) return false;
+    }
+
+    // Save last hidden state for MTP.
+    if (hipMemcpyAsync(session.d_last_hidden,
+                       d_cur_ + static_cast<size_t>(n_tokens - 1) * D,
+                       static_cast<size_t>(D) * sizeof(float),
+                       hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+        err = "failed to save d_last_hidden";
+        return false;
+    }
+    if (d_hidden_out != nullptr) {
+        if (hipMemcpyAsync(d_hidden_out, d_cur_,
+                           static_cast<size_t>(n_tokens) * D * sizeof(float),
+                           hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+            err = "failed to copy d_hidden_out";
+            return false;
+        }
+    }
+
+    if (compute_logits && d_logits_out != nullptr) {
+        const int n_out = all_logits ? n_tokens : 1;
+        const float* h_src = all_logits
+            ? d_cur_
+            : (d_cur_ + static_cast<size_t>(n_tokens - 1) * D);
+        if (!run_dense_exl3(lm_head_, h_src, d_logits_out,
+                            n_out, D, static_cast<int>(cfg_.vocab_size), err)) {
+            return false;
+        }
+    }
+
+    session.pos += static_cast<uint32_t>(n_tokens);
+    return true;
+}
+
+bool NemoChonkEngine::restore_gdp_step(
+    NemoChonkSession& session,
+    int step_idx,
+    std::string& err) {
+    if (step_idx < 0 || step_idx >= kMaxVerifyTokens) {
+        err = "restore_gdp_step index out of range";
+        return false;
+    }
+    const size_t conv_elems = static_cast<size_t>(cfg_.conv_kernel_size - 1u) * gdp_channels_;
+    const size_t ssm_elems =
+        static_cast<size_t>(cfg_.num_qk_heads) * cfg_.qk_head_dim * cfg_.v_head_dim;
+    for (uint32_t g = 0; g < n_gdp_; ++g) {
+        const float* src_c =
+            d_step_conv_ + (static_cast<size_t>(g) * kMaxVerifyTokens + step_idx) * conv_elems;
+        const float* src_s =
+            d_step_ssm_ + (static_cast<size_t>(g) * kMaxVerifyTokens + step_idx) * ssm_elems;
+        if (hipMemcpyAsync(session.gdp_conv_state[g], src_c, conv_elems * sizeof(float),
+                           hipMemcpyDeviceToDevice, stream_) != hipSuccess ||
+            hipMemcpyAsync(session.gdp_ssm_state[g], src_s, ssm_elems * sizeof(float),
+                           hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+            err = "restore_gdp_step D2D copy failed";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool NemoChonkEngine::forward_mtp_cache_only(
+    NemoChonkSession& session,
+    const uint32_t* host_tokens,
+    int n_tokens,
+    const float* d_h_in,
+    std::string& err) {
+    if (!mtp_.present || n_tokens <= 0) return true;
+    const int D = static_cast<int>(cfg_.hidden_size);
+    const float rms_eps = static_cast<float>(cfg_.rms_norm_eps);
+
+    if (hipMemcpyAsync(d_tokens_, host_tokens, static_cast<size_t>(n_tokens) * sizeof(uint32_t),
+                       hipMemcpyHostToDevice, stream_) != hipSuccess ||
+        kernels::launch_exl3_embed_lookup(
+            embed_, d_tokens_, static_cast<uint32_t>(n_tokens), d_cur_, stream_) != hipSuccess ||
+        !kernels::launch_mtp_concat_norms(
+            d_cur_, mtp_.pre_fc_norm_embed, d_h_in, mtp_.pre_fc_norm_hidden,
+            d_mtp_concat_, n_tokens, D, rms_eps, stream_)) {
+        err = "MTP cache-only embed/concat failed";
+        return false;
+    }
+    if (!run_dense_exl3(mtp_.fc, d_mtp_concat_, d_mtp_x_, n_tokens, 2 * D, D, err)) {
+        return false;
+    }
+    if (!kernels::launch_rmsnorm(d_mtp_x_, mtp_.attn_norm, d_cur_, n_tokens, D, rms_eps, stream_)) {
+        err = "MTP cache-only attn_norm failed";
+        return false;
+    }
+    if (!run_mqa_block(mtp_.mqa, d_cur_, session.mtp_cache, nullptr,
+                       static_cast<int>(session.mtp_pos), n_tokens, true, err)) {
+        return false;
+    }
+    session.mtp_pos += static_cast<uint32_t>(n_tokens);
+    return true;
+}
+
+bool NemoChonkEngine::forward_mtp_greedy(
+    NemoChonkSession& session,
+    uint32_t token,
+    const float* d_h_in,
+    float* d_h_out,
+    uint32_t* out_token,
+    std::string& err) {
+    if (!mtp_.present) {
+        err = "MTP not loaded";
+        return false;
+    }
+    const int D = static_cast<int>(cfg_.hidden_size);
+    const float rms_eps = static_cast<float>(cfg_.rms_norm_eps);
+    const float clamp_scale = static_cast<float>(cfg_.squared_relu_tanh_clamp_scale);
+
+    if (hipMemcpyAsync(d_tokens_, &token, sizeof(uint32_t),
+                       hipMemcpyHostToDevice, stream_) != hipSuccess ||
+        kernels::launch_exl3_embed_lookup(embed_, d_tokens_, 1u, d_cur_, stream_) != hipSuccess ||
+        !kernels::launch_mtp_concat_norms(
+            d_cur_, mtp_.pre_fc_norm_embed, d_h_in, mtp_.pre_fc_norm_hidden,
+            d_mtp_concat_, 1, D, rms_eps, stream_)) {
+        err = "MTP greedy embed/concat failed";
+        return false;
+    }
+    if (!run_dense_exl3(mtp_.fc, d_mtp_concat_, d_mtp_x_, 1, 2 * D, D, err)) {
+        return false;
+    }
+    if (!kernels::launch_rmsnorm(d_mtp_x_, mtp_.attn_norm, d_cur_, 1, D, rms_eps, stream_)) {
+        err = "MTP attn_norm failed";
+        return false;
+    }
+    if (!run_mqa_block(mtp_.mqa, d_cur_, session.mtp_cache, d_upd_,
+                       static_cast<int>(session.mtp_pos), 1, false, err)) {
+        return false;
+    }
+    if (!kernels::launch_add_f32(d_mtp_x_, d_upd_, d_mtp_res_, static_cast<size_t>(D), stream_) ||
+        !kernels::launch_rmsnorm(d_mtp_res_, mtp_.ffn_norm, d_cur_, 1, D, rms_eps, stream_)) {
+        err = "MTP post-attention norm failed";
+        return false;
+    }
+    if (mtp_.is_moe) {
+        if (!kernels::launch_rmsnorm(
+                d_mtp_x_, mtp_.moe.shortcut_pre_norm, d_shortcut_, 1, D, rms_eps, stream_)) {
+            err = "MTP shortcut_moe_pre_norm failed";
+            return false;
+        }
+        if (!run_moe_block(mtp_.moe, d_cur_, d_shortcut_, d_upd_, 1, err)) {
+            return false;
+        }
+    } else {
+        const int n_ff = static_cast<int>(cfg_.intermediate_size);
+        if (!run_dense_exl3(mtp_.dense_w1, d_cur_, d_ffn_mid_, 1, D, n_ff, err) ||
+            !kernels::launch_clamped_relu_sqr(d_ffn_mid_, d_ffn_mid_, n_ff, clamp_scale, stream_) ||
+            !run_dense_exl3(mtp_.dense_w2, d_ffn_mid_, d_upd_, 1, n_ff, D, err)) {
+            return false;
+        }
+    }
+    if (!kernels::launch_add_f32(d_mtp_res_, d_upd_, d_tmp_d_, static_cast<size_t>(D), stream_) ||
+        !kernels::launch_rmsnorm(d_tmp_d_, mtp_.final_norm, d_h_out, 1, D, rms_eps, stream_)) {
+        err = "MTP final norm failed";
+        return false;
+    }
+    if (!run_dense_exl3(lm_head_, d_h_out, d_logits_, 1, D, static_cast<int>(cfg_.vocab_size), err)) {
+        return false;
+    }
+    if (!argmax_gpu(d_logits_, out_token, err)) return false;
+    session.mtp_pos += 1u;
+    return true;
+}
+
+bool NemoChonkEngine::argmax_gpu(const float* d_logits, uint32_t* out_token, std::string& err) {
+    if (!kernels::launch_argmax_confidence(
+            d_logits, static_cast<int>(cfg_.vocab_size), argmax_scratch_, stream_)) {
+        err = "launch_argmax_confidence failed";
+        return false;
+    }
+    int32_t best = 0;
+    if (hipMemcpyAsync(&best, argmax_scratch_.out_id, sizeof(int32_t),
+                       hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+        hipStreamSynchronize(stream_) != hipSuccess) {
+        err = "argmax D2H copy failed";
+        return false;
+    }
+    *out_token = static_cast<uint32_t>(std::max<int32_t>(0, best));
+    return true;
+}
+
+bool NemoChonkEngine::sample_logits(
+    NemoChonkSession& session,
+    const float* d_logits,
+    const SpuleSamplingParams& params,
+    uint32_t* out_token,
+    std::string& err) {
+    if (params.temperature <= 0.0f && params.repeat_penalty == 1.0f) {
+        return argmax_gpu(d_logits, out_token, err);
+    }
+
+    const size_t vocab = cfg_.vocab_size;
+    std::vector<float> logits(vocab);
+    if (hipMemcpyAsync(logits.data(), d_logits, vocab * sizeof(float),
+                       hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+        hipStreamSynchronize(stream_) != hipSuccess) {
+        err = "logits D2H copy failed";
+        return false;
+    }
+
+    if (params.repeat_penalty != 1.0f && !session.recent_tokens.empty()) {
+        const size_t win = params.repeat_last_n
+            ? std::min<size_t>(params.repeat_last_n, session.recent_tokens.size())
+            : session.recent_tokens.size();
+        const size_t start = session.recent_tokens.size() - win;
+        std::vector<uint8_t> seen(vocab, 0);
+        for (size_t i = start; i < session.recent_tokens.size(); ++i) {
+            const uint32_t tok = session.recent_tokens[i];
+            if (tok < vocab && !seen[tok]) {
+                seen[tok] = 1;
+                float& lv = logits[tok];
+                lv = (lv > 0.0f) ? (lv / params.repeat_penalty) : (lv * params.repeat_penalty);
+            }
+        }
+    }
+
+    if (params.temperature <= 0.0f) {
+        uint32_t best = 0;
+        float best_v = logits[0];
+        for (size_t i = 1; i < vocab; ++i) {
+            if (logits[i] > best_v) {
+                best_v = logits[i];
+                best = static_cast<uint32_t>(i);
+            }
+        }
+        *out_token = best;
+        return true;
+    }
+
+    if (params.seed != 0 && session.rng_state == 0x9E3779B97F4A7C15ull) {
+        session.rng_state = params.seed;
+    }
+
+    const float inv_t = 1.0f / params.temperature;
+    std::vector<int32_t> order(vocab);
+    std::iota(order.begin(), order.end(), 0);
+    size_t k = vocab;
+    if (params.top_k > 0 && params.top_k < vocab) {
+        k = params.top_k;
+        std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k), order.end(),
+                          [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
+    } else {
+        std::sort(order.begin(), order.end(),
+                  [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
+    }
+
+    const float max_l = logits[order[0]] * inv_t;
+    std::vector<double> probs(k);
+    double sum = 0.0;
+    for (size_t i = 0; i < k; ++i) {
+        const double p = std::exp(static_cast<double>(logits[order[i]] * inv_t - max_l));
+        probs[i] = p;
+        sum += p;
+    }
+    const double p0 = (sum > 0.0) ? (probs[0] / sum) : 1.0;
+    size_t keep = 0;
+    double cum = 0.0;
+    for (size_t i = 0; i < k; ++i) {
+        const double pn = (sum > 0.0) ? (probs[i] / sum) : 0.0;
+        if (params.min_p > 0.0f && i > 0 && pn < static_cast<double>(params.min_p) * p0) {
+            break;
+        }
+        cum += pn;
+        keep = i + 1;
+        if (params.top_p > 0.0f && params.top_p < 1.0f && cum >= static_cast<double>(params.top_p)) {
+            break;
+        }
+    }
+    const double r = rand_uniform01(session.rng_state) * cum;
+    double acc = 0.0;
+    uint32_t picked = static_cast<uint32_t>(order[0]);
+    for (size_t i = 0; i < keep; ++i) {
+        acc += (sum > 0.0) ? (probs[i] / sum) : 0.0;
+        if (acc >= r) {
+            picked = static_cast<uint32_t>(order[i]);
+            break;
+        }
+    }
+    *out_token = picked;
+    return true;
+}
+
+SpuleStatus NemoChonkEngine::create_session(
+    std::unique_ptr<NemoChonkSession>& out,
+    std::string& err) {
+    auto s = std::make_unique<NemoChonkSession>();
+    s->max_context = max_context_;
+    s->kv_fp8 = kv_fp8_;
+    s->has_mtp = mtp_.present;
+
+    const size_t conv_elems = static_cast<size_t>(cfg_.conv_kernel_size - 1u) * gdp_channels_;
+    const size_t ssm_elems =
+        static_cast<size_t>(cfg_.num_qk_heads) * cfg_.qk_head_dim * cfg_.v_head_dim;
+    s->gdp_conv_state.assign(n_gdp_, nullptr);
+    s->gdp_ssm_state.assign(n_gdp_, nullptr);
+    for (uint32_t g = 0; g < n_gdp_; ++g) {
+        if (hipMalloc(&s->gdp_conv_state[g], conv_elems * sizeof(float)) != hipSuccess ||
+            hipMalloc(&s->gdp_ssm_state[g], ssm_elems * sizeof(float)) != hipSuccess ||
+            hipMemsetAsync(s->gdp_conv_state[g], 0, conv_elems * sizeof(float), stream_) != hipSuccess ||
+            hipMemsetAsync(s->gdp_ssm_state[g], 0, ssm_elems * sizeof(float), stream_) != hipSuccess) {
+            err = "out of memory allocating GDP session state";
+            return SPULE_ERR_OUT_OF_MEMORY;
+        }
+    }
+    s->mqa_cache.resize(n_mqa_);
+    for (uint32_t m = 0; m < n_mqa_; ++m) {
+        if (!alloc_mqa_cache(s->mqa_cache[m], err)) {
+            return SPULE_ERR_OUT_OF_MEMORY;
+        }
+    }
+    if (mtp_.present) {
+        if (!alloc_mqa_cache(s->mtp_cache, err)) {
+            return SPULE_ERR_OUT_OF_MEMORY;
+        }
+    }
+    if (hipMalloc(&s->d_last_hidden, static_cast<size_t>(cfg_.hidden_size) * sizeof(float)) != hipSuccess ||
+        hipMalloc(&s->d_last_logits, static_cast<size_t>(cfg_.vocab_size) * sizeof(float)) != hipSuccess) {
+        err = "out of memory allocating session tail buffers";
+        return SPULE_ERR_OUT_OF_MEMORY;
+    }
+    if (hipStreamSynchronize(stream_) != hipSuccess) {
+        err = "hipStreamSynchronize failed during session create";
+        return SPULE_ERR_HIP;
+    }
+    out = std::move(s);
+    return SPULE_OK;
+}
+
+SpuleStatus NemoChonkEngine::fork_session(
+    const NemoChonkSession& src,
+    std::unique_ptr<NemoChonkSession>& out,
+    std::string& err) {
+    SpuleStatus st = create_session(out, err);
+    if (st != SPULE_OK) return st;
+
+    const size_t conv_bytes =
+        static_cast<size_t>(cfg_.conv_kernel_size - 1u) * gdp_channels_ * sizeof(float);
+    const size_t ssm_bytes =
+        static_cast<size_t>(cfg_.num_qk_heads) * cfg_.qk_head_dim * cfg_.v_head_dim * sizeof(float);
+
+    if (src.pos > 0) {
+        for (uint32_t g = 0; g < n_gdp_; ++g) {
+            if (hipMemcpyAsync(out->gdp_conv_state[g], src.gdp_conv_state[g], conv_bytes,
+                               hipMemcpyDeviceToDevice, stream_) != hipSuccess ||
+                hipMemcpyAsync(out->gdp_ssm_state[g], src.gdp_ssm_state[g], ssm_bytes,
+                               hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+                err = "fork GDP state copy failed";
+                return SPULE_ERR_HIP;
+            }
+        }
+        auto copy_mqa = [&](MqaCacheBuf& dst, const MqaCacheBuf& s, uint32_t len) -> bool {
+            if (len == 0) return true;
+            if (kv_fp8_) {
+                return hipMemcpyAsync(dst.kv_fp8, s.kv_fp8,
+                                      static_cast<size_t>(len) * kernels::kFp8KvRowBytes,
+                                      hipMemcpyDeviceToDevice, stream_) == hipSuccess &&
+                       hipMemcpyAsync(dst.idx_fp8, s.idx_fp8,
+                                      static_cast<size_t>(len) * kernels::kFp8IdxRowBytes,
+                                      hipMemcpyDeviceToDevice, stream_) == hipSuccess;
+            }
+            const size_t kv_bytes = static_cast<size_t>(len) * cfg_.head_dim * sizeof(uint16_t);
+            const size_t idx_bytes = static_cast<size_t>(len) * cfg_.dsa_head_dim * sizeof(uint16_t);
+            return hipMemcpyAsync(dst.k_fp16, s.k_fp16, kv_bytes,
+                                  hipMemcpyDeviceToDevice, stream_) == hipSuccess &&
+                   hipMemcpyAsync(dst.v_fp16, s.v_fp16, kv_bytes,
+                                  hipMemcpyDeviceToDevice, stream_) == hipSuccess &&
+                   hipMemcpyAsync(dst.idx_fp16, s.idx_fp16, idx_bytes,
+                                  hipMemcpyDeviceToDevice, stream_) == hipSuccess;
+        };
+        for (uint32_t m = 0; m < n_mqa_; ++m) {
+            if (!copy_mqa(out->mqa_cache[m], src.mqa_cache[m], src.pos)) {
+                err = "fork MQA cache copy failed";
+                return SPULE_ERR_HIP;
+            }
+        }
+        if (mtp_.present && !copy_mqa(out->mtp_cache, src.mtp_cache, src.mtp_pos)) {
+            err = "fork MTP cache copy failed";
+            return SPULE_ERR_HIP;
+        }
+        if (hipMemcpyAsync(out->d_last_hidden, src.d_last_hidden,
+                           static_cast<size_t>(cfg_.hidden_size) * sizeof(float),
+                           hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+            err = "fork last_hidden copy failed";
+            return SPULE_ERR_HIP;
+        }
+    }
+    if (src.has_pending_logits) {
+        if (hipMemcpyAsync(out->d_last_logits, src.d_last_logits,
+                           static_cast<size_t>(cfg_.vocab_size) * sizeof(float),
+                           hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+            err = "fork last_logits copy failed";
+            return SPULE_ERR_HIP;
+        }
+    }
+    if (hipStreamSynchronize(stream_) != hipSuccess) {
+        err = "hipStreamSynchronize failed during fork";
+        return SPULE_ERR_HIP;
+    }
+
+    out->pos = src.pos;
+    out->mtp_pos = src.mtp_pos;
+    out->has_pending_logits = src.has_pending_logits;
+    out->has_pending_token = src.has_pending_token;
+    out->pending_token = src.pending_token;
+    out->rng_state = src.rng_state;
+    out->recent_tokens = src.recent_tokens;
+    return SPULE_OK;
+}
+
+SpuleStatus NemoChonkEngine::reset_session(NemoChonkSession& session, std::string& err) {
+    const size_t conv_bytes =
+        static_cast<size_t>(cfg_.conv_kernel_size - 1u) * gdp_channels_ * sizeof(float);
+    const size_t ssm_bytes =
+        static_cast<size_t>(cfg_.num_qk_heads) * cfg_.qk_head_dim * cfg_.v_head_dim * sizeof(float);
+    for (uint32_t g = 0; g < n_gdp_; ++g) {
+        if (hipMemsetAsync(session.gdp_conv_state[g], 0, conv_bytes, stream_) != hipSuccess ||
+            hipMemsetAsync(session.gdp_ssm_state[g], 0, ssm_bytes, stream_) != hipSuccess) {
+            err = "reset GDP state memset failed";
+            return SPULE_ERR_HIP;
+        }
+    }
+    if (hipStreamSynchronize(stream_) != hipSuccess) {
+        err = "hipStreamSynchronize failed during reset";
+        return SPULE_ERR_HIP;
+    }
+    session.pos = 0;
+    session.mtp_pos = 0;
+    session.has_pending_logits = false;
+    session.has_pending_token = false;
+    session.pending_token = 0;
+    session.recent_tokens.clear();
+    return SPULE_OK;
+}
+
+SpuleStatus NemoChonkEngine::prefill(
+    NemoChonkSession& session,
+    const uint32_t* tokens,
+    size_t n_tokens,
+    uint8_t* cancel,
+    SpuleDecodeStats* stats,
+    std::string& err) {
+    if (stats) std::memset(stats, 0, sizeof(*stats));
+    if (is_cancelled(cancel)) return SPULE_ERR_CANCELLED;
+    if (n_tokens == 0) {
+        if (stats) stats->cached_tokens = session.pos;
+        return SPULE_OK;
+    }
+
+    std::vector<uint32_t> eff_tokens;
+    const uint32_t* src_tokens = tokens;
+    size_t total = n_tokens;
+    if (session.has_pending_token) {
+        eff_tokens.reserve(n_tokens + 1);
+        eff_tokens.push_back(session.pending_token);
+        eff_tokens.insert(eff_tokens.end(), tokens, tokens + n_tokens);
+        src_tokens = eff_tokens.data();
+        total = eff_tokens.size();
+    }
+
+    if (session.pos + total > max_context_) {
+        err = "prefill exceeds max_context";
+        return SPULE_ERR_CONTEXT_FULL;
+    }
+    for (size_t i = 0; i < total; ++i) {
+        if (src_tokens[i] >= cfg_.vocab_size) {
+            err = "token id out of vocab range: " + std::to_string(src_tokens[i]);
+            return SPULE_ERR_INVALID_ARG;
+        }
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (size_t off = 0; off < total; off += kMaxPrefillChunk) {
+        if (is_cancelled(cancel)) {
+            (void)hipStreamSynchronize(stream_);
+            return SPULE_ERR_CANCELLED;
+        }
+        const int chunk = static_cast<int>(std::min<size_t>(kMaxPrefillChunk, total - off));
+        const bool is_last = (off + static_cast<size_t>(chunk) == total);
+        const uint32_t* ptr = src_tokens + off;
+
+        if (mtp_.present && session.pos > 0) {
+            if (!forward_mtp_cache_only(session, ptr, 1, session.d_last_hidden, err)) {
+                return SPULE_ERR_HIP;
+            }
+        }
+        if (!forward_trunk_chunk(session, ptr, chunk, is_last, false, false,
+                                 is_last ? session.d_last_logits : nullptr,
+                                 mtp_.present ? d_chunk_h_ : nullptr,
+                                 err)) {
+            return SPULE_ERR_HIP;
+        }
+        if (mtp_.present && chunk > 1) {
+            if (!forward_mtp_cache_only(session, ptr + 1, chunk - 1, d_chunk_h_, err)) {
+                return SPULE_ERR_HIP;
+            }
+        }
+    }
+    if (hipStreamSynchronize(stream_) != hipSuccess) {
+        err = "hipStreamSynchronize failed after prefill";
+        return SPULE_ERR_HIP;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+
+    session.has_pending_logits = true;
+    session.has_pending_token = false;
+    for (size_t i = 0; i < total; ++i) {
+        session.recent_tokens.push_back(src_tokens[i]);
+    }
+    if (session.recent_tokens.size() > kMaxRecentTokens) {
+        session.recent_tokens.erase(
+            session.recent_tokens.begin(),
+            session.recent_tokens.end() - static_cast<std::ptrdiff_t>(kMaxRecentTokens));
+    }
+
+    if (stats) {
+        stats->prefill_ms = ms_between(t0, t1);
+        stats->cached_tokens = session.pos;
+    }
+    return SPULE_OK;
+}
+
+SpuleStatus NemoChonkEngine::decode_step(
+    NemoChonkSession& session,
+    const SpuleSamplingParams& params,
+    uint32_t* out_tokens,
+    uint32_t max_out,
+    uint32_t* n_out,
+    uint8_t* cancel,
+    SpuleDecodeStats* stats,
+    std::string& err) {
+    *n_out = 0;
+    if (stats) std::memset(stats, 0, sizeof(*stats));
+    if (is_cancelled(cancel)) return SPULE_ERR_CANCELLED;
+    if (!session.has_pending_logits && !session.has_pending_token) {
+        err = "decode_step called before prefill";
+        return SPULE_ERR_INVALID_ARG;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto push_recent = [&](uint32_t tok) {
+        session.recent_tokens.push_back(tok);
+        if (session.recent_tokens.size() > kMaxRecentTokens) {
+            session.recent_tokens.erase(session.recent_tokens.begin());
+        }
+    };
+
+    // Case A: First token right after prefill (logits already computed).
+    if (session.has_pending_logits) {
+        uint32_t tok = 0;
+        if (!sample_logits(session, session.d_last_logits, params, &tok, err)) {
+            return SPULE_ERR_HIP;
+        }
+        out_tokens[0] = tok;
+        *n_out = 1;
+        session.pending_token = tok;
+        session.has_pending_token = true;
+        session.has_pending_logits = false;
+        push_recent(tok);
+        if (stats) {
+            stats->decode_ms = ms_between(t0, std::chrono::steady_clock::now());
+            stats->cached_tokens = session.pos;
+        }
+        return SPULE_OK;
+    }
+
+    // Case B: Advance trunk with pending_token (with optional MTP speculative draft+verify).
+    if (session.pos + 1u > max_context_) {
+        err = "decode exceeds max_context";
+        return SPULE_ERR_CONTEXT_FULL;
+    }
+
+    const bool use_mtp =
+        mtp_.present && mtp_drafts_ > 0 && max_out >= 2 &&
+        params.temperature <= 0.0f && params.repeat_penalty == 1.0f &&
+        (session.pos + 2u <= max_context_);
+
+    if (!use_mtp) {
+        if (mtp_.present && session.pos > 0) {
+            if (!forward_mtp_cache_only(session, &session.pending_token, 1,
+                                        session.d_last_hidden, err)) {
+                return SPULE_ERR_HIP;
+            }
+        }
+        if (!forward_trunk_chunk(session, &session.pending_token, 1,
+                                 true, false, false, session.d_last_logits, nullptr, err)) {
+            return SPULE_ERR_HIP;
+        }
+        uint32_t next_tok = 0;
+        if (!sample_logits(session, session.d_last_logits, params, &next_tok, err)) {
+            return SPULE_ERR_HIP;
+        }
+        out_tokens[0] = next_tok;
+        *n_out = 1;
+        session.pending_token = next_tok;
+        push_recent(next_tok);
+        if (stats) {
+            stats->decode_ms = ms_between(t0, std::chrono::steady_clock::now());
+            stats->cached_tokens = session.pos;
+        }
+        return SPULE_OK;
+    }
+
+    // Speculative greedy MTP path.
+    const uint32_t max_k = std::min<uint32_t>(
+        {mtp_drafts_, max_out - 1u, static_cast<uint32_t>(kMaxVerifyTokens - 1),
+         max_context_ - session.pos - 1u});
+    const uint32_t pos0 = session.pos;
+    uint32_t verify_tokens[kMaxVerifyTokens];
+    verify_tokens[0] = session.pending_token;
+
+    // Draft K tokens (slot pos0 - 1 uses exact trunk d_last_hidden).
+    const float* cur_h = session.d_last_hidden;
+    for (uint32_t j = 0; j < max_k; ++j) {
+        float* next_h = ((j & 1u) == 0u) ? d_mtp_h_a_ : d_mtp_h_b_;
+        if (!forward_mtp_greedy(session, verify_tokens[j], cur_h, next_h,
+                                &verify_tokens[j + 1u], err)) {
+            return SPULE_ERR_HIP;
+        }
+        cur_h = next_h;
+    }
+
+    const int n_verify = static_cast<int>(max_k + 1u);
+    if (!forward_trunk_chunk(session, verify_tokens, n_verify,
+                             true, true, true, d_logits_, d_chunk_h_, err)) {
+        return SPULE_ERR_HIP;
+    }
+
+    uint32_t target_tok[kMaxVerifyTokens];
+    for (int i = 0; i < n_verify; ++i) {
+        if (!argmax_gpu(d_logits_ + static_cast<size_t>(i) * cfg_.vocab_size,
+                        &target_tok[i], err)) {
+            return SPULE_ERR_HIP;
+        }
+    }
+
+    uint32_t accepted = 0;
+    while (accepted < max_k && target_tok[accepted] == verify_tokens[accepted + 1u]) {
+        out_tokens[accepted] = verify_tokens[accepted + 1u];
+        push_recent(verify_tokens[accepted + 1u]);
+        ++accepted;
+    }
+    const uint32_t bonus = target_tok[accepted];
+    out_tokens[accepted] = bonus;
+    push_recent(bonus);
+    *n_out = accepted + 1u;
+
+    // Roll back trunk GDP state and hidden tail.
+    session.pos = pos0 + accepted + 1u;
+    if (accepted < max_k) {
+        if (!restore_gdp_step(session, static_cast<int>(accepted), err)) {
+            return SPULE_ERR_HIP;
+        }
+    }
+    if (hipMemcpyAsync(session.d_last_hidden,
+                       d_chunk_h_ + static_cast<size_t>(accepted) * cfg_.hidden_size,
+                       static_cast<size_t>(cfg_.hidden_size) * sizeof(float),
+                       hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+        err = "MTP rollback last_hidden copy failed";
+        return SPULE_ERR_HIP;
+    }
+    session.pending_token = bonus;
+
+    // Re-sync MTP cache: slot (pos0 - 1) already holds exact (pending_token, h_{pos0-1}).
+    session.mtp_pos = pos0;
+    if (accepted >= 1u) {
+        if (!forward_mtp_cache_only(session, verify_tokens + 1u, static_cast<int>(accepted),
+                                    d_chunk_h_, err)) {
+            return SPULE_ERR_HIP;
+        }
+    }
+    if (hipStreamSynchronize(stream_) != hipSuccess) {
+        err = "hipStreamSynchronize failed after MTP verify";
+        return SPULE_ERR_HIP;
+    }
+
+    if (stats) {
+        stats->decode_ms = ms_between(t0, std::chrono::steady_clock::now());
+        stats->cached_tokens = session.pos;
+        stats->mtp_drafts_proposed = max_k;
+        stats->mtp_drafts_accepted = accepted;
+    }
+    return SPULE_OK;
+}
+
+}  // namespace spule::models

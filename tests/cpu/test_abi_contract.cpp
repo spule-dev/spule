@@ -61,10 +61,10 @@ int main() {
     cfg.rank = 0;
     SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_NOT_IMPLEMENTED);
 
-    // Non-stub model path not implemented yet (M1)
+    // Non-existent model path returns I/O error
     cfg.world_size = 1;
     cfg.model_path = "/nonexistent/model";
-    SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_NOT_IMPLEMENTED);
+    SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_IO);
 
     // Valid stub://m0 lifecycle
     cfg.model_path = "stub://m0";

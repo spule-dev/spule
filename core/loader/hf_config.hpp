@@ -32,6 +32,10 @@ struct HfModelConfig {
     bool tie_word_embeddings = false;
     bool unemb_logits_in_fp32 = false;
     double rms_norm_eps = 1e-5;
+    double squared_relu_tanh_clamp_scale = 16.0;
+    uint32_t bos_token_id = 1;
+    uint32_t eos_token_id = 2;
+    uint32_t pad_token_id = 11;
 
     // Hybrid / NemoChonk trunk parameters
     std::string hybrid_layer_pattern;
@@ -47,6 +51,7 @@ struct HfModelConfig {
     uint32_t v_head_dim = 0;
     uint32_t num_householder = 0;
     uint32_t conv_kernel_size = 0;
+    double gdp_decay_lower_bound = 0.0;  // 0.0 when null/unbounded; clamp when < 0.0
 
     // DSA / Lightning Indexer parameters
     uint32_t dsa_n_heads = 0;
@@ -70,6 +75,7 @@ struct HfModelConfig {
 
     // MTP parameters
     uint32_t mtp_depth = 0;
+    uint32_t mtp_num_hidden_layers = 0;
     bool mtp_is_moe = false;
     bool mtp_shortcut_moe = false;
     std::string mtp_norm_strategy;
@@ -87,6 +93,28 @@ struct HfModelConfig {
 
     QuantizationConfig quant;
 };
+
+enum class MixerType : uint8_t {
+    Gdp = 0,
+    SparseMqa = 1,
+};
+
+enum class FfnType : uint8_t {
+    None = 0,
+    Dense = 1,
+    Moe = 2,
+};
+
+struct LayerSpec {
+    uint32_t layer_idx = 0;
+    MixerType mixer = MixerType::Gdp;
+    FfnType ffn = FfnType::None;
+};
+
+bool parse_hybrid_layer_pattern(
+    const std::string& pattern,
+    std::vector<LayerSpec>& out,
+    std::string& err);
 
 bool load_hf_config(const std::string& model_dir, HfModelConfig& out, std::string& err);
 

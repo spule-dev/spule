@@ -4,9 +4,13 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
+#include <sstream>
 #include <string>
+#include <vector>
 
 #include "loader/exl3_loader.hpp"
 #include "loader/expert_bank_packer.hpp"
@@ -22,7 +26,10 @@ constexpr double kBytesPerMiB = 1024.0 * 1024.0;
 void print_usage(const char* prog) {
     std::fprintf(
         stderr,
-        "Usage: %s [--probe] [--hip-selftest] [--inspect-model <dir>] [--pack-one-moe]\n",
+        "Usage: %s [--probe] [--hip-selftest] [--inspect-model <dir>] [--pack-one-moe]\n"
+        "          [--run-model <dir>] [--prompt-tokens <csv>] [--prompt-file <path>] [--prefill-len <N>]\n"
+        "          [--max-tokens <N>] [--max-context <N>] [--mtp <drafts>]\n"
+        "          [--kv-fp16] [--verify-mtp] [--test-fork]\n",
         prog);
 }
 
@@ -290,11 +297,257 @@ int run_inspect_model(const std::string& model_dir, bool pack_one_moe) {
 
 }  // namespace
 
+struct RunModelOptions {
+    std::string model_dir;
+    std::string prompt_csv;
+    std::string prompt_file;
+    size_t prefill_len = 0;
+    uint32_t max_tokens = 32;
+    uint32_t max_context = 4096;
+    uint32_t mtp_drafts = 0;
+    bool kv_fp8 = true;
+    bool verify_mtp = false;
+    bool test_fork = false;
+};
+
+std::vector<uint32_t> parse_csv_tokens(const std::string& csv) {
+    std::vector<uint32_t> out;
+    if (csv.empty()) return out;
+    const char* p = csv.c_str();
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') ++p;
+        if (*p == '\0') break;
+        char* end = nullptr;
+        const unsigned long val = std::strtoul(p, &end, 10);
+        if (end == p) break;
+        out.push_back(static_cast<uint32_t>(val));
+        p = end;
+    }
+    return out;
+}
+
+int run_decode_once(
+    SpuleEngine* engine,
+    const std::vector<uint32_t>& prompt,
+    uint32_t max_tokens,
+    bool test_fork,
+    std::vector<uint32_t>& out_tokens,
+    SpuleDecodeStats& total_stats,
+    double& wall_decode_ms) {
+    SpuleSession* sess = nullptr;
+    if (spule_session_create(engine, &sess) != SPULE_OK) {
+        std::fprintf(stderr, "spule_session_create failed\n");
+        return 1;
+    }
+    SpuleDecodeStats pf_stats{};
+    const SpuleStatus pst = spule_prefill(sess, prompt.data(), prompt.size(), nullptr, &pf_stats);
+    if (pst != SPULE_OK) {
+        std::fprintf(stderr, "spule_prefill failed: %s\n", spule_status_str(pst));
+        spule_session_destroy(sess);
+        return 1;
+    }
+
+    SpuleSamplingParams sparams{};
+    spule_sampling_params_init(&sparams);
+
+    std::vector<uint32_t> fork_tokens;
+    if (test_fork) {
+        SpuleSession* fs = nullptr;
+        if (spule_session_fork(engine, sess, &fs) != SPULE_OK) {
+            std::fprintf(stderr, "spule_session_fork failed\n");
+            spule_session_destroy(sess);
+            return 1;
+        }
+        const uint32_t want = std::min<uint32_t>(8u, max_tokens);
+        while (fork_tokens.size() < want) {
+            uint32_t buf[8] = {};
+            uint32_t got = 0;
+            const uint32_t remain = want - static_cast<uint32_t>(fork_tokens.size());
+            if (spule_decode_step(fs, &sparams, buf, std::min<uint32_t>(8u, remain), &got, nullptr, nullptr) != SPULE_OK || got == 0) {
+                std::fprintf(stderr, "fork decode failed\n");
+                spule_session_destroy(fs);
+                spule_session_destroy(sess);
+                return 1;
+            }
+            for (uint32_t i = 0; i < got; ++i) fork_tokens.push_back(buf[i]);
+        }
+        spule_session_destroy(fs);
+    }
+
+    out_tokens.clear();
+    total_stats = pf_stats;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (out_tokens.size() < max_tokens) {
+        uint32_t buf[8] = {};
+        uint32_t got = 0;
+        SpuleDecodeStats st{};
+        const uint32_t remain = max_tokens - static_cast<uint32_t>(out_tokens.size());
+        const SpuleStatus dst =
+            spule_decode_step(sess, &sparams, buf, std::min<uint32_t>(8u, remain), &got, nullptr, &st);
+        if (dst != SPULE_OK || got == 0) {
+            std::fprintf(stderr, "spule_decode_step failed: %s\n", spule_status_str(dst));
+            spule_session_destroy(sess);
+            return 1;
+        }
+        total_stats.decode_ms += st.decode_ms;
+        total_stats.mtp_drafts_proposed += st.mtp_drafts_proposed;
+        total_stats.mtp_drafts_accepted += st.mtp_drafts_accepted;
+        for (uint32_t i = 0; i < got; ++i) out_tokens.push_back(buf[i]);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    wall_decode_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    spule_session_destroy(sess);
+
+    if (test_fork) {
+        const size_t cmp = std::min(fork_tokens.size(), out_tokens.size());
+        bool ok = (cmp > 0);
+        for (size_t i = 0; i < cmp; ++i) {
+            if (fork_tokens[i] != out_tokens[i]) {
+                ok = false;
+                std::fprintf(stderr, "FORK MISMATCH at %zu: fork=%u parent=%u\n",
+                             i, fork_tokens[i], out_tokens[i]);
+                break;
+            }
+        }
+        std::printf("fork-check: %s (%zu/%zu tokens matched)\n",
+                    ok ? "PASS" : "FAIL", ok ? cmp : 0u, cmp);
+        if (!ok) return 1;
+    }
+    return 0;
+}
+
+int run_model(const RunModelOptions& opt) {
+    using Clock = std::chrono::steady_clock;
+    auto ms_since = [](Clock::time_point a, Clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+
+    std::vector<uint32_t> prompt;
+    if (!opt.prompt_file.empty()) {
+        std::ifstream ifs(opt.prompt_file);
+        if (!ifs) {
+            std::fprintf(stderr, "Failed to open prompt file: %s\n", opt.prompt_file.c_str());
+            return 1;
+        }
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        prompt = parse_csv_tokens(oss.str());
+    } else {
+        prompt = parse_csv_tokens(opt.prompt_csv);
+    }
+    if (prompt.empty()) {
+        prompt.push_back(1u);
+    }
+    if (opt.prefill_len > 0) {
+        std::vector<uint32_t> expanded;
+        expanded.reserve(opt.prefill_len);
+        expanded.push_back(prompt[0]);
+        while (expanded.size() < opt.prefill_len) {
+            const size_t idx = expanded.size() - 1u;
+            const uint32_t seed_tok = (prompt.size() > 1)
+                ? prompt[1u + (idx % (prompt.size() - 1u))]
+                : static_cast<uint32_t>(2000u + (idx % 4096u));
+            expanded.push_back(seed_tok);
+        }
+        prompt = std::move(expanded);
+    }
+
+    auto exec_cfg = [&](uint32_t drafts, bool test_fork, std::vector<uint32_t>& out_toks,
+                        SpuleDecodeStats& stats, double& wall_dec_ms) -> int {
+        SpuleEngineConfig cfg{};
+        spule_engine_config_init(&cfg);
+        cfg.model_path = opt.model_dir.c_str();
+        cfg.max_context = opt.max_context;
+        cfg.kv_fp8 = opt.kv_fp8 ? 1u : 0u;
+        cfg.enable_mtp = drafts > 0 ? 1u : 0u;
+        cfg.mtp_drafts = drafts;
+
+        const auto tl0 = Clock::now();
+        SpuleEngine* engine = nullptr;
+        const SpuleStatus ost = spule_open(&cfg, &engine);
+        if (ost != SPULE_OK) {
+            std::fprintf(stderr, "spule_open failed: %s\n", spule_status_str(ost));
+            return 1;
+        }
+        const auto tl1 = Clock::now();
+
+        SpuleEngineInfo info{};
+        (void)spule_info(engine, &info);
+        std::printf(
+            "run-model: name=\"%s\" type=\"%s\" vocab=%u max_ctx=%u kv_fp8=%u has_mtp=%u drafts=%u "
+            "load_ms=%.2f weight_bytes=%.2f GiB pool_bytes=%.2f GiB\n",
+            info.model_name, info.model_type, info.vocab_size, info.max_context,
+            static_cast<unsigned>(info.kv_fp8), static_cast<unsigned>(info.has_mtp), drafts,
+            ms_since(tl0, tl1),
+            static_cast<double>(info.weight_bytes) / kBytesPerGiB,
+            static_cast<double>(info.pool_bytes) / kBytesPerGiB);
+
+        const int rc = run_decode_once(
+            engine, prompt, opt.max_tokens, test_fork, out_toks, stats, wall_dec_ms);
+        spule_close(engine);
+        if (rc != 0) return rc;
+
+        const double pp_tps = stats.prefill_ms > 0.0
+            ? (static_cast<double>(prompt.size()) / (stats.prefill_ms / 1000.0))
+            : 0.0;
+        const double tg_tps = wall_dec_ms > 0.0
+            ? (static_cast<double>(out_toks.size()) / (wall_dec_ms / 1000.0))
+            : 0.0;
+        std::printf(
+            "  prompt_len=%zu gen=%zu prefill_ms=%.2f pp_tok_s=%.2f decode_ms=%.2f tg_tok_s=%.2f "
+            "mtp_proposed=%u mtp_accepted=%u\n",
+            prompt.size(), out_toks.size(), stats.prefill_ms, pp_tps,
+            wall_dec_ms, tg_tps, stats.mtp_drafts_proposed, stats.mtp_drafts_accepted);
+        std::printf("  tokens=[");
+        for (size_t i = 0; i < out_toks.size(); ++i) {
+            if (i > 0) std::printf(",");
+            std::printf("%u", out_toks[i]);
+        }
+        std::printf("]\n");
+        return 0;
+    };
+
+    if (opt.verify_mtp && opt.mtp_drafts > 0) {
+        std::vector<uint32_t> base_toks, mtp_toks;
+        SpuleDecodeStats base_st{}, mtp_st{};
+        double base_ms = 0.0, mtp_ms = 0.0;
+        if (exec_cfg(0u, opt.test_fork, base_toks, base_st, base_ms) != 0) return 1;
+        if (exec_cfg(opt.mtp_drafts, false, mtp_toks, mtp_st, mtp_ms) != 0) return 1;
+        const size_t n = std::min(base_toks.size(), mtp_toks.size());
+        size_t exact_matches = 0;
+        size_t prefix_matches = 0;
+        bool in_prefix = true;
+        for (size_t i = 0; i < n; ++i) {
+            if (base_toks[i] == mtp_toks[i]) {
+                ++exact_matches;
+                if (in_prefix) ++prefix_matches;
+            } else {
+                in_prefix = false;
+            }
+        }
+        const double speedup = mtp_ms > 0.0 ? (base_ms / mtp_ms) : 0.0;
+        const double acc_rate = mtp_st.mtp_drafts_proposed > 0
+            ? (100.0 * static_cast<double>(mtp_st.mtp_drafts_accepted) /
+               static_cast<double>(mtp_st.mtp_drafts_proposed))
+            : 0.0;
+        std::printf(
+            "verify-mtp: prefix_match=%zu/%zu exact_match=%zu/%zu accept=%.1f%% speedup=%.2fx\n",
+            prefix_matches, n, exact_matches, n, acc_rate, speedup);
+        return 0;
+    }
+
+    std::vector<uint32_t> toks;
+    SpuleDecodeStats st{};
+    double dec_ms = 0.0;
+    return exec_cfg(opt.mtp_drafts, opt.test_fork, toks, st, dec_ms);
+}
+
 int main(int argc, char** argv) {
     bool do_probe = false;
     bool do_selftest = false;
     bool pack_one_moe = false;
     std::string inspect_model_dir;
+    RunModelOptions run_opt;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--probe") == 0) {
@@ -305,6 +558,26 @@ int main(int argc, char** argv) {
             pack_one_moe = true;
         } else if (std::strcmp(argv[i], "--inspect-model") == 0 && i + 1 < argc) {
             inspect_model_dir = argv[++i];
+        } else if (std::strcmp(argv[i], "--run-model") == 0 && i + 1 < argc) {
+            run_opt.model_dir = argv[++i];
+        } else if (std::strcmp(argv[i], "--prompt-tokens") == 0 && i + 1 < argc) {
+            run_opt.prompt_csv = argv[++i];
+        } else if (std::strcmp(argv[i], "--prompt-file") == 0 && i + 1 < argc) {
+            run_opt.prompt_file = argv[++i];
+        } else if (std::strcmp(argv[i], "--prefill-len") == 0 && i + 1 < argc) {
+            run_opt.prefill_len = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
+        } else if (std::strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) {
+            run_opt.max_tokens = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (std::strcmp(argv[i], "--max-context") == 0 && i + 1 < argc) {
+            run_opt.max_context = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (std::strcmp(argv[i], "--mtp") == 0 && i + 1 < argc) {
+            run_opt.mtp_drafts = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (std::strcmp(argv[i], "--kv-fp16") == 0) {
+            run_opt.kv_fp8 = false;
+        } else if (std::strcmp(argv[i], "--verify-mtp") == 0) {
+            run_opt.verify_mtp = true;
+        } else if (std::strcmp(argv[i], "--test-fork") == 0) {
+            run_opt.test_fork = true;
         } else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -315,7 +588,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (!do_probe && !do_selftest && inspect_model_dir.empty()) {
+    if (!do_probe && !do_selftest && inspect_model_dir.empty() && run_opt.model_dir.empty()) {
         do_probe = true;
     }
 
@@ -326,6 +599,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!inspect_model_dir.empty() && run_inspect_model(inspect_model_dir, pack_one_moe) != 0) {
+        return 1;
+    }
+    if (!run_opt.model_dir.empty() && run_model(run_opt) != 0) {
         return 1;
     }
     return 0;

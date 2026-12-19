@@ -83,6 +83,43 @@ void parse_quant_object(const JsonValue& q, QuantizationConfig& out) {
 
 }  // namespace
 
+bool parse_hybrid_layer_pattern(
+    const std::string& pattern,
+    std::vector<LayerSpec>& out,
+    std::string& err) {
+    out.clear();
+    if (pattern.empty()) {
+        err = "hybrid_layer_pattern is empty";
+        return false;
+    }
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        const char ch = pattern[i];
+        if (ch == 'M' || ch == '*') {
+            LayerSpec spec;
+            spec.layer_idx = static_cast<uint32_t>(out.size());
+            spec.mixer = (ch == 'M') ? MixerType::Gdp : MixerType::SparseMqa;
+            spec.ffn = FfnType::None;
+            out.push_back(spec);
+        } else if (ch == '-' || ch == 'E') {
+            if (out.empty()) {
+                err = "FFN token at position " + std::to_string(i) +
+                      " in hybrid_layer_pattern has no preceding mixer";
+                return false;
+            }
+            if (out.back().ffn != FfnType::None) {
+                err = "back-to-back FFN tokens at position " + std::to_string(i) +
+                      " in hybrid_layer_pattern";
+                return false;
+            }
+            out.back().ffn = (ch == '-') ? FfnType::Dense : FfnType::Moe;
+        } else {
+            err = std::string("unknown token '") + ch + "' in hybrid_layer_pattern";
+            return false;
+        }
+    }
+    return true;
+}
+
 bool load_hf_config(const std::string& model_dir, HfModelConfig& out, std::string& err) {
     namespace fs = std::filesystem;
     out = HfModelConfig{};
@@ -122,6 +159,11 @@ bool load_hf_config(const std::string& model_dir, HfModelConfig& out, std::strin
     out.tie_word_embeddings = get_bool_either(text, cfg, "tie_word_embeddings", false);
     out.unemb_logits_in_fp32 = get_bool_either(text, cfg, "unemb_logits_in_fp32", false);
     out.rms_norm_eps = get_f64_either(text, cfg, "rms_norm_eps", 1e-5);
+    out.squared_relu_tanh_clamp_scale =
+        get_f64_either(text, cfg, "squared_relu_tanh_clamp_scale", 16.0);
+    out.bos_token_id = get_u32_either(text, cfg, "bos_token_id", 1);
+    out.eos_token_id = get_u32_either(text, cfg, "eos_token_id", 2);
+    out.pad_token_id = get_u32_either(text, cfg, "pad_token_id", 11);
 
     out.hybrid_layer_pattern = get_str_either(text, cfg, "hybrid_layer_pattern");
     out.num_attention_heads = get_u32_either(text, cfg, "num_attention_heads", 0);
@@ -159,6 +201,7 @@ bool load_hf_config(const std::string& model_dir, HfModelConfig& out, std::strin
     if (out.conv_kernel_size == 0) {
         out.conv_kernel_size = get_u32_either(text, cfg, "conv_kernel_size", 0);
     }
+    out.gdp_decay_lower_bound = get_f64_either(text, cfg, "gdp_decay_lower_bound", 0.0);
 
     out.dsa_n_heads = get_u32_either(text, cfg, "dsa_n_heads", 0);
     out.dsa_head_dim = get_u32_either(text, cfg, "dsa_head_dim", 0);
@@ -197,6 +240,7 @@ bool load_hf_config(const std::string& model_dir, HfModelConfig& out, std::strin
     out.wide_residual_max_forget = get_f64_either(text, cfg, "wide_residual_max_forget", 0.0);
 
     out.mtp_depth = get_u32_either(text, cfg, "mtp_depth", 0);
+    out.mtp_num_hidden_layers = get_u32_either(text, cfg, "mtp_num_hidden_layers", 0);
     out.mtp_is_moe = get_bool_either(text, cfg, "mtp_is_moe", false);
     out.mtp_shortcut_moe = get_bool_either(text, cfg, "mtp_shortcut_moe", false);
     out.mtp_norm_strategy = get_str_either(text, cfg, "mtp_norm_strategy");
