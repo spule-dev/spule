@@ -1,0 +1,292 @@
+// Copyright 2026 spule-dev
+// SPDX-License-Identifier: Apache-2.0
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "loader/exl3_loader.hpp"
+#include "loader/expert_bank_packer.hpp"
+#include "loader/hf_config.hpp"
+#include "loader/safetensors_mmap.hpp"
+
+#define SPULE_CHECK(expr)                                                         \
+    do {                                                                          \
+        if (!(expr)) {                                                            \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+            return 1;                                                             \
+        }                                                                         \
+    } while (0)
+
+namespace {
+
+struct SynthTensor {
+    std::string name;
+    std::string dtype;
+    std::vector<int64_t> shape;
+    std::vector<uint8_t> bytes;
+};
+
+void write_le64(std::ostream& os, uint64_t v) {
+    uint8_t buf[8];
+    for (int i = 0; i < 8; ++i) {
+        buf[i] = static_cast<uint8_t>((v >> (8 * i)) & 0xFFu);
+    }
+    os.write(reinterpret_cast<const char*>(buf), 8);
+}
+
+void write_text_file(const std::filesystem::path& path, const std::string& content) {
+    std::ofstream os(path, std::ios::binary);
+    os.write(content.data(), static_cast<std::streamsize>(content.size()));
+}
+
+bool write_safetensors_shard(
+    const std::filesystem::path& path,
+    const std::vector<SynthTensor>& tensors) {
+    std::ostringstream hdr;
+    hdr << "{\"__metadata__\":{\"format\":\"pt\"}";
+    uint64_t offset = 0;
+    for (const auto& t : tensors) {
+        hdr << ",\"" << t.name << "\":{\"dtype\":\"" << t.dtype << "\",\"shape\":[";
+        for (size_t i = 0; i < t.shape.size(); ++i) {
+            if (i > 0) hdr << ",";
+            hdr << t.shape[i];
+        }
+        const uint64_t begin = offset;
+        const uint64_t end = offset + static_cast<uint64_t>(t.bytes.size());
+        offset = end;
+        hdr << "],\"data_offsets\":[" << begin << "," << end << "]}";
+    }
+    hdr << "}";
+    const std::string header_str = hdr.str();
+
+    std::ofstream os(path, std::ios::binary);
+    if (!os) return false;
+    write_le64(os, static_cast<uint64_t>(header_str.size()));
+    os.write(header_str.data(), static_cast<std::streamsize>(header_str.size()));
+    for (const auto& t : tensors) {
+        if (!t.bytes.empty()) {
+            os.write(reinterpret_cast<const char*>(t.bytes.data()), static_cast<std::streamsize>(t.bytes.size()));
+        }
+    }
+    return os.good();
+}
+
+std::vector<uint8_t> make_le32_bytes(uint32_t v) {
+    return {
+        static_cast<uint8_t>(v & 0xFFu),
+        static_cast<uint8_t>((v >> 8) & 0xFFu),
+        static_cast<uint8_t>((v >> 16) & 0xFFu),
+        static_cast<uint8_t>((v >> 24) & 0xFFu),
+    };
+}
+
+void add_exl3_linear(
+    std::vector<SynthTensor>& shard,
+    const std::string& prefix,
+    int64_t in_dim,
+    int64_t out_dim,
+    int64_t k_bits,
+    uint8_t suh_pattern) {
+    const int64_t i_tiles = in_dim / 16;
+    const int64_t n_tiles = out_dim / 16;
+    const int64_t k_dim = k_bits * 16;
+
+    shard.push_back({
+        prefix + ".trellis",
+        "I16",
+        {i_tiles, n_tiles, k_dim},
+        std::vector<uint8_t>(static_cast<size_t>(i_tiles * n_tiles * k_dim * 2), 0x11u),
+    });
+    shard.push_back({
+        prefix + ".suh",
+        "F16",
+        {in_dim},
+        std::vector<uint8_t>(static_cast<size_t>(in_dim * 2), suh_pattern),
+    });
+    shard.push_back({
+        prefix + ".svh",
+        "F16",
+        {out_dim},
+        std::vector<uint8_t>(static_cast<size_t>(out_dim * 2), 0x3Cu),
+    });
+    shard.push_back({
+        prefix + ".mul1",
+        "I32",
+        {},
+        make_le32_bytes(STRIX_EXL3_MARKER_MUL1),
+    });
+}
+
+}  // namespace
+
+int main() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() / "spule_m1_synthetic";
+    std::error_code ec;
+    fs::remove_all(tmp_dir, ec);
+    fs::create_directories(tmp_dir, ec);
+
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } cleanup{tmp_dir};
+
+    // Write config.json and quantization_config.json
+    write_text_file(
+        tmp_dir / "config.json",
+        R"({"model_type":"nemochonk","architectures":["NemoChonkForConditionalGeneration"],"vocab_size":16,"hidden_size":3072,"num_hidden_layers":2,"max_position_embeddings":4096,"num_routed_experts":8,"num_experts_per_tok":2})");
+    write_text_file(
+        tmp_dir / "quantization_config.json",
+        R"({"quant_method":"exl3","version":"1.7.4","bits":4.12,"head_bits":5,"codebook":"mul1","out_scales":"auto","vision_bits":6,"mtp_bits":4})");
+
+    std::vector<SynthTensor> shard1;
+    std::vector<SynthTensor> shard2;
+
+    // 2 dense EXL3 linears (K=6, K=8)
+    add_exl3_linear(shard1, "model.language_model.layers.0.mlp.w1", 128, 256, 6, 0x3C);
+    add_exl3_linear(shard1, "model.language_model.layers.0.self_attn.q_proj", 128, 128, 8, 0x3C);
+
+    // 1 quantized embedding ([16, 1164] I16 + [12, 256] F16)
+    shard1.push_back({
+        "model.language_model.embed_tokens.trellis",
+        "I16",
+        {16, 1164},
+        std::vector<uint8_t>(16u * 1164u * 2u, 0x22u),
+    });
+    shard1.push_back({
+        "model.language_model.embed_tokens.signs",
+        "F16",
+        {12, 256},
+        std::vector<uint8_t>(12u * 256u * 2u, 0x3Cu),
+    });
+
+    // 2 companion BF16 tensors
+    shard1.push_back({
+        "model.language_model.layers.0.input_layernorm.weight",
+        "BF16",
+        {3072},
+        std::vector<uint8_t>(3072u * 2u, 0x3Fu),
+    });
+    shard2.push_back({
+        "model.language_model.norm.weight",
+        "BF16",
+        {3072},
+        std::vector<uint8_t>(3072u * 2u, 0x3Fu),
+    });
+
+    // 8 routed experts x 2 projections (w1 shared suh, w2 distinct suh), split across shards
+    for (int e = 0; e < 8; ++e) {
+        const std::string p = "model.language_model.layers.1.mlp.experts." + std::to_string(e);
+        auto& dst = (e < 4) ? shard1 : shard2;
+        add_exl3_linear(dst, p + ".w1", 768, 4096, 4, 0x3Cu);
+        add_exl3_linear(dst, p + ".w2", 4096, 768, 4, static_cast<uint8_t>(0x30u + e));
+    }
+
+    SPULE_CHECK(write_safetensors_shard(tmp_dir / "model-00001-of-00002.safetensors", shard1));
+    SPULE_CHECK(write_safetensors_shard(tmp_dir / "model-00002-of-00002.safetensors", shard2));
+
+    // Write index json
+    std::ostringstream idx;
+    idx << "{\"metadata\":{},\"weight_map\":{";
+    bool first = true;
+    for (const auto& t : shard1) {
+        if (!first) idx << ",";
+        first = false;
+        idx << "\"" << t.name << "\":\"model-00001-of-00002.safetensors\"";
+    }
+    for (const auto& t : shard2) {
+        if (!first) idx << ",";
+        first = false;
+        idx << "\"" << t.name << "\":\"model-00002-of-00002.safetensors\"";
+    }
+    idx << "}}";
+    write_text_file(tmp_dir / "model.safetensors.index.json", idx.str());
+
+    // Load and validate
+    std::string err;
+    spule::loader::HfModelConfig cfg;
+    SPULE_CHECK(spule::loader::load_hf_config(tmp_dir.string(), cfg, err));
+    SPULE_CHECK(cfg.model_type == "nemochonk");
+    SPULE_CHECK(cfg.quant.present);
+    SPULE_CHECK(cfg.quant.codebook == "mul1");
+    SPULE_CHECK(cfg.quant.head_bits == 5);
+    SPULE_CHECK(cfg.num_routed_experts == 8);
+
+    spule::loader::SafetensorsArchive archive;
+    SPULE_CHECK(archive.open(tmp_dir.string(), err));
+    SPULE_CHECK(archive.shard_count() == 2);
+    const size_t expected_total = 2 * 4 + 2 + 2 + 8 * 2 * 4;
+    SPULE_CHECK(archive.tensors().size() == expected_total);
+
+    spule::loader::Exl3ModelInventory inv;
+    SPULE_CHECK(spule::loader::build_exl3_inventory(archive, inv, err));
+    SPULE_CHECK(inv.dense_linears.size() == 2);
+    SPULE_CHECK(inv.embeddings.size() == 1);
+    SPULE_CHECK(inv.expert_groups.size() == 2);
+    SPULE_CHECK(inv.companions.size() == 2);
+
+    // Check embedding metadata
+    const auto& emb = inv.embeddings[0];
+    SPULE_CHECK(emb.vocab_size == 16);
+    SPULE_CHECK(emb.groups == 12);
+    SPULE_CHECK(emb.group_size == 256);
+    SPULE_CHECK(emb.hidden_size == 3072);
+    SPULE_CHECK(emb.stride_i16 == 97);
+    SPULE_CHECK(emb.bits == 6);
+
+    // Check dense linears K values
+    bool saw_k6 = false, saw_k8 = false;
+    for (const auto& d : inv.dense_linears) {
+        SPULE_CHECK(d.codebook == STRIX_CODEBOOK_MUL1);
+        SPULE_CHECK(d.marker == STRIX_EXL3_MARKER_MUL1);
+        if (d.bits == 6) saw_k6 = true;
+        if (d.bits == 8) saw_k8 = true;
+    }
+    SPULE_CHECK(saw_k6 && saw_k8);
+
+    // Check expert bank layout and shared_suh detection
+    bool saw_w1 = false, saw_w2 = false;
+    for (const auto& g : inv.expert_groups) {
+        spule::loader::ExpertBankLayout layout;
+        SPULE_CHECK(spule::loader::compute_expert_bank_layout(g, layout, err));
+        SPULE_CHECK(layout.num_experts == 8);
+        SPULE_CHECK(layout.uniform_bits);
+        SPULE_CHECK(layout.min_bits == 4 && layout.max_bits == 4);
+        for (const auto& desc : layout.descriptors) {
+            SPULE_CHECK((desc.trellis_byte_offset % 256u) == 0u);
+        }
+        if (g.proj_name == "w1") {
+            SPULE_CHECK(layout.input_dim == 768 && layout.output_dim == 4096);
+            SPULE_CHECK(layout.shared_suh);
+            saw_w1 = true;
+        } else if (g.proj_name == "w2") {
+            SPULE_CHECK(layout.input_dim == 4096 && layout.output_dim == 768);
+            SPULE_CHECK(!layout.shared_suh);
+            saw_w2 = true;
+        }
+    }
+    SPULE_CHECK(saw_w1 && saw_w2);
+
+    // Verify embedded quantization_config in config.json skips quantization_config.json
+    write_text_file(
+        tmp_dir / "config.json",
+        R"({"model_type":"nemochonk","vocab_size":16,"hidden_size":3072,"hybrid_layer_pattern":"M-ME","quantization_config":{"quant_method":"exl3","bits":4.12,"codebook":"mul1","head_bits":5}})");
+    write_text_file(tmp_dir / "quantization_config.json", "{ invalid json that must be skipped");
+    spule::loader::HfModelConfig cfg2;
+    SPULE_CHECK(spule::loader::load_hf_config(tmp_dir.string(), cfg2, err));
+    SPULE_CHECK(cfg2.quant.present);
+    SPULE_CHECK(cfg2.quant.codebook == "mul1");
+    SPULE_CHECK(cfg2.num_hidden_layers == 2);
+
+    std::printf("test_loader_synthetic: PASS\n");
+    return 0;
+}

@@ -1,0 +1,76 @@
+// Copyright 2026 spule-dev
+// SPDX-License-Identifier: Apache-2.0
+
+#ifndef SPULE_LOADER_EXL3_LOADER_HPP
+#define SPULE_LOADER_EXL3_LOADER_HPP
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include <hip/hip_runtime.h>
+
+#include "loader/safetensors_mmap.hpp"
+#include "strix_trellis.h"
+
+namespace spule::loader {
+
+struct Exl3LinearSpec {
+    std::string prefix;
+    uint32_t input_dim = 0;   // I (columns)
+    uint32_t output_dim = 0;  // N (rows)
+    uint16_t bits = 0;        // K (1..8)
+    strix_codebook codebook = STRIX_CODEBOOK_3INST;
+    uint32_t marker = STRIX_EXL3_MARKER_3INST;
+    const TensorView* trellis = nullptr;
+    const TensorView* suh = nullptr;
+    const TensorView* svh = nullptr;
+    const TensorView* bias = nullptr;  // optional
+};
+
+struct Exl3ExpertGroupSpec {
+    std::string layer_prefix;
+    std::string proj_name;
+    uint32_t num_experts = 0;
+    std::vector<Exl3LinearSpec> experts;  // indexed by expert_id [0..num_experts-1]
+};
+
+struct Exl3EmbedSpec {
+    std::string prefix;
+    uint32_t vocab_size = 0;
+    uint32_t hidden_size = 0;
+    uint32_t groups = 0;
+    uint32_t group_size = 0;
+    uint32_t stride_i16 = 0;
+    uint32_t bits = 0;
+    const TensorView* trellis = nullptr;
+    const TensorView* signs = nullptr;
+};
+
+struct CompanionTensorSpec {
+    const TensorView* tensor = nullptr;
+};
+
+struct Exl3ModelInventory {
+    size_t total_tensors = 0;
+    std::vector<Exl3LinearSpec> dense_linears;
+    std::vector<Exl3ExpertGroupSpec> expert_groups;
+    std::vector<Exl3EmbedSpec> embeddings;
+    std::vector<CompanionTensorSpec> companions;
+};
+
+bool build_exl3_inventory(
+    const SafetensorsArchive& archive,
+    Exl3ModelInventory& out,
+    std::string& err);
+
+bool prepare_dense_exl3_linear(
+    strix_context ctx,
+    const Exl3LinearSpec& spec,
+    hipStream_t stream,
+    strix_weights* out,
+    std::string& err);
+
+}  // namespace spule::loader
+
+#endif  // SPULE_LOADER_EXL3_LOADER_HPP

@@ -72,10 +72,56 @@ message(STATUS "spule ROCm lib dir: ${SPULE_ROCM_LIB_DIR}")
 message(STATUS "spule hipblas found: ${hipblas_FOUND}, hipblaslt found: ${hipblaslt_FOUND}")
 message(STATUS "spule RDMA (libibverbs): ${SPULE_HAVE_RDMA} (${_spule_ibverbs_library})")
 
+# Cherry-picked Apache-2.0 strix-trellis core runtime (compiled with -ffp-contract=off).
+add_library(spule_trellis_obj OBJECT
+  core/kernels/trellis/src/api.hip
+  core/kernels/trellis/src/backend.hip
+  core/kernels/trellis/src/gemm.hip
+  core/kernels/trellis/src/wmma_tiled.hip
+  core/kernels/trellis/src/gemv.hip
+  core/kernels/trellis/src/gemv_lds.hip
+  core/kernels/trellis/src/gemv_k2.hip
+  core/kernels/trellis/src/gemv_fused.hip
+  core/kernels/trellis/src/gemv_output_direct.hip
+  core/kernels/trellis/src/gemv_grouped_direct.hip
+  core/kernels/trellis/src/gemv_k2_multirow.hip
+  core/kernels/trellis/src/wmma_packed.hip
+  core/kernels/trellis/src/gemv_fused_both.hip
+)
+target_include_directories(spule_trellis_obj
+  PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/src"
+)
+target_compile_definitions(spule_trellis_obj
+  PRIVATE
+    STRIX_TRELLIS_DIRECT_DUAL_ISSUE=1
+    STRIX_TRELLIS_GROUP_K5_PIPELINE=1
+    STRIX_TRELLIS_GROUP_K5_OWNER=1
+    STRIX_TRELLIS_DIRECT_PREFETCH=1
+    STRIX_TRELLIS_PLAN_FUSED_COMPLETION=1
+)
+target_compile_options(spule_trellis_obj
+  PRIVATE
+    -O3 -ffp-contract=off -Wno-unused-command-line-argument
+)
+target_link_libraries(spule_trellis_obj
+  PRIVATE
+    hip::host
+)
+
 add_library(spule_core STATIC
+  $<TARGET_OBJECTS:spule_trellis_obj>
   core/dist/noop_comm.cpp
   core/engine/hip_probe.hip
   core/engine/spule_api.cpp
+  core/kernels/exl3_embed.hip
+  core/kernels/exl3_moe.hip
+  core/loader/json_lite.cpp
+  core/loader/safetensors_mmap.cpp
+  core/loader/hf_config.cpp
+  core/loader/exl3_loader.cpp
+  core/loader/expert_bank_packer.cpp
 )
 add_library(spule::core ALIAS spule_core)
 
@@ -88,6 +134,8 @@ target_include_directories(spule_core
     "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
   PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/core"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/src"
 )
 
 target_compile_definitions(spule_core
@@ -98,7 +146,7 @@ target_compile_definitions(spule_core
 target_compile_options(spule_core
   PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>
-    $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-command-line-argument>
+    $<$<COMPILE_LANGUAGE:HIP>:-O3 -ffp-contract=off -Wno-unused-command-line-argument>
 )
 
 target_link_libraries(spule_core
@@ -113,6 +161,11 @@ endif()
 
 if(SPULE_BUILD_BENCH)
   add_executable(spule_core_bench core/bench/main.cpp)
+  target_include_directories(spule_core_bench
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/core"
+      "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/include"
+  )
   target_link_libraries(spule_core_bench PRIVATE spule_core)
   target_compile_options(spule_core_bench PRIVATE -Wall -Wextra -Wpedantic)
   set_target_properties(spule_core_bench PROPERTIES
@@ -129,6 +182,45 @@ if(SPULE_BUILD_TESTS)
     BUILD_RPATH "${SPULE_ROCM_LIB_DIR}"
   )
   add_test(NAME abi_contract COMMAND spule_test_abi_contract)
+
+  add_executable(spule_test_loader_synthetic tests/cpu/test_loader_synthetic.cpp)
+  target_include_directories(spule_test_loader_synthetic
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/core"
+      "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/include"
+  )
+  target_link_libraries(spule_test_loader_synthetic PRIVATE spule_core)
+  target_compile_options(spule_test_loader_synthetic PRIVATE -Wall -Wextra -Wpedantic)
+  set_target_properties(spule_test_loader_synthetic PROPERTIES
+    BUILD_RPATH "${SPULE_ROCM_LIB_DIR}"
+  )
+  add_test(NAME loader_synthetic COMMAND spule_test_loader_synthetic)
+
+  add_executable(spule_test_trellis_parity tests/gpu/test_trellis_parity.hip)
+  target_include_directories(spule_test_trellis_parity
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/core"
+      "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/include"
+      "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/src"
+  )
+  target_link_libraries(spule_test_trellis_parity PRIVATE spule_core)
+  target_compile_options(spule_test_trellis_parity PRIVATE -O3 -ffp-contract=off -Wno-unused-command-line-argument)
+  set_target_properties(spule_test_trellis_parity PROPERTIES
+    BUILD_RPATH "${SPULE_ROCM_LIB_DIR}"
+  )
+
+  add_executable(spule_test_embed_moe_parity tests/gpu/test_embed_moe_parity.hip)
+  target_include_directories(spule_test_embed_moe_parity
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/core"
+      "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/include"
+      "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/src"
+  )
+  target_link_libraries(spule_test_embed_moe_parity PRIVATE spule_core)
+  target_compile_options(spule_test_embed_moe_parity PRIVATE -O3 -ffp-contract=off -Wno-unused-command-line-argument)
+  set_target_properties(spule_test_embed_moe_parity PROPERTIES
+    BUILD_RPATH "${SPULE_ROCM_LIB_DIR}"
+  )
 endif()
 
 # Emit link metadata consumed by app/crates/spule-ffi/build.rs.

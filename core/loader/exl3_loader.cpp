@@ -1,0 +1,414 @@
+// Copyright 2026 spule-dev
+// SPDX-License-Identifier: Apache-2.0
+
+#include "loader/exl3_loader.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <unordered_map>
+
+namespace spule::loader {
+
+namespace {
+
+constexpr std::string_view kSuffixTrellis = ".trellis";
+constexpr std::string_view kSuffixSuh = ".suh";
+constexpr std::string_view kSuffixSvh = ".svh";
+constexpr std::string_view kSuffixMul1 = ".mul1";
+constexpr std::string_view kSuffixMcg = ".mcg";
+constexpr std::string_view kSuffixSigns = ".signs";
+constexpr std::string_view kSuffixBias = ".bias";
+
+bool ends_with(std::string_view s, std::string_view suffix) noexcept {
+    return s.size() >= suffix.size() &&
+           s.substr(s.size() - suffix.size()) == suffix;
+}
+
+bool is_reserved_exl3_suffix(std::string_view name) noexcept {
+    return ends_with(name, kSuffixTrellis) || ends_with(name, kSuffixSuh) ||
+           ends_with(name, kSuffixSvh) || ends_with(name, kSuffixMul1) ||
+           ends_with(name, kSuffixMcg) || ends_with(name, kSuffixSigns);
+}
+
+uint32_t read_le32(const uint8_t* p) noexcept {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+float fp16_to_f32(uint16_t bits) noexcept {
+    const uint32_t sign = (static_cast<uint32_t>(bits) >> 15) & 1u;
+    const uint32_t exp = (static_cast<uint32_t>(bits) >> 10) & 0x1Fu;
+    const uint32_t frac = static_cast<uint32_t>(bits) & 0x3FFu;
+    float val = 0.0f;
+    if (exp == 0) {
+        val = std::ldexp(static_cast<float>(frac), -24);
+    } else if (exp == 31) {
+        val = frac ? std::numeric_limits<float>::quiet_NaN()
+                   : std::numeric_limits<float>::infinity();
+    } else {
+        val = std::ldexp(1.0f + static_cast<float>(frac) / 1024.0f, static_cast<int>(exp) - 15);
+    }
+    return sign ? -val : val;
+}
+
+float bf16_to_f32(uint16_t bits) noexcept {
+    const uint32_t u = static_cast<uint32_t>(bits) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+// Parses "<layer_prefix>.experts.<digits>.<proj_name>"
+bool parse_expert_prefix(
+    std::string_view prefix,
+    std::string& layer_prefix,
+    uint32_t& expert_id,
+    std::string& proj_name) {
+    constexpr std::string_view kMarker = ".experts.";
+    const size_t pos = prefix.rfind(kMarker);
+    if (pos == std::string_view::npos) {
+        return false;
+    }
+    const std::string_view after = prefix.substr(pos + kMarker.size());
+    const size_t dot = after.find('.');
+    if (dot == std::string_view::npos || dot == 0 || dot + 1 >= after.size()) {
+        return false;
+    }
+    const std::string_view id_str = after.substr(0, dot);
+    uint64_t id = 0;
+    for (char c : id_str) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        id = id * 10u + static_cast<uint64_t>(c - '0');
+        if (id > 65535u) {
+            return false;
+        }
+    }
+    layer_prefix = std::string(prefix.substr(0, pos));
+    expert_id = static_cast<uint32_t>(id);
+    proj_name = std::string(after.substr(dot + 1));
+    return true;
+}
+
+bool decode_linear_spec(
+    const SafetensorsArchive& archive,
+    const std::unordered_map<std::string_view, size_t>& name_to_idx,
+    std::vector<uint8_t>& consumed,
+    std::string_view prefix,
+    const TensorView& trellis,
+    const TensorView& suh,
+    const TensorView& svh,
+    Exl3LinearSpec& spec,
+    std::string& err) {
+    if (trellis.dtype != DType::I16 && trellis.dtype != DType::U16) {
+        err = "EXL3 trellis must be I16/U16: " + trellis.name;
+        return false;
+    }
+    if (trellis.shape.size() != 3 || trellis.shape[0] <= 0 || trellis.shape[1] <= 0 ||
+        trellis.shape[2] <= 0 || (trellis.shape[2] % 16) != 0) {
+        err = "EXL3 trellis has invalid shape: " + trellis.name;
+        return false;
+    }
+
+    const uint64_t input_dim = static_cast<uint64_t>(trellis.shape[0]) * 16u;
+    const uint64_t output_dim = static_cast<uint64_t>(trellis.shape[1]) * 16u;
+    const uint64_t bits = static_cast<uint64_t>(trellis.shape[2]) / 16u;
+
+    if (bits < 1 || bits > 8) {
+        err = "EXL3 trellis bits out of supported range [1..8]: " + trellis.name +
+              " (K=" + std::to_string(bits) + ")";
+        return false;
+    }
+    if ((input_dim % 128u) != 0 || (output_dim % 128u) != 0) {
+        err = "EXL3 linear dimensions must be multiples of 128: " + std::string(prefix);
+        return false;
+    }
+    if (suh.dtype != DType::F16 || suh.shape.size() != 1 ||
+        static_cast<uint64_t>(suh.shape[0]) != input_dim) {
+        err = "EXL3 suh dtype/shape mismatch: " + suh.name;
+        return false;
+    }
+    if (svh.dtype != DType::F16 || svh.shape.size() != 1 ||
+        static_cast<uint64_t>(svh.shape[0]) != output_dim) {
+        err = "EXL3 svh dtype/shape mismatch: " + svh.name;
+        return false;
+    }
+
+    spec = Exl3LinearSpec{};
+    spec.prefix = std::string(prefix);
+    spec.input_dim = static_cast<uint32_t>(input_dim);
+    spec.output_dim = static_cast<uint32_t>(output_dim);
+    spec.bits = static_cast<uint16_t>(bits);
+    spec.trellis = &trellis;
+    spec.suh = &suh;
+    spec.svh = &svh;
+
+    const std::string mul1_name = std::string(prefix) + std::string(kSuffixMul1);
+    const std::string mcg_name = std::string(prefix) + std::string(kSuffixMcg);
+    const std::string bias_name = std::string(prefix) + std::string(kSuffixBias);
+
+    const bool has_mul1 = (name_to_idx.find(mul1_name) != name_to_idx.end());
+    const bool has_mcg = (name_to_idx.find(mcg_name) != name_to_idx.end());
+    if (has_mul1 && has_mcg) {
+        err = "EXL3 linear has both .mul1 and .mcg markers: " + std::string(prefix);
+        return false;
+    }
+
+    if (has_mul1) {
+        const size_t idx = name_to_idx.at(mul1_name);
+        const TensorView& tv = archive.tensors()[idx];
+        if ((tv.dtype != DType::I32 && tv.dtype != DType::U32) || tv.nbytes != 4) {
+            err = "EXL3 .mul1 marker must be scalar I32/U32: " + tv.name;
+            return false;
+        }
+        const uint32_t marker = read_le32(tv.data);
+        if (marker != STRIX_EXL3_MARKER_MUL1) {
+            err = "EXL3 .mul1 marker value mismatch: " + tv.name;
+            return false;
+        }
+        spec.codebook = STRIX_CODEBOOK_MUL1;
+        spec.marker = STRIX_EXL3_MARKER_MUL1;
+        consumed[idx] = 1;
+    } else if (has_mcg) {
+        const size_t idx = name_to_idx.at(mcg_name);
+        const TensorView& tv = archive.tensors()[idx];
+        if ((tv.dtype != DType::I32 && tv.dtype != DType::U32) || tv.nbytes != 4) {
+            err = "EXL3 .mcg marker must be scalar I32/U32: " + tv.name;
+            return false;
+        }
+        const uint32_t marker = read_le32(tv.data);
+        if (marker != STRIX_EXL3_MARKER_MCG) {
+            err = "EXL3 .mcg marker value mismatch: " + tv.name;
+            return false;
+        }
+        spec.codebook = STRIX_CODEBOOK_MCG;
+        spec.marker = STRIX_EXL3_MARKER_MCG;
+        consumed[idx] = 1;
+    } else {
+        spec.codebook = STRIX_CODEBOOK_3INST;
+        spec.marker = STRIX_EXL3_MARKER_3INST;
+    }
+
+    if (auto it = name_to_idx.find(bias_name); it != name_to_idx.end()) {
+        const TensorView& bv = archive.tensors()[it->second];
+        if (bv.shape.size() != 1 || static_cast<uint64_t>(bv.shape[0]) != output_dim) {
+            err = "EXL3 bias shape mismatch: " + bv.name;
+            return false;
+        }
+        if (bv.dtype != DType::F32 && bv.dtype != DType::F16 && bv.dtype != DType::BF16) {
+            err = "EXL3 bias dtype unsupported: " + bv.name;
+            return false;
+        }
+        spec.bias = &bv;
+        consumed[it->second] = 1;
+    }
+
+    return true;
+}
+
+}  // namespace
+
+bool build_exl3_inventory(
+    const SafetensorsArchive& archive,
+    Exl3ModelInventory& out,
+    std::string& err) {
+    out = Exl3ModelInventory{};
+    const auto& tensors = archive.tensors();
+    out.total_tensors = tensors.size();
+
+    std::unordered_map<std::string_view, size_t> name_to_idx;
+    name_to_idx.reserve(tensors.size());
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        name_to_idx.emplace(tensors[i].name, i);
+    }
+
+    std::vector<uint8_t> consumed(tensors.size(), 0);
+    std::map<std::pair<std::string, std::string>, std::vector<std::pair<uint32_t, Exl3LinearSpec>>>
+        grouped_experts;
+
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        const TensorView& tv = tensors[i];
+        if (!ends_with(tv.name, kSuffixTrellis)) {
+            continue;
+        }
+        const std::string_view prefix(tv.name.data(), tv.name.size() - kSuffixTrellis.size());
+        const std::string suh_name = std::string(prefix) + std::string(kSuffixSuh);
+        const std::string svh_name = std::string(prefix) + std::string(kSuffixSvh);
+        const std::string signs_name = std::string(prefix) + std::string(kSuffixSigns);
+
+        auto it_suh = name_to_idx.find(suh_name);
+        auto it_svh = name_to_idx.find(svh_name);
+        auto it_signs = name_to_idx.find(signs_name);
+
+        if (it_suh != name_to_idx.end() && it_svh != name_to_idx.end()) {
+            Exl3LinearSpec spec;
+            if (!decode_linear_spec(
+                    archive,
+                    name_to_idx,
+                    consumed,
+                    prefix,
+                    tv,
+                    tensors[it_suh->second],
+                    tensors[it_svh->second],
+                    spec,
+                    err)) {
+                return false;
+            }
+            consumed[i] = 1;
+            consumed[it_suh->second] = 1;
+            consumed[it_svh->second] = 1;
+
+            std::string layer_prefix;
+            uint32_t expert_id = 0;
+            std::string proj_name;
+            if (parse_expert_prefix(prefix, layer_prefix, expert_id, proj_name)) {
+                grouped_experts[{std::move(layer_prefix), std::move(proj_name)}].emplace_back(
+                    expert_id, std::move(spec));
+            } else {
+                out.dense_linears.push_back(std::move(spec));
+            }
+        } else if (it_signs != name_to_idx.end()) {
+            const TensorView& sv = tensors[it_signs->second];
+            if ((tv.dtype != DType::I16 && tv.dtype != DType::U16) || tv.shape.size() != 2 ||
+                tv.shape[0] <= 0 || tv.shape[1] <= 0) {
+                err = "quantized embedding trellis invalid: " + tv.name;
+                return false;
+            }
+            if ((sv.dtype != DType::F16 && sv.dtype != DType::BF16) || sv.shape.size() != 2 ||
+                sv.shape[0] <= 0 || sv.shape[1] <= 0) {
+                err = "quantized embedding signs invalid: " + sv.name;
+                return false;
+            }
+            const int64_t groups = sv.shape[0];
+            const int64_t group_size = sv.shape[1];
+            if ((tv.shape[1] % groups) != 0) {
+                err = "quantized embedding trellis width not divisible by signs groups: " + tv.name;
+                return false;
+            }
+            const int64_t stride_i16 = tv.shape[1] / groups;
+            uint32_t bits = 0;
+            if (stride_i16 > 1 && ((stride_i16 - 1) * 16) % group_size == 0) {
+                bits = static_cast<uint32_t>(((stride_i16 - 1) * 16) / group_size);
+            }
+
+            Exl3EmbedSpec es;
+            es.prefix = std::string(prefix);
+            es.vocab_size = static_cast<uint32_t>(tv.shape[0]);
+            es.groups = static_cast<uint32_t>(groups);
+            es.group_size = static_cast<uint32_t>(group_size);
+            es.hidden_size = static_cast<uint32_t>(groups * group_size);
+            es.stride_i16 = static_cast<uint32_t>(stride_i16);
+            es.bits = bits;
+            es.trellis = &tv;
+            es.signs = &sv;
+            out.embeddings.push_back(std::move(es));
+
+            consumed[i] = 1;
+            consumed[it_signs->second] = 1;
+        } else {
+            err = "orphaned EXL3 trellis tensor (missing suh/svh or signs): " + tv.name;
+            return false;
+        }
+    }
+
+    // Finalize expert groups in dense [0..num_experts-1] order.
+    out.expert_groups.reserve(grouped_experts.size());
+    for (auto& [key, entries] : grouped_experts) {
+        std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+            return a.first < b.first;
+        });
+        Exl3ExpertGroupSpec group;
+        group.layer_prefix = key.first;
+        group.proj_name = key.second;
+        group.num_experts = static_cast<uint32_t>(entries.size());
+        group.experts.reserve(entries.size());
+        for (size_t idx = 0; idx < entries.size(); ++idx) {
+            if (entries[idx].first != idx) {
+                err = "non-contiguous expert IDs in " + group.layer_prefix + ".experts.*." +
+                      group.proj_name + " (expected " + std::to_string(idx) + ", got " +
+                      std::to_string(entries[idx].first) + ")";
+                return false;
+            }
+            group.experts.push_back(std::move(entries[idx].second));
+        }
+        out.expert_groups.push_back(std::move(group));
+    }
+
+    // Collect companion tensors and fail on any orphaned EXL3 metadata suffixes.
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        if (consumed[i]) {
+            continue;
+        }
+        if (is_reserved_exl3_suffix(tensors[i].name)) {
+            err = "orphaned EXL3 auxiliary tensor: " + tensors[i].name;
+            return false;
+        }
+        out.companions.push_back(CompanionTensorSpec{&tensors[i]});
+    }
+
+    return true;
+}
+
+bool prepare_dense_exl3_linear(
+    strix_context ctx,
+    const Exl3LinearSpec& spec,
+    hipStream_t stream,
+    strix_weights* out,
+    std::string& err) {
+    if (!ctx || !out || !spec.trellis || !spec.suh || !spec.svh) {
+        err = "invalid arguments to prepare_dense_exl3_linear";
+        return false;
+    }
+
+    std::vector<float> bias_f32;
+    strix_host_region bias_region{};
+    if (spec.bias != nullptr) {
+        if (spec.bias->dtype == DType::F32) {
+            bias_region.data = spec.bias->data;
+            bias_region.bytes = static_cast<uint64_t>(spec.bias->nbytes);
+        } else {
+            const size_t n = spec.output_dim;
+            bias_f32.resize(n);
+            const auto* src16 = reinterpret_cast<const uint16_t*>(spec.bias->data);
+            for (size_t i = 0; i < n; ++i) {
+                bias_f32[i] = (spec.bias->dtype == DType::F16) ? fp16_to_f32(src16[i])
+                                                               : bf16_to_f32(src16[i]);
+            }
+            bias_region.data = bias_f32.data();
+            bias_region.bytes = static_cast<uint64_t>(bias_f32.size() * sizeof(float));
+        }
+    }
+
+    strix_exl3_parts_desc desc{};
+    desc.struct_size = sizeof(desc);
+    desc.abi_version = STRIX_TRELLIS_ABI_VERSION;
+    desc.transport_version = STRIX_TRELLIS_TRANSPORT_VERSION;
+    desc.bits_x2 = static_cast<uint32_t>(spec.bits) * 2u;
+    desc.rows = spec.output_dim;
+    desc.columns = spec.input_dim;
+    desc.codebook = spec.codebook;
+    desc.marker = spec.marker;
+    desc.trellis = {spec.trellis->data, static_cast<uint64_t>(spec.trellis->nbytes)};
+    desc.suh = {spec.suh->data, static_cast<uint64_t>(spec.suh->nbytes)};
+    desc.svh = {spec.svh->data, static_cast<uint64_t>(spec.svh->nbytes)};
+    desc.bias = bias_region;
+
+    strix_stream st{};
+    st.struct_size = sizeof(st);
+    st.abi_version = STRIX_TRELLIS_ABI_VERSION;
+    st.hip_stream = static_cast<void*>(stream);
+
+    const strix_status rc = strix_weights_prepare_parts(ctx, &desc, &st, out);
+    if (rc != STRIX_SUCCESS) {
+        err = "strix_weights_prepare_parts failed for " + spec.prefix + ": " +
+              strix_status_string(rc);
+        return false;
+    }
+    return true;
+}
+
+}  // namespace spule::loader
