@@ -1,6 +1,8 @@
 // Independent optional original-F32 input fusion; no backend policy changes.
+// Modified by spule-dev (2026): added SaddrLane 2-phase prefetch and scalarized tile_n for K=2..8 mul1.
 #include "gemv_fused.hpp"
 #include "hadamard.hpp"
+#include "packed_decoder.hpp"
 #include "trellis_optimized.hpp"
 namespace strix_trellis {
 using FusedPair = _Float16 __attribute__((ext_vector_type(2)));
@@ -42,35 +44,66 @@ __global__ void fused_input_kernel(const uint32_t* __restrict__ packed,
         }
     }
     __syncthreads(); // All four waves, including empty H chunks.
-    const int tile_n=blockIdx.x*4+wave;
-    const int begin=beginH*8,end=endH*8,rows=1;
-    float sums[1][2]={};
-    for(int k=begin;k<end;++k) {
-        optimized::AlignedLane<Bits,true> tile(packed+(size_t(k)*(output/16)+tile_n)*Bits*8);
-        // Each activation pair is shared by the low and high output columns.
-        FusedPair activations[1][2];
-        #pragma unroll
-        for(int r=0;r<1;++r) if(r<rows) {
-            int channel=k*16+2*(lane&3);
-            __builtin_memcpy(&activations[r][0],cache+channel-begin*16,sizeof(FusedPair));
-            __builtin_memcpy(&activations[r][1],cache+channel-begin*16+8,sizeof(FusedPair));
+    const int tile_n = (Mul1 && Bits >= 2)
+        ? __builtin_amdgcn_readfirstlane(int(blockIdx.x) * 4 + wave)
+        : (blockIdx.x * 4 + wave);
+    const int begin = beginH * 8, end = endH * 8, rows = 1;
+    float sums[1][2] = {};
+    if constexpr (Mul1 && Bits >= 2) {
+        if (begin < end) {
+            const size_t n_tiles = size_t(output / 16);
+            const size_t tile_stride = n_tiles * (Bits * 8);
+            const uint32_t* row = packed + (size_t(begin) * n_tiles + tile_n) * (Bits * 8);
+            using Reader = packed_decode::SaddrLane<Bits>;
+            auto next = Reader::issue(row);
+            for (int k = begin; k < end; ++k, row += tile_stride) {
+                const Reader tile(next);
+                if (k + 1 < end) next = Reader::issue(row + tile_stride);
+                __builtin_amdgcn_sched_barrier(0);
+                FusedPair activations[1][2];
+                int channel = k * 16 + 2 * (lane & 3);
+                __builtin_memcpy(&activations[0][0], cache + channel - begin * 16, sizeof(FusedPair));
+                __builtin_memcpy(&activations[0][1], cache + channel - begin * 16 + 8, sizeof(FusedPair));
+                #pragma unroll
+                for (int pair = 0; pair < 4; ++pair) {
+                    uint32_t a, b;
+                    if (pair == 0) { a = tile.template state<0>(); b = tile.template state<1>(); }
+                    else if (pair == 1) { a = tile.template state<2>(); b = tile.template state<3>(); }
+                    else if (pair == 2) { a = tile.template state<4>(); b = tile.template state<5>(); }
+                    else { a = tile.template state<6>(); b = tile.template state<7>(); }
+                    FusedPair w = __builtin_bit_cast(FusedPair, packed_decode::mul1_half2(a, b));
+                    sums[0][pair / 2] = __builtin_amdgcn_fdot2(w, activations[0][pair & 1], sums[0][pair / 2], false);
+                }
+            }
         }
-        #pragma unroll
-        for(int pair=0;pair<4;++pair) {
-            uint32_t a,b;
-            // Explicit instantiations keep bit offsets compile-time constants.
-            if(pair==0) {a=tile.template state<0>();b=tile.template state<1>();}
-            else if(pair==1) {a=tile.template state<2>();b=tile.template state<3>();}
-            else if(pair==2) {a=tile.template state<4>();b=tile.template state<5>();}
-            else {a=tile.template state<6>();b=tile.template state<7>();}
-            FusedPair w;
-            if constexpr(Mul1) {
-                __half2 decoded=optimized::mul1_half2(a,b);
-                w=__builtin_bit_cast(FusedPair,decoded);
-            } else {w[0]=_Float16(codebook_value(a,codebook));w[1]=_Float16(codebook_value(b,codebook));}
+    } else {
+        for(int k=begin;k<end;++k) {
+            optimized::AlignedLane<Bits,true> tile(packed+(size_t(k)*(output/16)+tile_n)*Bits*8);
+            // Each activation pair is shared by the low and high output columns.
+            FusedPair activations[1][2];
             #pragma unroll
-            for(int r=0;r<1;++r) if(r<rows)
-                sums[r][pair/2]=__builtin_amdgcn_fdot2(w,activations[r][pair&1],sums[r][pair/2],false);
+            for(int r=0;r<1;++r) if(r<rows) {
+                int channel=k*16+2*(lane&3);
+                __builtin_memcpy(&activations[r][0],cache+channel-begin*16,sizeof(FusedPair));
+                __builtin_memcpy(&activations[r][1],cache+channel-begin*16+8,sizeof(FusedPair));
+            }
+            #pragma unroll
+            for(int pair=0;pair<4;++pair) {
+                uint32_t a,b;
+                // Explicit instantiations keep bit offsets compile-time constants.
+                if(pair==0) {a=tile.template state<0>();b=tile.template state<1>();}
+                else if(pair==1) {a=tile.template state<2>();b=tile.template state<3>();}
+                else if(pair==2) {a=tile.template state<4>();b=tile.template state<5>();}
+                else {a=tile.template state<6>();b=tile.template state<7>();}
+                FusedPair w;
+                if constexpr(Mul1) {
+                    __half2 decoded=optimized::mul1_half2(a,b);
+                    w=__builtin_bit_cast(FusedPair,decoded);
+                } else {w[0]=_Float16(codebook_value(a,codebook));w[1]=_Float16(codebook_value(b,codebook));}
+                #pragma unroll
+                for(int r=0;r<1;++r) if(r<rows)
+                    sums[r][pair/2]=__builtin_amdgcn_fdot2(w,activations[r][pair&1],sums[r][pair/2],false);
+            }
         }
     }
     #pragma unroll

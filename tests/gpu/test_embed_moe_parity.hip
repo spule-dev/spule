@@ -827,6 +827,15 @@ int main(int argc, char** argv) {
         "synth_moe_uniform_k4_t6", 256, 512, 8, std::vector<int>(8, 4), 4, 6, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
         "synth_moe_mixed_bits_t70", 128, 256, 4, {3, 4, 5, 6}, 2, 70, 16.0f, 3.16f, stream);
+    // M3.5 regression tests: Path A/B1 shared_suh + Split-K w2, low-avg B1, and BM=128 WMMA
+    all_ok &= test_synth_moe(
+        "synth_moe_shared_suh_k4_t1", 768, 4096, 16, std::vector<int>(16, 4), 10, 1, 16.0f, 3.16f, stream, true);
+    all_ok &= test_synth_moe(
+        "synth_moe_shared_suh_k4_t4", 768, 4096, 16, std::vector<int>(16, 4), 10, 4, 16.0f, 3.16f, stream, true);
+    all_ok &= test_synth_moe(
+        "synth_moe_b1_low_avg_t20", 256, 512, 128, std::vector<int>(128, 4), 4, 20, 16.0f, 3.16f, stream);
+    all_ok &= test_synth_moe(
+        "synth_moe_wmma_bm128_t160", 256, 512, 8, std::vector<int>(8, 4), 4, 160, 16.0f, 3.16f, stream);
 
     if (!real_model_dir.empty()) {
         all_ok &= test_real_model(real_model_dir, stream);

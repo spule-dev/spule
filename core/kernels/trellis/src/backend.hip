@@ -1,3 +1,4 @@
+// Modified by spule-dev (2026): widened rows==1 fused_input completion eligibility to NemoChonk shapes.
 #include "backend.hpp"
 #include "gemv_fused_both.hpp"
 #include "fused_both_policy.hpp"
@@ -59,12 +60,18 @@ size_t linear_workspace_bytes(const DeviceWeights& w,int rows) {
     return input_bytes+partial_bytes;
 }
 
-// Only measured dense mul1 geometries select the original-input R1 fusion.
+// Eligible dense mul1 geometries for fused_both (output >= 4608 avoids 1024-thread tail cliff on 20 WGPs)
+// and 128-thread fused_input completion (512 <= output < 4608).
+static bool fused_both_eligible(const DeviceWeights& w) {
+    return w.fused_both_capable && w.codebook==2 && w.bits>=2 && w.bits<=8 &&
+        w.input>=1024 && w.input<=8192 && (w.input%128)==0 &&
+        w.output>=4608 && w.output<=16384 && (w.output%128)==0;
+}
 static bool measured_fusion(const DeviceWeights& w) {
-    return (w.bits==6 && w.input==5120 && w.output==1280) ||
-        (w.bits==5 && ((w.input==4096 && w.output==1024) ||
-          (w.input==8192 && w.output==5120) || (w.input==5120 && w.output==2304) ||
-          (w.input==2304 && w.output==5120)));
+    if(w.codebook!=2 || w.bits<2 || w.bits>8) return false;
+    if(w.input<512 || w.input>8192 || (w.input%128)!=0) return false;
+    if(w.output<512 || w.output>16384 || (w.output%128)!=0) return false;
+    return (w.input/128) >= linear_split_count(w,1);
 }
 #ifdef STRIX_TRELLIS_PLAN_FUSED_COMPLETION
 static bool fused_input_r1(const DeviceWeights& w,int rows,bool prefer_wmma,const float* input,float* output) {
@@ -76,10 +83,9 @@ static bool fused_input_r1(const DeviceWeights& w,int rows,bool prefer_wmma,cons
 #endif
 size_t linear_completion_counters(const DeviceWeights& w,int rows,bool prefer_wmma) {
 #ifdef STRIX_TRELLIS_PLAN_FUSED_COMPLETION
-    // K5 N5120 shapes use the one-launch fused-both path when the device image allows it and are not
-    // qualified for completion otherwise, so they keep the two-launch fallback.
+    // Shapes eligible for fused_both use that one-launch path without completion counters.
     if(rows==1 && !prefer_wmma && w.codebook==2 && measured_fusion(w) && w.svh &&
-       !(w.bits==5 && w.output==5120)) return size_t(w.output/128)*32;  // one 128-byte line per counter
+       !fused_both_eligible(w)) return size_t(w.output/128)*32;  // one 128-byte line per counter
 #else
     (void)w;(void)rows;(void)prefer_wmma;
 #endif

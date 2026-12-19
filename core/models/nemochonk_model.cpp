@@ -844,7 +844,7 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
 }
 
 bool NemoChonkEngine::alloc_scratch(std::string& err) {
-    const size_t N = kMaxPrefillChunk;
+    const size_t N = prefill_chunk_;
     const size_t D = cfg_.hidden_size;
     const size_t H_gdp = cfg_.num_qk_heads;
     const size_t P = cfg_.num_householder;
@@ -867,7 +867,8 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
     }
 
     // GDP scratch + chunkwise-WY WMMA workspace
-    const int max_chunks = kMaxPrefillChunk / kernels::GdpChunkScratch::kChunkTokens;
+    const int max_chunks = (static_cast<int>(prefill_chunk_) + kernels::GdpChunkScratch::kChunkTokens - 1) /
+                           kernels::GdpChunkScratch::kChunkTokens;
     const size_t hc = H_gdp * static_cast<size_t>(max_chunks);
     if (!alloc_dev(d_q_, N * d_q, false, err) ||
         !alloc_dev(d_k_, N * d_k, false, err) ||
@@ -935,8 +936,8 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
         !alloc_dev(argmax_scratch_.block_max, kernels::ArgmaxScratch::kBlocks, false, err) ||
         !alloc_dev(argmax_scratch_.block_idx, kernels::ArgmaxScratch::kBlocks, false, err) ||
         !alloc_dev(argmax_scratch_.block_sum, kernels::ArgmaxScratch::kBlocks, false, err) ||
-        !alloc_dev(argmax_scratch_.out_id, 1, false, err) ||
-        !alloc_dev(argmax_scratch_.out_prob, 1, false, err)) {
+        !alloc_dev(argmax_scratch_.out_id, static_cast<size_t>(kMaxVerifyTokens), false, err) ||
+        !alloc_dev(argmax_scratch_.out_prob, static_cast<size_t>(kMaxVerifyTokens), false, err)) {
         return false;
     }
 
@@ -1006,7 +1007,7 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
     int ws_rows[kMaxVerifyTokens + 1];
     int n_ws_rows = 0;
     for (int r = 1; r <= kMaxVerifyTokens; ++r) ws_rows[n_ws_rows++] = r;
-    ws_rows[n_ws_rows++] = kMaxPrefillChunk;
+    ws_rows[n_ws_rows++] = static_cast<int>(prefill_chunk_);
     for (int ri = 0; ri < n_ws_rows; ++ri) {
         const int r = ws_rows[ri];
         for (const auto& L : layers_) {
@@ -3084,11 +3085,27 @@ SpuleStatus NemoChonkEngine::decode_step(
     }
 
     uint32_t target_tok[kMaxVerifyTokens];
+    int32_t best_ids[kMaxVerifyTokens] = {};
     for (int i = 0; i < n_verify; ++i) {
-        if (!argmax_gpu(d_logits_ + static_cast<size_t>(i) * cfg_.vocab_size,
-                        &target_tok[i], err)) {
+        kernels::ArgmaxScratch sc = argmax_scratch_;
+        sc.out_id = argmax_scratch_.out_id + i;
+        sc.out_prob = argmax_scratch_.out_prob + i;
+        if (!kernels::launch_argmax_confidence(
+                d_logits_ + static_cast<size_t>(i) * cfg_.vocab_size,
+                static_cast<int>(cfg_.vocab_size), sc, stream_)) {
+            err = "launch_argmax_confidence failed";
             return fail_hip();
         }
+    }
+    if (hipMemcpyAsync(best_ids, argmax_scratch_.out_id,
+                       static_cast<size_t>(n_verify) * sizeof(int32_t),
+                       hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+        hipStreamSynchronize(stream_) != hipSuccess) {
+        err = "batched argmax D2H copy failed";
+        return fail_hip();
+    }
+    for (int i = 0; i < n_verify; ++i) {
+        target_tok[i] = static_cast<uint32_t>(std::max<int32_t>(0, best_ids[i]));
     }
 
     uint32_t accepted = 0;

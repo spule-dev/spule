@@ -699,6 +699,46 @@ __global__ void hc_write_read_rmsnorm_pair_kernel(
     }
 }
 
+__global__ void rmsnorm_vec4_kernel(const float* x,
+                                    const float* __restrict__ w,
+                                    float* out,
+                                    int n_tokens,
+                                    int d,
+                                    float eps) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= n_tokens) return;
+    const int d4 = d >> 2;
+    const auto* src4 = reinterpret_cast<const float4*>(x + static_cast<std::size_t>(t) * d);
+    const auto* w4 = reinterpret_cast<const float4*>(w);
+    auto* dst4 = reinterpret_cast<float4*>(out + static_cast<std::size_t>(t) * d);
+
+    float4 vals[4];
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = static_cast<int>(threadIdx.x) + k * 256;
+        if (i < d4) {
+            const float4 v = src4[i];
+            vals[k] = v;
+            ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+        }
+    }
+    __shared__ float s_wave[8];
+    const float inv_rms = rsqrtf(block_sum_256(ss, s_wave) / static_cast<float>(d) + eps);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = static_cast<int>(threadIdx.x) + k * 256;
+        if (i < d4) {
+            const float4 v = vals[k];
+            const float4 nw = w4[i];
+            dst4[i] = make_float4(v.x * inv_rms * nw.x,
+                                  v.y * inv_rms * nw.y,
+                                  v.z * inv_rms * nw.z,
+                                  v.w * inv_rms * nw.w);
+        }
+    }
+}
+
 __global__ void rmsnorm_kernel(const float* x,
                                const float* __restrict__ w,
                                float* out,
@@ -755,6 +795,22 @@ __global__ void layernorm_kernel(const float* x,
     }
 }
 
+__global__ void clamped_relu_sqr_vec4_kernel(const float4* x,
+                                             float4* y,
+                                             std::size_t n4,
+                                             float clamp_limit) {
+    const std::size_t idx =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n4) return;
+    const float4 v = x[idx];
+    auto act = [clamp_limit](float a) -> float {
+        if (a <= 0.0f) return 0.0f;
+        const float t = (clamp_limit > 0.0f) ? (clamp_limit * tanhf(a / clamp_limit)) : a;
+        return t * t;
+    };
+    y[idx] = make_float4(act(v.x), act(v.y), act(v.z), act(v.w));
+}
+
 __global__ void clamped_relu_sqr_kernel(const float* x,
                                         float* y,
                                         std::size_t n,
@@ -769,6 +825,18 @@ __global__ void clamped_relu_sqr_kernel(const float* x,
         const float t = (clamp_limit > 0.0f) ? (clamp_limit * tanhf(v / clamp_limit)) : v;
         y[idx] = t * t;
     }
+}
+
+__global__ void add_f32_vec4_kernel(const float4* a,
+                                    const float4* b,
+                                    float4* out,
+                                    std::size_t n4) {
+    const std::size_t idx =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n4) return;
+    const float4 av = a[idx];
+    const float4 bv = b[idx];
+    out[idx] = make_float4(av.x + bv.x, av.y + bv.y, av.z + bv.z, av.w + bv.w);
 }
 
 __global__ void add_f32_kernel(const float* a,
@@ -1390,6 +1458,21 @@ bool launch_rmsnorm(const float* x,
                     hipStream_t stream) {
     if (n_tokens <= 0) return true;
     if (d <= 0) return false;
+    if ((d & 3) == 0 && d <= 4096 &&
+        ptr_aligned_16(x) && ptr_aligned_16(w) && ptr_aligned_16(out)) {
+        hipLaunchKernelGGL(rmsnorm_vec4_kernel,
+                           dim3(n_tokens),
+                           dim3(256),
+                           0,
+                           stream,
+                           x,
+                           w,
+                           out,
+                           n_tokens,
+                           d,
+                           eps);
+        return hipGetLastError() == hipSuccess;
+    }
     hipLaunchKernelGGL(rmsnorm_kernel,
                        dim3(n_tokens),
                        dim3(256),
@@ -1435,6 +1518,21 @@ bool launch_clamped_relu_sqr(const float* x,
                              float clamp_limit,
                              hipStream_t stream) {
     if (n == 0) return true;
+    if ((n & 3u) == 0u && ptr_aligned_16(x) && ptr_aligned_16(y)) {
+        const std::size_t n4 = n >> 2;
+        const std::size_t blocks = (n4 + 255u) / 256u;
+        if (blocks > static_cast<std::size_t>(UINT_MAX)) return false;
+        hipLaunchKernelGGL(clamped_relu_sqr_vec4_kernel,
+                           dim3(static_cast<unsigned int>(blocks)),
+                           dim3(256),
+                           0,
+                           stream,
+                           reinterpret_cast<const float4*>(x),
+                           reinterpret_cast<float4*>(y),
+                           n4,
+                           clamp_limit);
+        return hipGetLastError() == hipSuccess;
+    }
     const std::size_t blocks = (n + 255u) / 256u;
     if (blocks > static_cast<std::size_t>(UINT_MAX)) return false;
     hipLaunchKernelGGL(clamped_relu_sqr_kernel,
@@ -1455,6 +1553,21 @@ bool launch_add_f32(const float* a,
                     std::size_t n,
                     hipStream_t stream) {
     if (n == 0) return true;
+    if ((n & 3u) == 0u && ptr_aligned_16(a) && ptr_aligned_16(b) && ptr_aligned_16(out)) {
+        const std::size_t n4 = n >> 2;
+        const std::size_t blocks = (n4 + 255u) / 256u;
+        if (blocks > static_cast<std::size_t>(UINT_MAX)) return false;
+        hipLaunchKernelGGL(add_f32_vec4_kernel,
+                           dim3(static_cast<unsigned int>(blocks)),
+                           dim3(256),
+                           0,
+                           stream,
+                           reinterpret_cast<const float4*>(a),
+                           reinterpret_cast<const float4*>(b),
+                           reinterpret_cast<float4*>(out),
+                           n4);
+        return hipGetLastError() == hipSuccess;
+    }
     const std::size_t blocks = (n + 255u) / 256u;
     if (blocks > static_cast<std::size_t>(UINT_MAX)) return false;
     hipLaunchKernelGGL(add_f32_kernel,

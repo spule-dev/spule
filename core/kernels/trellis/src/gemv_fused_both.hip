@@ -1,4 +1,5 @@
 // Literal independent prototype b79f058; see reports/runtime-v15-candidate.md.
+// Modified by spule-dev (2026): added 2-phase SaddrLane prefetch and K=2..8 instantiation.
 #include "gemv_fused_both.hpp"
 #include "fused_both_policy.hpp"
 #include "packed_decoder.hpp"
@@ -43,22 +44,30 @@ __global__ __launch_bounds__(1024) void both(const uint32_t* __restrict__ packed
     }
     __syncthreads(); // B1: all groups, including empty partitions.
     float acc[2]={};
-    for(int k=kbegin;k<kend;++k) {
-        packed_decode::SaddrLane<Bits> reader(packed+
-            (size_t(k)*(output/16)+tile)*Bits*8);
-        Pair av[2];
-        int local=(k-kbegin)*16+2*(lane&3);
-        __builtin_memcpy(&av[0],cache+g*stride+local,4);
-        __builtin_memcpy(&av[1],cache+g*stride+local+8,4);
-        #pragma unroll
-        for(int p=0;p<4;++p) {
-            uint32_t a,b;
-            if(p==0){a=reader.template state<0>();b=reader.template state<1>();}
-            else if(p==1){a=reader.template state<2>();b=reader.template state<3>();}
-            else if(p==2){a=reader.template state<4>();b=reader.template state<5>();}
-            else {a=reader.template state<6>();b=reader.template state<7>();}
-            Pair weight=__builtin_bit_cast(Pair,packed_decode::mul1_half2(a,b));
-            acc[p/2]=__builtin_amdgcn_fdot2(weight,av[p&1],acc[p/2],false);
+    if(kbegin<kend) {
+        const size_t n_tiles=size_t(output/16);
+        const size_t tile_stride=n_tiles*(Bits*8);
+        const uint32_t* row=packed+(size_t(kbegin)*n_tiles+tile)*Bits*8;
+        using Reader=packed_decode::SaddrLane<Bits>;
+        auto next=Reader::issue(row);
+        for(int k=kbegin;k<kend;++k,row+=tile_stride) {
+            const Reader reader(next);
+            if(k+1<kend) next=Reader::issue(row+tile_stride);
+            __builtin_amdgcn_sched_barrier(0);
+            Pair av[2];
+            int local=(k-kbegin)*16+2*(lane&3);
+            __builtin_memcpy(&av[0],cache+g*stride+local,4);
+            __builtin_memcpy(&av[1],cache+g*stride+local+8,4);
+            #pragma unroll
+            for(int p=0;p<4;++p) {
+                uint32_t a,b;
+                if(p==0){a=reader.template state<0>();b=reader.template state<1>();}
+                else if(p==1){a=reader.template state<2>();b=reader.template state<3>();}
+                else if(p==2){a=reader.template state<4>();b=reader.template state<5>();}
+                else {a=reader.template state<6>();b=reader.template state<7>();}
+                Pair weight=__builtin_bit_cast(Pair,packed_decode::mul1_half2(a,b));
+                acc[p/2]=__builtin_amdgcn_fdot2(weight,av[p&1],acc[p/2],false);
+            }
         }
     }
     #pragma unroll
@@ -96,8 +105,26 @@ const void* direct_function() { return reinterpret_cast<const void*>(both<5,Mode
 }
 namespace strix_trellis {
 hipError_t query_fused_both_resources(size_t shared,bool* supported) {
-    return probe_fused_both_image<hipError_t,hipFuncAttributes>(shared,supported,
-        hipSuccess,hipErrorInvalidValue,fused_both::direct_function(),hipFuncGetAttributes);
+    if(!supported) return hipErrorInvalidValue;
+    *supported=false;
+    const void* fns[]={
+        reinterpret_cast<const void*>(fused_both::both<2,fused_both::Mode::Direct>),
+        reinterpret_cast<const void*>(fused_both::both<3,fused_both::Mode::Direct>),
+        reinterpret_cast<const void*>(fused_both::both<4,fused_both::Mode::Direct>),
+        reinterpret_cast<const void*>(fused_both::both<5,fused_both::Mode::Direct>),
+        reinterpret_cast<const void*>(fused_both::both<6,fused_both::Mode::Direct>),
+        reinterpret_cast<const void*>(fused_both::both<7,fused_both::Mode::Direct>),
+        reinterpret_cast<const void*>(fused_both::both<8,fused_both::Mode::Direct>),
+    };
+    for(const void* fn : fns) {
+        bool ok=false;
+        hipError_t e=probe_fused_both_image<hipError_t,hipFuncAttributes>(shared,&ok,
+            hipSuccess,hipErrorInvalidValue,fn,hipFuncGetAttributes);
+        if(e!=hipSuccess) return e;
+        if(!ok) return hipSuccess;
+    }
+    *supported=true;
+    return hipSuccess;
 }
 hipError_t launch_fused_both_trusted(const DeviceWeights& w,const float* x,float* y,
     int rows,bool prefer_wmma,hipStream_t stream,float alpha,float beta) {
@@ -105,8 +132,18 @@ hipError_t launch_fused_both_trusted(const DeviceWeights& w,const float* x,float
     if(!fused_both_layout(w.input,w.output,w.bits,w.codebook,rows,prefer_wmma,
         w.fused_both_capable,w.trellis,x,w.suh,w.svh,w.bias,y,layout))
         return hipErrorInvalidValue;
-    fused_both::both<5,fused_both::Mode::Direct><<<layout.blocks,1024,layout.dynamic_bytes,stream>>>(
-        w.trellis,x,w.suh,w.svh,w.bias,y,nullptr,nullptr,nullptr,w.input,w.output,alpha,beta);
+    #define RUN_FB(B) case B: fused_both::both<B,fused_both::Mode::Direct><<<layout.blocks,1024,layout.dynamic_bytes,stream>>>(w.trellis,x,w.suh,w.svh,w.bias,y,nullptr,nullptr,nullptr,w.input,w.output,alpha,beta); break
+    switch(w.bits) {
+        RUN_FB(2);
+        RUN_FB(3);
+        RUN_FB(4);
+        RUN_FB(5);
+        RUN_FB(6);
+        RUN_FB(7);
+        RUN_FB(8);
+        default: return hipErrorInvalidValue;
+    }
+    #undef RUN_FB
     return hipGetLastError();
 }
 }

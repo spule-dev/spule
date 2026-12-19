@@ -471,6 +471,17 @@ int main() {
     // Review regression: strix_linear_plan_create/submit/destroy parity (B=1, B=4)
     all_ok &= run_plan_case(ctx, 512, 1024, 4, 1);
     all_ok &= run_plan_case(ctx, 512, 1024, 4, 4);
+    // M3.5 regression: rows==8 K5/K6 fast path, fused_both K6/K8 shapes, narrow-N occupancy
+    all_ok &= run_case(ctx, 512, 1024, 5, 8, false);
+    all_ok &= run_case(ctx, 512, 1024, 6, 8, false);
+    all_ok &= run_case(ctx, 3072, 3072, 8, 1, false);
+    all_ok &= run_case(ctx, 3072, 9216, 8, 1, false);
+    all_ok &= run_case(ctx, 4096, 3072, 6, 1, false);
+    all_ok &= run_case(ctx, 4096, 3072, 6, 4, false);
+    all_ok &= run_case(ctx, 3072, 768, 8, 311, true);
+    all_ok &= run_case(ctx, 3072, 256, 8, 311, true);
+    all_ok &= run_case(ctx, 3072, 3072, 8, 128, true);
+    all_ok &= run_plan_case(ctx, 3072, 3072, 8, 1);
 
     (void)strix_context_destroy(ctx);
     std::printf("test_trellis_parity: %s\n", all_ok ? "PASS" : "FAIL");

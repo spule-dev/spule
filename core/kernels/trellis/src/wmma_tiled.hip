@@ -348,13 +348,29 @@ hipError_t launch_bits(const DeviceWeights& w, const _Float16* input, float* par
 // confirmed in the final ABA). Within 1.2 % of the best tile on average, worst 1.19x, and faster
 // than wmma_core in every measured cell. -1 = keep wmma_core (fewer than 128 rows: unmeasured).
 int policy_tile(const DeviceWeights& w, int rows, int splits) {
-    (void)splits;   // the split count is fixed by the numerics; every tile honours it
     if (rows < 32 || w.codebook != 2 || w.bits < 2 || w.bits > 8) return -1;
-    if (rows < 64) return 7;          // {32, 128, 32, 32, 8}
-    if (rows < 128) return 1;         // {64, 128, 64, 32, 8}
-    if (rows <= 128) return w.output % 256 == 0 && w.output < 16384 ? 6 : 0;
-    if (rows <= 1024) return 4;       // {256, 128, 64, 64, 2}
-    return 0;
+    auto blk = [&](int t) -> long {
+        const auto& c = configs[t];
+        return (w.output % c.bn == 0)
+                   ? long((rows + c.bm - 1) / c.bm) * (w.output / c.bn) * splits
+                   : 0L;
+    };
+    if (rows >= 256) {
+        if (rows <= 1024 && blk(4) >= 40) return 4;
+        if (blk(0) >= 40) return 0;
+        if (blk(1) >= 40) return 1;
+        return 7;
+    }
+    if (rows >= 128) {
+        if (w.output < 16384 && blk(6) >= 40) return 6;
+        if (blk(0) >= 40) return 0;
+        if (blk(1) >= 40) return 1;
+        return 7;
+    }
+    if (rows >= 64) {
+        return blk(1) >= 40 ? 1 : 7;
+    }
+    return 7;
 }
 } // namespace wmma_tiled
 

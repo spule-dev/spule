@@ -158,7 +158,7 @@ struct NemoChonkSession {
 
 class NemoChonkEngine {
 public:
-    static constexpr int kMaxPrefillChunk = 2048;
+    static constexpr int kMaxPrefillChunk = 4096;
     static constexpr int kMaxRadixRows = 128;
     static constexpr int kMaxVerifyTokens = 8;
 

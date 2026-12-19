@@ -104,6 +104,18 @@ __global__ void gemv_lds_kernel(const uint32_t* __restrict__ packed,
     int lane=threadIdx.x&31;
     int begin=(input/16)*blockIdx.y/splits,end=(input/16)*(blockIdx.y+1)/splits;
     float sums[Rows][2]={};
+    const int n_tiles_out = output / 16;
+    struct EmptyState {};
+    [[maybe_unused]] std::conditional_t<Fast && Load == 2, const uint32_t*, EmptyState> cur_ptr{};
+    [[maybe_unused]] std::conditional_t<Fast && Load == 2, size_t, EmptyState> tile_stride{};
+    [[maybe_unused]] std::conditional_t<Fast && Load == 2, typename packed_decode::SaddrLane<Bits>::Raw, EmptyState> next_raw{};
+    if constexpr (Fast && Load == 2) {
+        tile_stride = size_t(n_tiles_out) * (Bits * 8);
+        cur_ptr = packed + (size_t(begin) * n_tiles_out + tile_n) * (Bits * 8);
+        if (active && begin < end) {
+            next_raw = packed_decode::SaddrLane<Bits>::issue(cur_ptr);
+        }
+    }
     for(int base=begin;base<end;base+=Chunk) {
         if constexpr(Load==2) {
             // Stage consecutive channels of eight tiles per row. Cooperative
@@ -117,42 +129,59 @@ __global__ void gemv_lds_kernel(const uint32_t* __restrict__ packed,
         }
         if(active) for(int kk=0;kk<Chunk && base+kk<end;++kk) {
         int k=base+kk;
-        using Reader=std::conditional_t<Fast,packed_decode::SaddrLane<Bits>,optimized::AlignedLane<Bits,true>>;
-        Reader tile(packed+(size_t(k)*(output/16)+tile_n)*Bits*8);
         // Each activation pair is shared by the low and high output columns.
         GemvPair activations[Rows][2];
-        #pragma unroll
-        for(int r=0;r<Rows;++r) if(StaticRows || r<rows) {
-            int channel=k*16+2*(lane&3);
-            if constexpr(Load==0) {
-                __builtin_memcpy(&activations[r][0],x+size_t(r)*input+channel,sizeof(GemvPair));
-                __builtin_memcpy(&activations[r][1],x+size_t(r)*input+channel+8,sizeof(GemvPair));
-            } else if constexpr(Load==1) {
-                activations[r][0]=__builtin_bit_cast(GemvPair,load_activation_pair(x,size_t(r)*(input/2)+channel/2));
-                activations[r][1]=__builtin_bit_cast(GemvPair,load_activation_pair(x,size_t(r)*(input/2)+(channel+8)/2));
-            } else {
-                activations[r][0]=__builtin_bit_cast(GemvPair,activation_tile[r*8*Chunk+kk*8+(lane&3)]);
-                activations[r][1]=__builtin_bit_cast(GemvPair,activation_tile[r*8*Chunk+kk*8+(lane&3)+4]);
-            }
-        }
-        #pragma unroll
-        for(int pair=0;pair<4;++pair) {
-            uint32_t a,b;
-            // Explicit instantiations keep bit offsets compile-time constants.
-            if(pair==0) {a=tile.template state<0>();b=tile.template state<1>();}
-            else if(pair==1) {a=tile.template state<2>();b=tile.template state<3>();}
-            else if(pair==2) {a=tile.template state<4>();b=tile.template state<5>();}
-            else {a=tile.template state<6>();b=tile.template state<7>();}
-            GemvPair w;
-            if constexpr(Mul1) {
-                __half2 decoded;
-                if constexpr(Fast) decoded=packed_decode::mul1_half2(a,b);
-                else decoded=optimized::mul1_half2(a,b);
-                w=__builtin_bit_cast(GemvPair,decoded);
-            } else {w[0]=_Float16(codebook_value(a,codebook));w[1]=_Float16(codebook_value(b,codebook));}
+        auto load_activations = [&]() {
             #pragma unroll
-            for(int r=0;r<Rows;++r) if(StaticRows || r<rows)
-                sums[r][pair/2]=__builtin_amdgcn_fdot2(w,activations[r][pair&1],sums[r][pair/2],false);
+            for(int r=0;r<Rows;++r) if(StaticRows || r<rows) {
+                int channel=k*16+2*(lane&3);
+                if constexpr(Load==0) {
+                    __builtin_memcpy(&activations[r][0],x+size_t(r)*input+channel,sizeof(GemvPair));
+                    __builtin_memcpy(&activations[r][1],x+size_t(r)*input+channel+8,sizeof(GemvPair));
+                } else if constexpr(Load==1) {
+                    activations[r][0]=__builtin_bit_cast(GemvPair,load_activation_pair(x,size_t(r)*(input/2)+channel/2));
+                    activations[r][1]=__builtin_bit_cast(GemvPair,load_activation_pair(x,size_t(r)*(input/2)+(channel+8)/2));
+                } else {
+                    activations[r][0]=__builtin_bit_cast(GemvPair,activation_tile[r*8*Chunk+kk*8+(lane&3)]);
+                    activations[r][1]=__builtin_bit_cast(GemvPair,activation_tile[r*8*Chunk+kk*8+(lane&3)+4]);
+                }
+            }
+        };
+        auto dot_tile = [&](const auto& tile) {
+            #pragma unroll
+            for(int pair=0;pair<4;++pair) {
+                uint32_t a,b;
+                // Explicit instantiations keep bit offsets compile-time constants.
+                if(pair==0) {a=tile.template state<0>();b=tile.template state<1>();}
+                else if(pair==1) {a=tile.template state<2>();b=tile.template state<3>();}
+                else if(pair==2) {a=tile.template state<4>();b=tile.template state<5>();}
+                else {a=tile.template state<6>();b=tile.template state<7>();}
+                GemvPair w;
+                if constexpr(Mul1) {
+                    __half2 decoded;
+                    if constexpr(Fast) decoded=packed_decode::mul1_half2(a,b);
+                    else decoded=optimized::mul1_half2(a,b);
+                    w=__builtin_bit_cast(GemvPair,decoded);
+                } else {w[0]=_Float16(codebook_value(a,codebook));w[1]=_Float16(codebook_value(b,codebook));}
+                #pragma unroll
+                for(int r=0;r<Rows;++r) if(StaticRows || r<rows)
+                    sums[r][pair/2]=__builtin_amdgcn_fdot2(w,activations[r][pair&1],sums[r][pair/2],false);
+            }
+        };
+        if constexpr (Fast && Load == 2) {
+            const packed_decode::SaddrLane<Bits> tile(next_raw);
+            if (k + 1 < end) {
+                next_raw = packed_decode::SaddrLane<Bits>::issue(cur_ptr + tile_stride);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            load_activations();
+            dot_tile(tile);
+            cur_ptr += tile_stride;
+        } else {
+            using Reader = std::conditional_t<Fast, packed_decode::SaddrLane<Bits>, optimized::AlignedLane<Bits,true>>;
+            Reader tile(packed + (size_t(k) * n_tiles_out + tile_n) * (Bits * 8));
+            load_activations();
+            dot_tile(tile);
         }
         } // active wave
         if constexpr(Load==2) __syncthreads();
@@ -258,21 +287,8 @@ hipError_t launch_gemv_lds_core(const DeviceWeights& w,const _Float16* x,float* 
         #undef FAST
         return hipGetLastError();
     }
-    // Two independent cold-address turns favored removing the row predicates
-    // only when the host proves all eight rows are active. Retain the original
-    // pair/dot order, inactive-wave barriers, chunk size and aligned fallback.
-    if(rows==8 && w.codebook==2 && (w.bits==5 || w.bits==6) &&
-       !(reinterpret_cast<uintptr_t>(x)&3u)) {
-        if(!w.trellis || !x || !y || total_rows<rows || splits<1 ||
-           w.input<=0 || w.output<=0 || w.input%16 || w.output%16)
-            return hipErrorInvalidValue;
-        dim3 grid((w.output/16+3)/4,splits),block(128);
-        #define STATIC_R8(B) gemv_lds_kernel<B,true,8,2,true><<<grid,block,0,stream>>>(w.trellis,x,y,w.input,w.output,rows,total_rows,splits,w.codebook)
-        if(w.bits==5) {STATIC_R8(5);} else {STATIC_R8(6);}
-        #undef STATIC_R8
-        return hipGetLastError();
-    }
-    // General Fast=true (SaddrLane + mul1_half2 + readfirstlane) path for K2..K8 mul1.
+    // General Fast=true (SaddrLane + mul1_half2 + readfirstlane) path for K2..K8 mul1,
+    // including rows==8 K5/K6.
     if(w.codebook==2 && w.bits>=2 && w.bits<=8 && rows>=1 && rows<=8 &&
        !(reinterpret_cast<uintptr_t>(x)&3u)) {
         if(!w.trellis || !x || !y || total_rows<rows || splits<1 ||
