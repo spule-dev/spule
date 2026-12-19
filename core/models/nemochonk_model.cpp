@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -354,10 +355,13 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
     }
     prefill_chunk_ = static_cast<uint32_t>(kMaxPrefillChunk);
     if (const char* env_chunk = std::getenv("SPULE_PREFILL_CHUNK")) {
-        int val = std::atoi(env_chunk);
-        if (val > 0) {
-            val = std::clamp((val / 16) * 16, 16, kMaxPrefillChunk);
-            prefill_chunk_ = static_cast<uint32_t>(val);
+        errno = 0;
+        char* end = nullptr;
+        const long parsed = std::strtol(env_chunk, &end, 10);
+        if (errno == 0 && end != env_chunk && *end == '\0' && parsed > 0) {
+            const long clamped =
+                std::clamp((parsed / 16L) * 16L, 16L, static_cast<long>(kMaxPrefillChunk));
+            prefill_chunk_ = static_cast<uint32_t>(clamped);
         }
     }
     if (const char* env_prof = std::getenv("SPULE_PROFILE")) {
@@ -1004,9 +1008,14 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
     const int latent_i = static_cast<int>(cfg_.moe_expert_latent_dim);
     const int moe_h_i = static_cast<int>(cfg_.moe_expert_hidden_dim);
     const int vocab_i = static_cast<int>(cfg_.vocab_size);
-    int ws_rows[kMaxVerifyTokens + 1];
+    int ws_rows[kMaxVerifyTokens + 3];
     int n_ws_rows = 0;
     for (int r = 1; r <= kMaxVerifyTokens; ++r) ws_rows[n_ws_rows++] = r;
+    for (int extra_r : {63, 255}) {
+        if (extra_r > kMaxVerifyTokens && extra_r < static_cast<int>(prefill_chunk_)) {
+            ws_rows[n_ws_rows++] = extra_r;
+        }
+    }
     ws_rows[n_ws_rows++] = static_cast<int>(prefill_chunk_);
     for (int ri = 0; ri < n_ws_rows; ++ri) {
         const int r = ws_rows[ri];
@@ -2654,6 +2663,10 @@ SpuleStatus NemoChonkEngine::fork_session(
     const NemoChonkSession& src,
     std::unique_ptr<NemoChonkSession>& out,
     std::string& err) {
+    if (engine_poisoned_) {
+        err = "engine is poisoned after prior HIP execution error; recreate engine";
+        return SPULE_ERR_HIP;
+    }
     if (src.poisoned) {
         err = "cannot fork poisoned session; call reset first";
         return SPULE_ERR_INVALID_ARG;
@@ -2745,6 +2758,10 @@ SpuleStatus NemoChonkEngine::fork_session(
 }
 
 SpuleStatus NemoChonkEngine::reset_session(NemoChonkSession& session, std::string& err) {
+    if (engine_poisoned_) {
+        err = "engine is poisoned after prior HIP execution error; recreate engine";
+        return SPULE_ERR_HIP;
+    }
     const size_t conv_bytes =
         static_cast<size_t>(cfg_.conv_kernel_size - 1u) * gdp_channels_ * sizeof(float);
     const size_t ssm_bytes =
@@ -2753,11 +2770,15 @@ SpuleStatus NemoChonkEngine::reset_session(NemoChonkSession& session, std::strin
         if (hipMemsetAsync(session.gdp_conv_state[g], 0, conv_bytes, stream_) != hipSuccess ||
             hipMemsetAsync(session.gdp_ssm_state[g], 0, ssm_bytes, stream_) != hipSuccess) {
             sync_stream();
+            engine_poisoned_ = true;
+            session.poisoned = true;
             err = "reset GDP state memset failed";
             return SPULE_ERR_HIP;
         }
     }
     if (hipStreamSynchronize(stream_) != hipSuccess) {
+        engine_poisoned_ = true;
+        session.poisoned = true;
         err = "hipStreamSynchronize failed during reset";
         return SPULE_ERR_HIP;
     }
@@ -2784,6 +2805,10 @@ SpuleStatus NemoChonkEngine::prefill(
     if (is_cancelled(cancel)) {
         if (stats) stats->cached_tokens = session.pos;
         return SPULE_ERR_CANCELLED;
+    }
+    if (engine_poisoned_) {
+        err = "engine is poisoned after prior HIP execution error; recreate engine";
+        return SPULE_ERR_HIP;
     }
     if (session.poisoned) {
         err = "session is poisoned after prior error; call reset first";
@@ -2833,6 +2858,7 @@ SpuleStatus NemoChonkEngine::prefill(
     session.has_pending_logits = false;
     auto fail_hip = [&]() -> SpuleStatus {
         sync_stream();
+        engine_poisoned_ = true;
         session.poisoned = true;
         return SPULE_ERR_HIP;
     };
@@ -2877,6 +2903,7 @@ SpuleStatus NemoChonkEngine::prefill(
     }
     if (hipStreamSynchronize(stream_) != hipSuccess) {
         err = "hipStreamSynchronize failed after prefill";
+        engine_poisoned_ = true;
         session.poisoned = true;
         return SPULE_ERR_HIP;
     }
@@ -2907,6 +2934,10 @@ SpuleStatus NemoChonkEngine::decode_step(
     *n_out = 0;
     if (stats) std::memset(stats, 0, sizeof(*stats));
     if (is_cancelled(cancel)) return SPULE_ERR_CANCELLED;
+    if (engine_poisoned_) {
+        err = "engine is poisoned after prior HIP execution error; recreate engine";
+        return SPULE_ERR_HIP;
+    }
     if (session.poisoned) {
         err = "session is poisoned after prior error; call reset first";
         return SPULE_ERR_INVALID_ARG;
@@ -2925,6 +2956,7 @@ SpuleStatus NemoChonkEngine::decode_step(
 
     auto fail_hip = [&]() -> SpuleStatus {
         sync_stream();
+        engine_poisoned_ = true;
         session.poisoned = true;
         return SPULE_ERR_HIP;
     };
@@ -3145,6 +3177,7 @@ SpuleStatus NemoChonkEngine::decode_step(
     }
     if (hipStreamSynchronize(stream_) != hipSuccess) {
         err = "hipStreamSynchronize failed after MTP verify";
+        engine_poisoned_ = true;
         session.poisoned = true;
         return SPULE_ERR_HIP;
     }

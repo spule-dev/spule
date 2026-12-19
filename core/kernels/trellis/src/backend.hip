@@ -61,11 +61,9 @@ size_t linear_workspace_bytes(const DeviceWeights& w,int rows) {
 }
 
 // Eligible dense mul1 geometries for fused_both (output >= 4608 avoids 1024-thread tail cliff on 20 WGPs)
-// and 128-thread fused_input completion (512 <= output < 4608).
+// and 128-thread fused_input completion (512 <= output <= 16384 when not fused_both_eligible).
 static bool fused_both_eligible(const DeviceWeights& w) {
-    return w.fused_both_capable && w.codebook==2 && w.bits>=2 && w.bits<=8 &&
-        w.input>=1024 && w.input<=8192 && (w.input%128)==0 &&
-        w.output>=4608 && w.output<=16384 && (w.output%128)==0;
+    return fused_both_shape_ok(w.input,w.output,w.bits,w.codebook,w.fused_both_capable);
 }
 static bool measured_fusion(const DeviceWeights& w) {
     if(w.codebook!=2 || w.bits<2 || w.bits>8) return false;
@@ -78,7 +76,7 @@ static bool fused_input_r1(const DeviceWeights& w,int rows,bool prefer_wmma,cons
     FusedBothLayout direct{};
     if(fused_both_layout(w.input,w.output,w.bits,w.codebook,rows,prefer_wmma,
             w.fused_both_capable,w.trellis,input,w.suh,w.svh,w.bias,output,direct)) return false;
-    return !prefer_wmma && rows==1 && w.codebook==2 && measured_fusion(w);
+    return !prefer_wmma && rows==1 && w.codebook==2 && measured_fusion(w) && w.svh;
 }
 #endif
 size_t linear_completion_counters(const DeviceWeights& w,int rows,bool prefer_wmma) {

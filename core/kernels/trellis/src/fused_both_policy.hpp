@@ -28,15 +28,18 @@ Error probe_fused_both_image(size_t available,bool* supported,Error success,
 inline bool fused_both_aligned(const void* p,uintptr_t alignment) {
     return p && !(reinterpret_cast<uintptr_t>(p)&(alignment-1));
 }
+inline bool fused_both_shape_ok(int input,int output,int bits,int codebook,bool capable) {
+    return capable && codebook==2 && bits>=2 && bits<=8 &&
+        input>=1024 && input<=8192 && (input%128)==0 &&
+        output>=4608 && output<=16384 && (output%128)==0;
+}
 // Whole-operation R1 only. Bounded before all size_t layout arithmetic.
 // Allocation extents, aliasing, finite scalars and workspace remain C API duties.
 inline bool fused_both_layout(int input,int output,int bits,int codebook,int rows,
     bool prefer_wmma,bool capable,const void* packed,const void* x,
     const void* suh,const void* svh,const void* bias,const void* y,FusedBothLayout& out) {
     out={};
-    if(!capable || prefer_wmma || rows!=1 || codebook!=2 || bits<2 || bits>8 ||
-       input<1024 || input>8192 || (input%128)!=0 ||
-       output<4608 || output>16384 || (output%128)!=0 ||
+    if(prefer_wmma || rows!=1 || !fused_both_shape_ok(input,output,bits,codebook,capable) ||
        !fused_both_aligned(packed,4) ||
        !fused_both_aligned(x,4) || !fused_both_aligned(y,4) ||
        !fused_both_aligned(suh,2) || !fused_both_aligned(svh,2) ||

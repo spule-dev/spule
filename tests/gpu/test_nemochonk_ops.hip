@@ -302,7 +302,7 @@ bool test_hc_and_common_ops() {
     CHECK(ms.finite && ma.finite && mb.finite &&
           ms.max_abs < 1e-5 && ma.max_abs < 1e-5 && mb.max_abs < 1e-5);
 
-    // LayerNorm, ClampedReluSqr, AddF32, MtpConcatNorms, ArgmaxConfidence
+    // LayerNorm, ClampedReluSqr, MtpConcatNorms, ArgmaxConfidence
     CHECK(launch_layernorm(d_x.ptr, d_nwa.ptr, d_lnb.ptr, d_out_a.ptr, n_tokens, d, eps, nullptr));
     CHECK(launch_clamped_relu_sqr(d_x.ptr, d_out_b.ptr, static_cast<size_t>(n_tokens) * d, 16.0f, nullptr));
     CHECK(launch_mtp_concat_norms(d_x.ptr, d_nwa.ptr, d_upd.ptr, d_nwb.ptr, d_tmp.ptr, n_tokens, d, eps, nullptr));
@@ -1185,6 +1185,206 @@ bool test_review_regressions() {
         const Metrics m = compare_vec(s_got, s_ref);
         CHECK(m.finite && m.max_abs == 0.0);
         std::printf("  reg_indexer_scores_fp8_unaligned_q (ptr+1): exact match\n");
+    }
+
+    // (5) rmsnorm vec4 / in-place / unaligned ptr+1 / odd tail / d>4096 / null rejection
+    {
+        const float eps = 1e-5f;
+        auto cpu_rmsnorm = [&](const std::vector<float>& x, const std::vector<float>& w, int nt, int d) {
+            std::vector<float> ref(static_cast<size_t>(nt) * d);
+            for (int t = 0; t < nt; ++t) {
+                double ss = 0.0;
+                for (int i = 0; i < d; ++i) {
+                    const double v = x[static_cast<size_t>(t) * d + i];
+                    ss += v * v;
+                }
+                const double inv = 1.0 / std::sqrt(ss / d + eps);
+                for (int i = 0; i < d; ++i) {
+                    ref[static_cast<size_t>(t) * d + i] =
+                        static_cast<float>(x[static_cast<size_t>(t) * d + i] * inv * w[i]);
+                }
+            }
+            return ref;
+        };
+        auto check_rms = [&](int nt, int d, bool inplace, bool unaligned) {
+            std::vector<float> h_x(static_cast<size_t>(nt) * d), h_w(d);
+            for (auto& v : h_x) v = rand_f32(rng, -2.0f, 2.0f);
+            for (auto& v : h_w) v = rand_f32(rng, 0.5f, 1.5f);
+            const auto ref = cpu_rmsnorm(h_x, h_w, nt, d);
+            const size_t pad = unaligned ? 1u : 0u;
+            std::vector<float> hx_p(h_x.size() + pad, 0.0f), hw_p(h_w.size() + pad, 0.0f);
+            std::copy(h_x.begin(), h_x.end(), hx_p.begin() + pad);
+            std::copy(h_w.begin(), h_w.end(), hw_p.begin() + pad);
+            DevBuf<float> d_x, d_w, d_out;
+            CHECK(d_x.upload(hx_p) && d_w.upload(hw_p));
+            float* out_ptr = nullptr;
+            if (inplace) {
+                out_ptr = d_x.ptr + pad;
+            } else {
+                CHECK(d_out.alloc(h_x.size() + pad));
+                out_ptr = d_out.ptr + pad;
+            }
+            CHECK(launch_rmsnorm(d_x.ptr + pad, d_w.ptr + pad, out_ptr, nt, d, eps, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> dl;
+            CHECK((inplace ? d_x : d_out).download(dl));
+            std::vector<float> got(dl.begin() + pad, dl.end());
+            const Metrics m = compare_vec(got, ref);
+            CHECK(m.finite && m.max_abs < 1e-5);
+            return true;
+        };
+        CHECK(check_rms(4, 3072, false, false));
+        CHECK(check_rms(4, 3072, true, false));
+        CHECK(check_rms(4, 3072, false, true));
+        CHECK(check_rms(2, 3075, false, false));
+        CHECK(check_rms(2, 4608, false, false));
+        std::vector<float> dummy(16, 0.0f);
+        DevBuf<float> d_dum;
+        CHECK(d_dum.upload(dummy));
+        CHECK(!launch_rmsnorm(nullptr, d_dum.ptr, d_dum.ptr, 1, 16, eps, nullptr));
+        CHECK(!launch_rmsnorm(d_dum.ptr, nullptr, d_dum.ptr, 1, 16, eps, nullptr));
+        CHECK(!launch_rmsnorm(d_dum.ptr, d_dum.ptr, nullptr, 1, 16, eps, nullptr));
+        std::printf("  reg_rmsnorm_vec4 (oop/inplace/ptr+1/odd/4608/null): ok\n");
+    }
+
+    // (6) clamped_relu_sqr vec4 / in-place / unaligned ptr+1 / odd tail / null rejection
+    {
+        const float clamp_lim = 16.0f;
+        auto check_crelu = [&](size_t n, bool inplace, bool unaligned) {
+            std::vector<float> h_x(n), ref(n);
+            for (size_t i = 0; i < n; ++i) {
+                const float xv = rand_f32(rng, -4.0f, 4.0f);
+                h_x[i] = xv;
+                const float tv = (xv <= 0.0f) ? 0.0f : (clamp_lim * std::tanh(xv / clamp_lim));
+                ref[i] = tv * tv;
+            }
+            const size_t pad = unaligned ? 1u : 0u;
+            std::vector<float> hx_p(n + pad, 0.0f);
+            std::copy(h_x.begin(), h_x.end(), hx_p.begin() + pad);
+            DevBuf<float> d_x, d_y;
+            CHECK(d_x.upload(hx_p));
+            float* y_ptr = nullptr;
+            if (inplace) {
+                y_ptr = d_x.ptr + pad;
+            } else {
+                CHECK(d_y.alloc(n + pad));
+                y_ptr = d_y.ptr + pad;
+            }
+            CHECK(launch_clamped_relu_sqr(d_x.ptr + pad, y_ptr, n, clamp_lim, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> dl;
+            CHECK((inplace ? d_x : d_y).download(dl));
+            std::vector<float> got(dl.begin() + pad, dl.end());
+            const Metrics m = compare_vec(got, ref);
+            CHECK(m.finite && m.max_abs < 1e-5);
+            return true;
+        };
+        CHECK(check_crelu(4096, true, false));
+        CHECK(check_crelu(4096, false, true));
+        CHECK(check_crelu(1027, false, false));
+        DevBuf<float> d_dum;
+        CHECK(d_dum.alloc(16));
+        CHECK(!launch_clamped_relu_sqr(nullptr, d_dum.ptr, 16, clamp_lim, nullptr));
+        CHECK(!launch_clamped_relu_sqr(d_dum.ptr, nullptr, 16, clamp_lim, nullptr));
+        std::printf("  reg_clamped_relu_sqr_vec4 (inplace/ptr+1/odd/null): ok\n");
+    }
+
+    // (7) add_f32 vec4 / in-place a==out, b==out / unaligned ptr+1 / odd tail / null rejection
+    {
+        auto check_add = [&](size_t n, int mode, bool unaligned) {
+            // mode: 0=oop, 1=a==out, 2=b==out
+            std::vector<float> h_a(n), h_b(n), ref(n);
+            for (size_t i = 0; i < n; ++i) {
+                h_a[i] = rand_f32(rng, -3.0f, 3.0f);
+                h_b[i] = rand_f32(rng, -3.0f, 3.0f);
+                ref[i] = h_a[i] + h_b[i];
+            }
+            const size_t pad = unaligned ? 1u : 0u;
+            std::vector<float> ha_p(n + pad, 0.0f), hb_p(n + pad, 0.0f);
+            std::copy(h_a.begin(), h_a.end(), ha_p.begin() + pad);
+            std::copy(h_b.begin(), h_b.end(), hb_p.begin() + pad);
+            DevBuf<float> d_a, d_b, d_o;
+            CHECK(d_a.upload(ha_p) && d_b.upload(hb_p));
+            float* out_ptr = nullptr;
+            if (mode == 1) out_ptr = d_a.ptr + pad;
+            else if (mode == 2) out_ptr = d_b.ptr + pad;
+            else {
+                CHECK(d_o.alloc(n + pad));
+                out_ptr = d_o.ptr + pad;
+            }
+            CHECK(launch_add_f32(d_a.ptr + pad, d_b.ptr + pad, out_ptr, n, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> dl;
+            CHECK(((mode == 1) ? d_a : ((mode == 2) ? d_b : d_o)).download(dl));
+            std::vector<float> got(dl.begin() + pad, dl.end());
+            const Metrics m = compare_vec(got, ref);
+            CHECK(m.finite && m.max_abs == 0.0);
+            return true;
+        };
+        CHECK(check_add(3072, 0, false));
+        CHECK(check_add(3072, 1, false));
+        CHECK(check_add(3072, 2, false));
+        CHECK(check_add(3072, 0, true));
+        CHECK(check_add(1027, 0, false));
+        DevBuf<float> d_dum;
+        CHECK(d_dum.alloc(16));
+        CHECK(!launch_add_f32(nullptr, d_dum.ptr, d_dum.ptr, 16, nullptr));
+        CHECK(!launch_add_f32(d_dum.ptr, nullptr, d_dum.ptr, 16, nullptr));
+        CHECK(!launch_add_f32(d_dum.ptr, d_dum.ptr, nullptr, 16, nullptr));
+        std::printf("  reg_add_f32_vec4 (oop/a==o/b==o/ptr+1/odd/null): ok\n");
+    }
+
+    // (8) batched argmax_confidence sharing block_* across 4 back-to-back calls
+    {
+        const int n_verify = 4;
+        const int vocab = 8192;
+        std::vector<float> h_logits(static_cast<size_t>(n_verify) * vocab);
+        std::vector<int32_t> ref_ids(n_verify);
+        std::vector<float> ref_probs(n_verify);
+        for (int i = 0; i < n_verify; ++i) {
+            float mx = -FLT_MAX;
+            int32_t mi = 0;
+            for (int v = 0; v < vocab; ++v) {
+                const float val = rand_f32(rng, -4.0f, 4.0f);
+                h_logits[static_cast<size_t>(i) * vocab + v] = val;
+                if (val > mx) {
+                    mx = val;
+                    mi = v;
+                }
+            }
+            const int peak = (i * 1973 + 521) % vocab;
+            h_logits[static_cast<size_t>(i) * vocab + peak] = 11.0f + static_cast<float>(i);
+            mx = 11.0f + static_cast<float>(i);
+            mi = peak;
+            double sum = 0.0;
+            for (int v = 0; v < vocab; ++v) {
+                sum += std::exp(static_cast<double>(h_logits[static_cast<size_t>(i) * vocab + v]) - mx);
+            }
+            ref_ids[i] = mi;
+            ref_probs[i] = static_cast<float>(1.0 / sum);
+        }
+        DevBuf<float> d_logits, d_bmax, d_bsum, d_probs;
+        DevBuf<int32_t> d_bidx, d_ids;
+        CHECK(d_logits.upload(h_logits));
+        CHECK(d_bmax.alloc(ArgmaxScratch::kBlocks) && d_bsum.alloc(ArgmaxScratch::kBlocks) &&
+              d_bidx.alloc(ArgmaxScratch::kBlocks) && d_ids.alloc(n_verify) && d_probs.alloc(n_verify));
+        for (int i = 0; i < n_verify; ++i) {
+            ArgmaxScratch sc{d_bmax.ptr, d_bidx.ptr, d_bsum.ptr, d_ids.ptr + i, d_probs.ptr + i};
+            CHECK(launch_argmax_confidence(
+                d_logits.ptr + static_cast<size_t>(i) * vocab, vocab, sc, nullptr));
+        }
+        std::vector<int32_t> got_ids(n_verify, -1);
+        std::vector<float> got_probs(n_verify, -1.0f);
+        HIP_OK(hipMemcpyAsync(got_ids.data(), d_ids.ptr, n_verify * sizeof(int32_t),
+                              hipMemcpyDeviceToHost, nullptr));
+        HIP_OK(hipMemcpyAsync(got_probs.data(), d_probs.ptr, n_verify * sizeof(float),
+                              hipMemcpyDeviceToHost, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        for (int i = 0; i < n_verify; ++i) {
+            CHECK(got_ids[i] == ref_ids[i]);
+            CHECK(std::isfinite(got_probs[i]) && std::fabs(got_probs[i] - ref_probs[i]) < 1e-4f);
+        }
+        std::printf("  reg_batched_argmax_confidence (n_verify=4, vocab=8192): ok\n");
     }
 
     return true;

@@ -1126,7 +1126,7 @@ __global__ void argmax_conf_stage2_kernel(const float* __restrict__ block_max,
 }
 
 bool ptr_aligned_16(const void* p) {
-    return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+    return p != nullptr && (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
 }
 
 }  // namespace
@@ -1457,7 +1457,7 @@ bool launch_rmsnorm(const float* x,
                     float eps,
                     hipStream_t stream) {
     if (n_tokens <= 0) return true;
-    if (d <= 0) return false;
+    if (d <= 0 || !x || !w || !out) return false;
     if ((d & 3) == 0 && d <= 4096 &&
         ptr_aligned_16(x) && ptr_aligned_16(w) && ptr_aligned_16(out)) {
         hipLaunchKernelGGL(rmsnorm_vec4_kernel,
@@ -1518,6 +1518,7 @@ bool launch_clamped_relu_sqr(const float* x,
                              float clamp_limit,
                              hipStream_t stream) {
     if (n == 0) return true;
+    if (!x || !y) return false;
     if ((n & 3u) == 0u && ptr_aligned_16(x) && ptr_aligned_16(y)) {
         const std::size_t n4 = n >> 2;
         const std::size_t blocks = (n4 + 255u) / 256u;
@@ -1553,6 +1554,7 @@ bool launch_add_f32(const float* a,
                     std::size_t n,
                     hipStream_t stream) {
     if (n == 0) return true;
+    if (!a || !b || !out) return false;
     if ((n & 3u) == 0u && ptr_aligned_16(a) && ptr_aligned_16(b) && ptr_aligned_16(out)) {
         const std::size_t n4 = n >> 2;
         const std::size_t blocks = (n4 + 255u) / 256u;

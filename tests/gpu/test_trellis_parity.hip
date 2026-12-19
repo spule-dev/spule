@@ -68,7 +68,8 @@ void apply_h128_svh_rows(std::vector<float>& y, const uint16_t* svh, int rows, i
     }
 }
 
-bool run_case(strix_context ctx, int I, int N, int K, int B, bool use_gemm) {
+bool run_case(strix_context ctx, int I, int N, int K, int B, bool use_gemm,
+              bool with_bias = false, float alpha = 1.0f, float beta = 0.0f) {
     uint64_t rng = 0x12345678ull ^ (static_cast<uint64_t>(I) << 32) ^
                    (static_cast<uint64_t>(N) << 16) ^ (static_cast<uint64_t>(K) << 8) ^
                    static_cast<uint64_t>(B);
@@ -102,7 +103,25 @@ bool run_case(strix_context ctx, int I, int N, int K, int B, bool use_gemm) {
         h_x[i] = static_cast<float>(u) / 32768.0f;
     }
 
-    // Reconstruct transformed W_t[I, N] and compute Y_ref = H128( (H128(X * suh)) @ W_t ) * svh
+    std::vector<float> bias;
+    if (with_bias) {
+        bias.resize(N);
+        for (int n = 0; n < N; ++n) {
+            const int32_t u = static_cast<int32_t>(splitmix64(rng) & 0xFFFFu) - 32768;
+            bias[n] = static_cast<float>(u) / 32768.0f;
+        }
+    }
+
+    std::vector<float> y0;
+    if (beta != 0.0f) {
+        y0.resize(static_cast<size_t>(B) * N);
+        for (size_t i = 0; i < y0.size(); ++i) {
+            const int32_t u = static_cast<int32_t>(splitmix64(rng) & 0xFFFFu) - 32768;
+            y0[i] = static_cast<float>(u) / 32768.0f;
+        }
+    }
+
+    // Reconstruct transformed W_t[I, N] and compute Y_ref = alpha * (H128( (H128(X * suh)) @ W_t ) * svh + bias) + beta * y0
     std::vector<float> x_rot;
     apply_suh_h128_rows(h_x.data(), suh.data(), B, I, x_rot);
 
@@ -128,6 +147,18 @@ bool run_case(strix_context ctx, int I, int N, int K, int B, bool use_gemm) {
         }
     }
     apply_h128_svh_rows(y_ref, svh.data(), B, N);
+    if (with_bias) {
+        for (int r = 0; r < B; ++r) {
+            for (int c = 0; c < N; ++c) {
+                y_ref[static_cast<size_t>(r) * N + c] += bias[c];
+            }
+        }
+    }
+    if (alpha != 1.0f || beta != 0.0f) {
+        for (size_t i = 0; i < y_ref.size(); ++i) {
+            y_ref[i] = alpha * y_ref[i] + (beta != 0.0f ? beta * y0[i] : 0.0f);
+        }
+    }
 
     // Prepare weights on GPU using zero-copy parts descriptor
     strix_exl3_parts_desc parts{};
@@ -142,6 +173,9 @@ bool run_case(strix_context ctx, int I, int N, int K, int B, bool use_gemm) {
     parts.trellis = {trellis_words.data(), trellis_words.size() * sizeof(uint32_t)};
     parts.suh = {suh.data(), suh.size() * sizeof(uint16_t)};
     parts.svh = {svh.data(), svh.size() * sizeof(uint16_t)};
+    if (with_bias) {
+        parts.bias = {bias.data(), bias.size() * sizeof(float)};
+    }
 
     strix_stream stream{};
     stream.struct_size = sizeof(stream);
@@ -159,7 +193,8 @@ bool run_case(strix_context ctx, int I, int N, int K, int B, bool use_gemm) {
     const size_t x_bytes = h_x.size() * sizeof(float);
     const size_t y_bytes = y_ref.size() * sizeof(float);
     if (hipMalloc(&d_x, x_bytes) != hipSuccess || hipMalloc(&d_y, y_bytes) != hipSuccess ||
-        hipMemcpy(d_x, h_x.data(), x_bytes, hipMemcpyHostToDevice) != hipSuccess) {
+        hipMemcpy(d_x, h_x.data(), x_bytes, hipMemcpyHostToDevice) != hipSuccess ||
+        (beta != 0.0f && hipMemcpy(d_y, y0.data(), y_bytes, hipMemcpyHostToDevice) != hipSuccess)) {
         std::fprintf(stderr, "FAIL HIP alloc/copy\n");
         (void)hipFree(d_x);
         (void)hipFree(d_y);
@@ -185,6 +220,8 @@ bool run_case(strix_context ctx, int I, int N, int K, int B, bool use_gemm) {
     desc.output.shape[1] = static_cast<uint64_t>(N);
     desc.output.strides[0] = static_cast<uint64_t>(N);
     desc.output.strides[1] = 1;
+    desc.alpha = alpha;
+    desc.beta = beta;
 
     uint64_t ws_bytes = 0;
     rc = strix_matmul_workspace_bytes(ctx, &desc, &ws_bytes);
@@ -257,19 +294,24 @@ bool run_case(strix_context ctx, int I, int N, int K, int B, bool use_gemm) {
     const double cos = dot / (std::sqrt(n1) * std::sqrt(n2) + 1e-30);
     const bool ok = (max_abs < 1e-2) && (cos > 0.9999);
     std::printf(
-        "%s %s I=%4d N=%4d K=%d B=%2d max_abs=%.3e cos=%.8f\n",
+        "%s %s I=%4d N=%4d K=%d B=%2d bias=%d a=%.2f b=%.2f max_abs=%.3e cos=%.8f\n",
         ok ? "PASS" : "FAIL",
         use_gemm ? "gemm" : "gemv",
         I,
         N,
         K,
         B,
+        with_bias ? 1 : 0,
+        alpha,
+        beta,
         max_abs,
         cos);
     return ok;
 }
 
-bool run_plan_case(strix_context ctx, int I, int N, int K, int B) {
+bool run_plan_case(strix_context ctx, int I, int N, int K, int B,
+                   bool with_bias = false, float alpha = 1.0f, float beta = 0.0f,
+                   bool test_graph = false) {
     uint64_t rng = 0xA5A50001ull ^ (static_cast<uint64_t>(I) << 24) ^
                    (static_cast<uint64_t>(N) << 12) ^ (static_cast<uint64_t>(K) << 4) ^
                    static_cast<uint64_t>(B);
@@ -289,6 +331,15 @@ bool run_plan_case(strix_context ctx, int I, int N, int K, int B) {
         svh[n] = float_to_half_bits(s * 0.25f);
     }
 
+    std::vector<float> bias;
+    if (with_bias) {
+        bias.resize(N);
+        for (int n = 0; n < N; ++n) {
+            const int32_t u = static_cast<int32_t>(splitmix64(rng) & 0xFFFFu) - 32768;
+            bias[n] = static_cast<float>(u) / 32768.0f;
+        }
+    }
+
     strix_exl3_parts_desc parts{};
     parts.struct_size = sizeof(parts);
     parts.abi_version = STRIX_TRELLIS_ABI_VERSION;
@@ -301,14 +352,25 @@ bool run_plan_case(strix_context ctx, int I, int N, int K, int B) {
     parts.trellis = {trellis_words.data(), trellis_words.size() * sizeof(uint32_t)};
     parts.suh = {suh.data(), suh.size() * sizeof(uint16_t)};
     parts.svh = {svh.data(), svh.size() * sizeof(uint16_t)};
+    if (with_bias) {
+        parts.bias = {bias.data(), bias.size() * sizeof(float)};
+    }
+
+    hipStream_t cap_stream = nullptr;
+    if (test_graph && hipStreamCreate(&cap_stream) != hipSuccess) {
+        std::fprintf(stderr, "FAIL hipStreamCreate for plan graph test\n");
+        return false;
+    }
 
     strix_stream stream{};
     stream.struct_size = sizeof(stream);
     stream.abi_version = STRIX_TRELLIS_ABI_VERSION;
+    stream.hip_stream = cap_stream;
 
     strix_weights weights = nullptr;
     if (strix_weights_prepare_parts(ctx, &parts, &stream, &weights) != STRIX_SUCCESS) {
         std::fprintf(stderr, "FAIL plan prepare I=%d N=%d K=%d B=%d\n", I, N, K, B);
+        if (cap_stream) (void)hipStreamDestroy(cap_stream);
         return false;
     }
 
@@ -321,16 +383,21 @@ bool run_plan_case(strix_context ctx, int I, int N, int K, int B) {
     float* d_y_plan = nullptr;
     void* d_ws = nullptr;
     strix_linear_plan plan = nullptr;
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t graph_exec = nullptr;
     bool ok = false;
 
     auto cleanup = [&]() {
         (void)hipDeviceSynchronize();
+        if (graph_exec) (void)hipGraphExecDestroy(graph_exec);
+        if (graph) (void)hipGraphDestroy(graph);
         if (plan) (void)strix_linear_plan_destroy(plan);
         if (d_ws) (void)hipFree(d_ws);
         if (d_x) (void)hipFree(d_x);
         if (d_y_gemv) (void)hipFree(d_y_gemv);
         if (d_y_plan) (void)hipFree(d_y_plan);
         if (weights) (void)strix_weights_destroy(weights);
+        if (cap_stream) (void)hipStreamDestroy(cap_stream);
     };
 
     if (hipMalloc(&d_x, x_bytes) != hipSuccess ||
@@ -357,6 +424,8 @@ bool run_plan_case(strix_context ctx, int I, int N, int K, int B) {
     md_gemv.output.shape[1] = static_cast<uint64_t>(N);
     md_gemv.output.strides[0] = static_cast<uint64_t>(N);
     md_gemv.output.strides[1] = 1;
+    md_gemv.alpha = alpha;
+    md_gemv.beta = beta;
 
     uint64_t ws_bytes = 0;
     if (strix_matmul_workspace_bytes(ctx, &md_gemv, &ws_bytes) != STRIX_SUCCESS) {
@@ -389,10 +458,23 @@ bool run_plan_case(strix_context ctx, int I, int N, int K, int B) {
             const int32_t u = static_cast<int32_t>(splitmix64(rng) & 0xFFFFu) - 32768;
             h_x[i] = static_cast<float>(u) / 32768.0f;
         }
-        if (hipMemcpy(d_x, h_x.data(), x_bytes, hipMemcpyHostToDevice) != hipSuccess ||
+        if (beta != 0.0f) {
+            std::vector<float> h_y0(y_elems);
+            for (size_t i = 0; i < y_elems; ++i) {
+                const int32_t u = static_cast<int32_t>(splitmix64(rng) & 0xFFFFu) - 32768;
+                h_y0[i] = static_cast<float>(u) / 32768.0f;
+            }
+            if (hipMemcpyAsync(d_y_gemv, h_y0.data(), y_bytes, hipMemcpyHostToDevice, cap_stream) != hipSuccess ||
+                hipMemcpyAsync(d_y_plan, h_y0.data(), y_bytes, hipMemcpyHostToDevice, cap_stream) != hipSuccess) {
+                ok = false;
+                break;
+            }
+        }
+        if (hipMemcpyAsync(d_x, h_x.data(), x_bytes, hipMemcpyHostToDevice, cap_stream) != hipSuccess ||
             strix_gemv(ctx, &md_gemv, &stream) != STRIX_SUCCESS ||
             strix_linear_plan_submit(plan) != STRIX_SUCCESS ||
-            hipDeviceSynchronize() != hipSuccess) {
+            (beta == 0.0f && strix_linear_plan_submit(plan) != STRIX_SUCCESS) ||
+            hipStreamSynchronize(cap_stream) != hipSuccess) {
             ok = false;
             break;
         }
@@ -409,9 +491,56 @@ bool run_plan_case(strix_context ctx, int I, int N, int K, int B) {
         }
     }
 
+    if (ok && test_graph) {
+        if (hipStreamBeginCapture(cap_stream, hipStreamCaptureModeGlobal) != hipSuccess ||
+            strix_linear_plan_submit(plan) != STRIX_SUCCESS ||
+            hipStreamEndCapture(cap_stream, &graph) != hipSuccess ||
+            hipGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0) != hipSuccess) {
+            ok = false;
+        }
+        for (int iter = 0; ok && iter < 3; ++iter) {
+            std::vector<float> h_x(x_elems);
+            for (size_t i = 0; i < x_elems; ++i) {
+                const int32_t u = static_cast<int32_t>(splitmix64(rng) & 0xFFFFu) - 32768;
+                h_x[i] = static_cast<float>(u) / 32768.0f;
+            }
+            if (beta != 0.0f) {
+                std::vector<float> h_y0(y_elems);
+                for (size_t i = 0; i < y_elems; ++i) {
+                    const int32_t u = static_cast<int32_t>(splitmix64(rng) & 0xFFFFu) - 32768;
+                    h_y0[i] = static_cast<float>(u) / 32768.0f;
+                }
+                if (hipMemcpyAsync(d_y_gemv, h_y0.data(), y_bytes, hipMemcpyHostToDevice, cap_stream) != hipSuccess ||
+                    hipMemcpyAsync(d_y_plan, h_y0.data(), y_bytes, hipMemcpyHostToDevice, cap_stream) != hipSuccess) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (hipMemcpyAsync(d_x, h_x.data(), x_bytes, hipMemcpyHostToDevice, cap_stream) != hipSuccess ||
+                strix_gemv(ctx, &md_gemv, &stream) != STRIX_SUCCESS ||
+                hipGraphLaunch(graph_exec, cap_stream) != hipSuccess ||
+                hipStreamSynchronize(cap_stream) != hipSuccess) {
+                ok = false;
+                break;
+            }
+            std::vector<float> h_ref(y_elems, 0.0f), h_got(y_elems, 0.0f);
+            if (hipMemcpy(h_ref.data(), d_y_gemv, y_bytes, hipMemcpyDeviceToHost) != hipSuccess ||
+                hipMemcpy(h_got.data(), d_y_plan, y_bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+                ok = false;
+                break;
+            }
+            for (size_t i = 0; i < y_elems; ++i) {
+                const double d = std::fabs(static_cast<double>(h_got[i]) - static_cast<double>(h_ref[i]));
+                if (!std::isfinite(h_got[i]) || d > max_abs) max_abs = d;
+                if (!std::isfinite(h_got[i]) || d > 0.0) ok = false;
+            }
+        }
+    }
+
     cleanup();
-    std::printf("%s linear_plan I=%4d N=%4d K=%d B=%2d max_abs=%.3e\n",
-                ok ? "PASS" : "FAIL", I, N, K, B, max_abs);
+    std::printf("%s linear_plan I=%4d N=%4d K=%d B=%2d bias=%d a=%.2f b=%.2f graph=%d max_abs=%.3e\n",
+                ok ? "PASS" : "FAIL", I, N, K, B, with_bias ? 1 : 0, alpha, beta,
+                test_graph ? 1 : 0, max_abs);
     return ok;
 }
 
@@ -471,10 +600,9 @@ int main() {
     // Review regression: strix_linear_plan_create/submit/destroy parity (B=1, B=4)
     all_ok &= run_plan_case(ctx, 512, 1024, 4, 1);
     all_ok &= run_plan_case(ctx, 512, 1024, 4, 4);
-    // M3.5 regression: rows==8 K5/K6 fast path, fused_both K6/K8 shapes, narrow-N occupancy
+    // M3.5 regression: rows==8 K5/K6 fast path, fused_both (>=4608), gemv_policy splits=8, narrow-N occupancy
     all_ok &= run_case(ctx, 512, 1024, 5, 8, false);
     all_ok &= run_case(ctx, 512, 1024, 6, 8, false);
-    all_ok &= run_case(ctx, 3072, 3072, 8, 1, false);
     all_ok &= run_case(ctx, 3072, 9216, 8, 1, false);
     all_ok &= run_case(ctx, 4096, 3072, 6, 1, false);
     all_ok &= run_case(ctx, 4096, 3072, 6, 4, false);
@@ -482,6 +610,19 @@ int main() {
     all_ok &= run_case(ctx, 3072, 256, 8, 311, true);
     all_ok &= run_case(ctx, 3072, 3072, 8, 128, true);
     all_ok &= run_plan_case(ctx, 3072, 3072, 8, 1);
+    // Fix-pass regression: fused_both >=4608 with bias/alpha/beta, splits=8, Complete=true + graph replay
+    all_ok &= run_case(ctx, 3072, 4608, 6, 1, false);
+    all_ok &= run_case(ctx, 3072, 4608, 8, 1, false, true, 0.75f, 0.25f);
+    all_ok &= run_case(ctx, 3072, 12288, 6, 1, false);
+    all_ok &= run_case(ctx, 8192, 3072, 6, 1, false);
+    all_ok &= run_case(ctx, 8192, 3072, 6, 4, false);
+    all_ok &= run_plan_case(ctx, 3072, 3072, 8, 1, true, 1.25f, 0.5f, false);
+    all_ok &= run_plan_case(ctx, 3072, 3072, 8, 1, false, 1.0f, 0.0f, true);
+    all_ok &= run_plan_case(ctx, 3072, 4096, 6, 1, true, 1.0f, 0.0f, true);
+    all_ok &= run_plan_case(ctx, 4096, 512, 2, 1, false, 1.0f, 0.0f, true);
+    all_ok &= run_plan_case(ctx, 2048, 1024, 3, 1, false, 1.0f, 0.0f, false);
+    all_ok &= run_plan_case(ctx, 2048, 2048, 5, 1, false, 1.0f, 0.0f, false);
+    all_ok &= run_plan_case(ctx, 3072, 768, 7, 1, false, 1.0f, 0.0f, false);
 
     (void)strix_context_destroy(ctx);
     std::printf("test_trellis_parity: %s\n", all_ok ? "PASS" : "FAIL");

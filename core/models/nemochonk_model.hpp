@@ -373,6 +373,7 @@ private:
 
     bool use_graphs_ = true;
     bool capturing_graph_ = false;
+    bool engine_poisoned_ = false;
     std::vector<size_t> mqa_layer_indices_;
     std::unordered_map<LinearPlanKey, strix_linear_plan, LinearPlanKeyHash> linear_plans_;
 

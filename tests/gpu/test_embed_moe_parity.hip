@@ -822,7 +822,7 @@ int main(int argc, char** argv) {
     all_ok &= test_synth_moe(
         "synth_moe_mixed_bits", 256, 512, 8, {3, 4, 5, 6, 3, 4, 5, 6}, 4, 2, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
-        "synth_moe_wmma_bm64_t140", 256, 512, 8, std::vector<int>(8, 4), 4, 140, 16.0f, 3.16f, stream);
+        "synth_moe_wmma_bm64_t80", 256, 512, 8, std::vector<int>(8, 4), 4, 80, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
         "synth_moe_uniform_k4_t6", 256, 512, 8, std::vector<int>(8, 4), 4, 6, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
@@ -836,6 +836,17 @@ int main(int argc, char** argv) {
         "synth_moe_b1_low_avg_t20", 256, 512, 128, std::vector<int>(128, 4), 4, 20, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
         "synth_moe_wmma_bm128_t160", 256, 512, 8, std::vector<int>(8, 4), 4, 160, 16.0f, 3.16f, stream);
+    // Fix-pass regression tests: Path B1 split2/nosplit/count=8, Path A nosplit, Path B2 BM=128
+    all_ok &= test_synth_moe(
+        "synth_moe_b1_w2split2_t2", 256, 512, 8, std::vector<int>(8, 4), 4, 2, 16.0f, 3.16f, stream);
+    all_ok &= test_synth_moe(
+        "synth_moe_b1_w2nosplit_t3", 256, 512, 8, std::vector<int>(8, 4), 4, 3, 16.0f, 3.16f, stream);
+    all_ok &= test_synth_moe(
+        "synth_moe_b1_count8_t8", 128, 256, 2, std::vector<int>(2, 4), 2, 8, 16.0f, 3.16f, stream);
+    all_ok &= test_synth_moe(
+        "synth_moe_t1_nosplit", 256, 512, 70, std::vector<int>(70, 4), 65, 1, 16.0f, 3.16f, stream);
+    all_ok &= test_synth_moe(
+        "synth_moe_wmma_bm128_t210", 128, 256, 4, std::vector<int>(4, 4), 2, 210, 16.0f, 3.16f, stream);
 
     if (!real_model_dir.empty()) {
         all_ok &= test_real_model(real_model_dir, stream);

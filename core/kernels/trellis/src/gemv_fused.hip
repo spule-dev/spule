@@ -20,7 +20,7 @@ __global__ void fused_input_kernel(const uint32_t* __restrict__ packed,
     const float* __restrict__ original,const uint16_t* __restrict__ suh,
     float* __restrict__ partial,int input,int output,int total_rows,int splits,
     int codebook,_Float16* debug_a,float* debug_h,FusedCompletion done={}) {
-    extern __shared__ _Float16 cache[];
+    extern __shared__ __attribute__((aligned(16))) _Float16 cache[];
     const int wave=threadIdx.x/32,lane=threadIdx.x&31;
     const int beginH=(input/128)*blockIdx.y/splits;
     const int endH=(input/128)*(blockIdx.y+1)/splits;
@@ -44,10 +44,13 @@ __global__ void fused_input_kernel(const uint32_t* __restrict__ packed,
         }
     }
     __syncthreads(); // All four waves, including empty H chunks.
-    const int tile_n = (Mul1 && Bits >= 2)
-        ? __builtin_amdgcn_readfirstlane(int(blockIdx.x) * 4 + wave)
-        : (blockIdx.x * 4 + wave);
-    const int begin = beginH * 8, end = endH * 8, rows = 1;
+    int tile_n;
+    if constexpr (Mul1 && Bits >= 2) {
+        tile_n = __builtin_amdgcn_readfirstlane(int(blockIdx.x) * 4 + wave);
+    } else {
+        tile_n = blockIdx.x * 4 + wave;
+    }
+    const int begin = beginH * 8, end = endH * 8;
     float sums[1][2] = {};
     if constexpr (Mul1 && Bits >= 2) {
         if (begin < end) {
@@ -77,6 +80,7 @@ __global__ void fused_input_kernel(const uint32_t* __restrict__ packed,
             }
         }
     } else {
+        const int rows = 1;
         for(int k=begin;k<end;++k) {
             optimized::AlignedLane<Bits,true> tile(packed+(size_t(k)*(output/16)+tile_n)*Bits*8);
             // Each activation pair is shared by the low and high output columns.
@@ -113,7 +117,9 @@ __global__ void fused_input_kernel(const uint32_t* __restrict__ packed,
     }
     if constexpr(Complete) {
         __shared__ bool last;
-        // Every writing wave releases its partials before the CTA's single arrival.
+        // gfx1151: agent-scope release drains wave GL0 writes before s_barrier; thread 0 uses a
+        // GL2-coherent agent-scope ACQ_REL fetch_add and only the winning CTA issues ACQUIRE before
+        // reading partials. Counter resets to 0 before exit for serialized plan launches.
         __builtin_amdgcn_fence(__ATOMIC_RELEASE,"agent");
         __syncthreads();
         const int group=blockIdx.x/2;
@@ -129,9 +135,9 @@ __global__ void fused_input_kernel(const uint32_t* __restrict__ packed,
         // output_transform for row 0 of this group. Each of the 128 threads folds one column: the same sum as
         // output_transform's (from +0, ascending splits), with the loads issued eight splits at a time.
         __shared__ float folded[128];
-        const int begin=group*128;
+        const int group_begin=group*128;
         {
-            const float* column=partial+begin+threadIdx.x;
+            const float* column=partial+group_begin+threadIdx.x;
             const size_t stride=size_t(total_rows)*output;
             float sum=0;
             for(int s0=0;s0<splits;s0+=8) {
@@ -151,7 +157,7 @@ __global__ void fused_input_kernel(const uint32_t* __restrict__ packed,
         hadamard128(values);
         #pragma unroll
         for(int j=0;j<4;++j) {
-            const int channel=begin+lane+32*j;
+            const int channel=group_begin+lane+32*j;
             float value=values[j]*__half2float(__ushort_as_half(done.svh[channel]));
             if(done.bias) value+=done.bias[channel];
             value*=done.alpha;

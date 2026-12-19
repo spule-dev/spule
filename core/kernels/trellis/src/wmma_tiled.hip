@@ -1,5 +1,6 @@
 // Register-blocked, double-buffered WMMA prefill core for gfx1151.
-// Modified by spule-dev (2026): extended policy_tile() dispatch for K=2..8 and rows>=32.
+// Modified by spule-dev (2026): extended policy_tile() dispatch for K=2..8, rows>=32,
+// and 40-block occupancy fallback.
 // Numerics are those of wmma_core (gemm.hip): every output accumulates the
 // split's K16 tiles in ascending order with v_wmma_f32_16x16x16_f16 from +0,
 // on the same decoded FP16 Q and the same FP16 input. Only the decomposition
@@ -346,13 +347,13 @@ hipError_t launch_bits(const DeviceWeights& w, const _Float16* input, float* par
 
 // Measured policy (7 EAQ tensors x M128-4096, cb2 K5/K6, every tile; README per-rank shapes
 // confirmed in the final ABA). Within 1.2 % of the best tile on average, worst 1.19x, and faster
-// than wmma_core in every measured cell. -1 = keep wmma_core (fewer than 128 rows: unmeasured).
+// than wmma_core in every measured cell. -1 = keep wmma_core (rows < 32).
 int policy_tile(const DeviceWeights& w, int rows, int splits) {
     if (rows < 32 || w.codebook != 2 || w.bits < 2 || w.bits > 8) return -1;
     auto blk = [&](int t) -> long {
         const auto& c = configs[t];
         return (w.output % c.bn == 0)
-                   ? long((rows + c.bm - 1) / c.bm) * (w.output / c.bn) * splits
+                   ? ((long(rows) + c.bm - 1) / c.bm) * (w.output / c.bn) * splits
                    : 0L;
     };
     if (rows >= 256) {
@@ -436,7 +437,7 @@ bool wmma_tiled_fuse_selected(const DeviceWeights& w, int rows, int splits) {
     if (!wmma_tiled_fuses_output(w, rows, splits, tile)) return false;
     if (mode == 1) return true;
     const auto& c = wmma_tiled::configs[tile];
-    const long blocks = long((rows + c.bm - 1) / c.bm) * (w.output / c.bn) * splits;
+    const long blocks = ((long(rows) + c.bm - 1) / c.bm) * (w.output / c.bn) * splits;
     return blocks >= fused_min_blocks();
 }
 #ifdef STRIX_TRELLIS_WMMA_PROBE
