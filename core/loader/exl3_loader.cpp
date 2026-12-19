@@ -123,6 +123,11 @@ bool decode_linear_spec(
               " (K=" + std::to_string(bits) + ")";
         return false;
     }
+    if (input_dim > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
+        output_dim > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        err = "EXL3 linear dimensions exceed INT32_MAX: " + std::string(prefix);
+        return false;
+    }
     if ((input_dim % 128u) != 0 || (output_dim % 128u) != 0) {
         err = "EXL3 linear dimensions must be multiples of 128: " + std::string(prefix);
         return false;
@@ -278,21 +283,59 @@ bool build_exl3_inventory(
                 err = "quantized embedding trellis invalid: " + tv.name;
                 return false;
             }
-            if ((sv.dtype != DType::F16 && sv.dtype != DType::BF16) || sv.shape.size() != 2 ||
+            if (sv.dtype != DType::F16 || sv.shape.size() != 2 ||
                 sv.shape[0] <= 0 || sv.shape[1] <= 0) {
-                err = "quantized embedding signs invalid: " + sv.name;
+                err = "quantized embedding signs invalid (must be 2D F16): " + sv.name;
                 return false;
             }
             const int64_t groups = sv.shape[0];
             const int64_t group_size = sv.shape[1];
+            if (group_size != 32 && group_size != 64 && group_size != 128 && group_size != 256) {
+                err = "quantized embedding unsupported group_size: " + sv.name;
+                return false;
+            }
+            if (tv.shape[0] > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) ||
+                groups > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) ||
+                groups > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) / group_size) {
+                err = "quantized embedding dimensions exceed uint32_t: " + tv.name;
+                return false;
+            }
             if ((tv.shape[1] % groups) != 0) {
                 err = "quantized embedding trellis width not divisible by signs groups: " + tv.name;
                 return false;
             }
             const int64_t stride_i16 = tv.shape[1] / groups;
-            uint32_t bits = 0;
-            if (stride_i16 > 1 && ((stride_i16 - 1) * 16) % group_size == 0) {
-                bits = static_cast<uint32_t>(((stride_i16 - 1) * 16) / group_size);
+            if (stride_i16 <= 1 || ((stride_i16 - 1) * 16) % group_size != 0) {
+                err = "quantized embedding invalid stride_i16: " + tv.name;
+                return false;
+            }
+            const int64_t bits_i64 = ((stride_i16 - 1) * 16) / group_size;
+            if (bits_i64 < 1 || bits_i64 > 8) {
+                err = "quantized embedding bits out of supported range [1..8]: " + tv.name;
+                return false;
+            }
+
+            const std::string mul1_name = std::string(prefix) + std::string(kSuffixMul1);
+            const std::string mcg_name = std::string(prefix) + std::string(kSuffixMcg);
+            const bool has_mul1 = (name_to_idx.find(mul1_name) != name_to_idx.end());
+            const bool has_mcg = (name_to_idx.find(mcg_name) != name_to_idx.end());
+            if (has_mul1 && has_mcg) {
+                err = "quantized embedding has both .mul1 and .mcg markers: " + std::string(prefix);
+                return false;
+            }
+            if (has_mcg) {
+                err = "quantized embedding only supports mul1 codebook: " + std::string(prefix);
+                return false;
+            }
+            if (has_mul1) {
+                const size_t midx = name_to_idx.at(mul1_name);
+                const TensorView& mv = tensors[midx];
+                if ((mv.dtype != DType::I32 && mv.dtype != DType::U32) || mv.nbytes != 4 ||
+                    read_le32(mv.data) != STRIX_EXL3_MARKER_MUL1) {
+                    err = "quantized embedding .mul1 marker invalid: " + mv.name;
+                    return false;
+                }
+                consumed[midx] = 1;
             }
 
             Exl3EmbedSpec es;
@@ -302,7 +345,8 @@ bool build_exl3_inventory(
             es.group_size = static_cast<uint32_t>(group_size);
             es.hidden_size = static_cast<uint32_t>(groups * group_size);
             es.stride_i16 = static_cast<uint32_t>(stride_i16);
-            es.bits = bits;
+            es.bits = static_cast<uint32_t>(bits_i64);
+            es.codebook = STRIX_CODEBOOK_MUL1;
             es.trellis = &tv;
             es.signs = &sv;
             out.embeddings.push_back(std::move(es));
@@ -373,10 +417,11 @@ bool prepare_dense_exl3_linear(
         } else {
             const size_t n = spec.output_dim;
             bias_f32.resize(n);
-            const auto* src16 = reinterpret_cast<const uint16_t*>(spec.bias->data);
             for (size_t i = 0; i < n; ++i) {
-                bias_f32[i] = (spec.bias->dtype == DType::F16) ? fp16_to_f32(src16[i])
-                                                               : bf16_to_f32(src16[i]);
+                uint16_t bits = 0;
+                std::memcpy(&bits, spec.bias->data + i * 2u, 2u);
+                bias_f32[i] = (spec.bias->dtype == DType::F16) ? fp16_to_f32(bits)
+                                                               : bf16_to_f32(bits);
             }
             bias_region.data = bias_f32.data();
             bias_region.bytes = static_cast<uint64_t>(bias_f32.size() * sizeof(float));

@@ -4,6 +4,7 @@
 #ifndef SPULE_LOADER_JSON_LITE_HPP
 #define SPULE_LOADER_JSON_LITE_HPP
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -53,7 +54,12 @@ public:
             return int_val_;
         }
         if (kind_ == Kind::Double) {
-            return static_cast<int64_t>(double_val_);
+            if (std::isfinite(double_val_) &&
+                double_val_ >= -9223372036854775808.0 &&
+                double_val_ < 9223372036854775808.0) {
+                return static_cast<int64_t>(double_val_);
+            }
+            return fallback;
         }
         return fallback;
     }

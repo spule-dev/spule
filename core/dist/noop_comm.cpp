@@ -3,6 +3,8 @@
 
 #include "dist/comm.hpp"
 
+#include <hip/hip_runtime.h>
+
 #include <cstring>
 
 namespace spule::dist {
@@ -33,7 +35,7 @@ public:
         const void* send_buf,
         void* recv_buf,
         size_t bytes_per_rank,
-        void* /*stream*/) override {
+        void* stream) override {
         if (bytes_per_rank == 0) {
             return SPULE_OK;
         }
@@ -41,7 +43,15 @@ public:
             return SPULE_ERR_INVALID_ARG;
         }
         if (send_buf != recv_buf) {
-            std::memcpy(recv_buf, send_buf, bytes_per_rank);
+            const hipError_t rc = hipMemcpyAsync(
+                recv_buf,
+                send_buf,
+                bytes_per_rank,
+                hipMemcpyDeviceToDevice,
+                static_cast<hipStream_t>(stream));
+            if (rc != hipSuccess) {
+                return SPULE_ERR_HIP;
+            }
         }
         return SPULE_OK;
     }

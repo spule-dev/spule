@@ -147,6 +147,8 @@ struct NemoChonkSession {
     bool has_mtp = false;
     bool has_pending_logits = false;
     bool has_pending_token = false;
+    bool rng_seeded = false;
+    bool poisoned = false;
     uint32_t pending_token = 0;
     uint64_t rng_state = 0x9E3779B97F4A7C15ull;
     std::vector<uint32_t> recent_tokens;
@@ -175,6 +177,7 @@ public:
     bool has_mtp() const noexcept { return mtp_.present; }
     bool kv_fp8() const noexcept { return kv_fp8_; }
     uint32_t mtp_drafts() const noexcept { return mtp_drafts_; }
+    void sync_stream() noexcept;
 
     SpuleStatus create_session(std::unique_ptr<NemoChonkSession>& out, std::string& err);
     SpuleStatus fork_session(const NemoChonkSession& src,
@@ -269,6 +272,7 @@ private:
                        float* d_out,
                        int pos0,
                        int n_tokens,
+                       int top_k,
                        bool cache_only,
                        std::string& err);
 

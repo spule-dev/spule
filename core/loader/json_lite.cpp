@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cerrno>
 #include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -258,11 +259,9 @@ public:
             }
         }
 
-        std::string tmp(start, static_cast<size_t>(p_ - start));
-        errno = 0;
-        char* endptr = nullptr;
-        const double d = std::strtod(tmp.c_str(), &endptr);
-        if (endptr != tmp.c_str() + tmp.size() || errno == ERANGE) {
+        double d = 0.0;
+        auto res = std::from_chars(start, p_, d);
+        if (res.ec != std::errc() || res.ptr != p_ || !std::isfinite(d)) {
             return fail(err, "floating-point parse error");
         }
         out = JsonValue(d);
@@ -523,18 +522,29 @@ bool parse_json(std::string_view input, JsonValue& out, std::string& err) {
 }
 
 bool parse_json_file(const std::string& path, JsonValue& out, std::string& err) {
+    constexpr size_t kMaxJsonFileBytes = 256u * 1024u * 1024u;
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) {
         err = "failed to open JSON file: " + path;
         return false;
     }
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    if (!ifs.good() && !ifs.eof()) {
+    std::string text;
+    char buf[65536];
+    while (ifs) {
+        ifs.read(buf, sizeof(buf));
+        const std::streamsize got = ifs.gcount();
+        if (got > 0) {
+            if (text.size() + static_cast<size_t>(got) > kMaxJsonFileBytes) {
+                err = "JSON file exceeds maximum size limit (256 MiB): " + path;
+                return false;
+            }
+            text.append(buf, static_cast<size_t>(got));
+        }
+    }
+    if (!ifs.eof()) {
         err = "failed to read JSON file: " + path;
         return false;
     }
-    const std::string text = oss.str();
     return parse_json(text, out, err);
 }
 

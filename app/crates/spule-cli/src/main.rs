@@ -95,7 +95,7 @@ fn run_inspect(model: Option<String>, do_selftest: bool) -> Result<(), String> {
 }
 
 fn run_bench(model: String) -> Result<(), String> {
-    let mut engine =
+    let engine =
         Engine::open(&EngineConfig::new(&model)).map_err(|e| format!("open({model}) failed: {e}"))?;
     let info = engine.info().map_err(|e| format!("info failed: {e}"))?;
     let mut session = engine

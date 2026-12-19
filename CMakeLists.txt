@@ -23,8 +23,6 @@ set(CMAKE_HIP_STANDARD 17)
 set(CMAKE_HIP_STANDARD_REQUIRED ON)
 
 find_package(hip CONFIG REQUIRED)
-find_package(hipblas CONFIG QUIET)
-find_package(hipblaslt CONFIG QUIET)
 
 # Resolve ROCm lib directory for RPATH and Rust FFI link metadata.
 set(SPULE_ROCM_ROOT "")
@@ -38,6 +36,9 @@ elseif(TARGET hip::host)
     list(GET _spule_hip_inc 0 _spule_hip_inc0)
     get_filename_component(SPULE_ROCM_ROOT "${_spule_hip_inc0}/.." ABSOLUTE)
   endif()
+endif()
+if(NOT SPULE_ROCM_ROOT)
+  message(FATAL_ERROR "Could not resolve SPULE_ROCM_ROOT from CMAKE_HIP_COMPILER_ROCM_ROOT, ROCM_PATH, or hip::host")
 endif()
 set(SPULE_ROCM_LIB_DIR "${SPULE_ROCM_ROOT}/lib")
 
@@ -67,9 +68,15 @@ if(NOT SPULE_ENABLE_RDMA STREQUAL "OFF")
   endif()
 endif()
 
+set(_spule_rpath "${SPULE_ROCM_LIB_DIR}")
+if(SPULE_HAVE_RDMA AND SPULE_IBVERBS_LIB_DIR AND
+   NOT SPULE_IBVERBS_LIB_DIR STREQUAL "/usr/lib/x86_64-linux-gnu" AND
+   NOT SPULE_IBVERBS_LIB_DIR STREQUAL "/usr/lib")
+  list(APPEND _spule_rpath "${SPULE_IBVERBS_LIB_DIR}")
+endif()
+
 message(STATUS "spule HIP arch: ${CMAKE_HIP_ARCHITECTURES}")
 message(STATUS "spule ROCm lib dir: ${SPULE_ROCM_LIB_DIR}")
-message(STATUS "spule hipblas found: ${hipblas_FOUND}, hipblaslt found: ${hipblaslt_FOUND}")
 message(STATUS "spule RDMA (libibverbs): ${SPULE_HAVE_RDMA} (${_spule_ibverbs_library})")
 
 # Cherry-picked Apache-2.0 strix-trellis core runtime (compiled with -ffp-contract=off).
@@ -173,7 +180,7 @@ if(SPULE_BUILD_BENCH)
   target_link_libraries(spule_core_bench PRIVATE spule_core)
   target_compile_options(spule_core_bench PRIVATE -Wall -Wextra -Wpedantic)
   set_target_properties(spule_core_bench PROPERTIES
-    BUILD_RPATH "${SPULE_ROCM_LIB_DIR}"
+    BUILD_RPATH "${_spule_rpath}"
   )
 endif()
 
@@ -183,9 +190,10 @@ if(SPULE_BUILD_TESTS)
   target_link_libraries(spule_test_abi_contract PRIVATE spule_core)
   target_compile_options(spule_test_abi_contract PRIVATE -Wall -Wextra -Wpedantic)
   set_target_properties(spule_test_abi_contract PROPERTIES
-    BUILD_RPATH "${SPULE_ROCM_LIB_DIR}"
+    BUILD_RPATH "${_spule_rpath}"
   )
   add_test(NAME abi_contract COMMAND spule_test_abi_contract)
+  set_tests_properties(abi_contract PROPERTIES LABELS cpu)
 
   add_executable(spule_test_loader_synthetic tests/cpu/test_loader_synthetic.cpp)
   target_include_directories(spule_test_loader_synthetic
@@ -196,9 +204,10 @@ if(SPULE_BUILD_TESTS)
   target_link_libraries(spule_test_loader_synthetic PRIVATE spule_core)
   target_compile_options(spule_test_loader_synthetic PRIVATE -Wall -Wextra -Wpedantic)
   set_target_properties(spule_test_loader_synthetic PROPERTIES
-    BUILD_RPATH "${SPULE_ROCM_LIB_DIR}"
+    BUILD_RPATH "${_spule_rpath}"
   )
   add_test(NAME loader_synthetic COMMAND spule_test_loader_synthetic)
+  set_tests_properties(loader_synthetic PROPERTIES LABELS cpu)
 
   add_executable(spule_test_trellis_parity tests/gpu/test_trellis_parity.hip)
   target_include_directories(spule_test_trellis_parity
@@ -210,8 +219,10 @@ if(SPULE_BUILD_TESTS)
   target_link_libraries(spule_test_trellis_parity PRIVATE spule_core)
   target_compile_options(spule_test_trellis_parity PRIVATE -O3 -ffp-contract=off -Wno-unused-command-line-argument)
   set_target_properties(spule_test_trellis_parity PROPERTIES
-    BUILD_RPATH "${SPULE_ROCM_LIB_DIR}"
+    BUILD_RPATH "${_spule_rpath}"
   )
+  add_test(NAME trellis_parity COMMAND spule_test_trellis_parity)
+  set_tests_properties(trellis_parity PROPERTIES LABELS gpu TIMEOUT 600)
 
   add_executable(spule_test_embed_moe_parity tests/gpu/test_embed_moe_parity.hip)
   target_include_directories(spule_test_embed_moe_parity
@@ -223,8 +234,10 @@ if(SPULE_BUILD_TESTS)
   target_link_libraries(spule_test_embed_moe_parity PRIVATE spule_core)
   target_compile_options(spule_test_embed_moe_parity PRIVATE -O3 -ffp-contract=off -Wno-unused-command-line-argument)
   set_target_properties(spule_test_embed_moe_parity PROPERTIES
-    BUILD_RPATH "${SPULE_ROCM_LIB_DIR}"
+    BUILD_RPATH "${_spule_rpath}"
   )
+  add_test(NAME embed_moe_parity COMMAND spule_test_embed_moe_parity)
+  set_tests_properties(embed_moe_parity PROPERTIES LABELS gpu TIMEOUT 600)
 
   add_executable(spule_test_nemochonk_ops tests/gpu/test_nemochonk_ops.hip)
   target_include_directories(spule_test_nemochonk_ops
@@ -234,8 +247,10 @@ if(SPULE_BUILD_TESTS)
   target_link_libraries(spule_test_nemochonk_ops PRIVATE spule_core)
   target_compile_options(spule_test_nemochonk_ops PRIVATE -O3 -ffp-contract=off -Wno-unused-command-line-argument)
   set_target_properties(spule_test_nemochonk_ops PROPERTIES
-    BUILD_RPATH "${SPULE_ROCM_LIB_DIR}"
+    BUILD_RPATH "${_spule_rpath}"
   )
+  add_test(NAME nemochonk_ops COMMAND spule_test_nemochonk_ops)
+  set_tests_properties(nemochonk_ops PROPERTIES LABELS gpu TIMEOUT 600)
 endif()
 
 # Emit link metadata consumed by app/crates/spule-ffi/build.rs.

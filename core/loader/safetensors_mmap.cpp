@@ -62,7 +62,9 @@ size_t dtype_size(DType dt) noexcept {
         case DType::U8:
         case DType::BOOL:
             return 1;
+        case DType::F64:
         case DType::I64:
+        case DType::U64:
             return 8;
         case DType::Unknown:
             return 0;
@@ -77,7 +79,9 @@ const char* dtype_name(DType dt) noexcept {
         case DType::BF16: return "BF16";
         case DType::F8_E4M3: return "F8_E4M3";
         case DType::F8_E5M2: return "F8_E5M2";
+        case DType::F64: return "F64";
         case DType::I64: return "I64";
+        case DType::U64: return "U64";
         case DType::I32: return "I32";
         case DType::I16: return "I16";
         case DType::I8: return "I8";
@@ -96,7 +100,9 @@ DType parse_dtype(std::string_view s) noexcept {
     if (s == "BF16") return DType::BF16;
     if (s == "F8_E4M3") return DType::F8_E4M3;
     if (s == "F8_E5M2") return DType::F8_E5M2;
+    if (s == "F64") return DType::F64;
     if (s == "I64") return DType::I64;
+    if (s == "U64") return DType::U64;
     if (s == "I32") return DType::I32;
     if (s == "I16") return DType::I16;
     if (s == "I8") return DType::I8;
@@ -108,11 +114,19 @@ DType parse_dtype(std::string_view s) noexcept {
 }
 
 int64_t TensorView::numel() const noexcept {
-    int64_t n = 1;
+    uint64_t n = 1;
     for (int64_t d : shape) {
-        n *= d;
+        if (d <= 0) {
+            return 0;
+        }
     }
-    return n;
+    for (int64_t d : shape) {
+        if (!checked_mul(n, static_cast<uint64_t>(d), n) ||
+            n > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            return 0;
+        }
+    }
+    return static_cast<int64_t>(n);
 }
 
 SafetensorsArchive::~SafetensorsArchive() {
@@ -161,38 +175,54 @@ void SafetensorsArchive::close() noexcept {
 }
 
 bool SafetensorsArchive::map_shard(const std::string& path, uint32_t shard_index, std::string& err) {
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
+    struct ShardGuard {
+        int fd = -1;
+        void* mapped = MAP_FAILED;
+        size_t len = 0;
+        ~ShardGuard() {
+            if (mapped != MAP_FAILED && len > 0) ::munmap(mapped, len);
+            if (fd >= 0) ::close(fd);
+        }
+    } guard;
+
+    guard.fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
+    if (guard.fd < 0) {
         err = "failed to open shard " + path + ": " + std::strerror(errno);
         return false;
     }
 
     struct stat st{};
-    if (::fstat(fd, &st) != 0) {
+    if (::fstat(guard.fd, &st) != 0) {
         err = "fstat failed on " + path + ": " + std::strerror(errno);
-        ::close(fd);
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        err = "safetensors shard is not a regular file: " + path;
         return false;
     }
     if (st.st_size < 8) {
         err = "safetensors shard too small (< 8 bytes): " + path;
-        ::close(fd);
         return false;
     }
 
     const size_t file_size = static_cast<size_t>(st.st_size);
-    void* mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (mapped == MAP_FAILED) {
+    guard.mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, guard.fd, 0);
+    if (guard.mapped == MAP_FAILED) {
         err = "mmap failed on " + path + ": " + std::strerror(errno);
-        ::close(fd);
         return false;
     }
+    guard.len = file_size;
+    ::close(guard.fd);
+    guard.fd = -1;
 
     MappedShard shard;
     shard.path = path;
-    shard.fd = fd;
-    shard.base = static_cast<const uint8_t*>(mapped);
+    shard.fd = -1;
+    shard.base = static_cast<const uint8_t*>(guard.mapped);
     shard.file_size = file_size;
     shards_.push_back(std::move(shard));
+    guard.mapped = MAP_FAILED;
+    guard.len = 0;
     total_mapped_bytes_ += static_cast<uint64_t>(file_size);
 
     const uint8_t* base = shards_.back().base;
@@ -224,8 +254,20 @@ bool SafetensorsArchive::map_shard(const std::string& path, uint32_t shard_index
             return false;
         }
         uint64_t elem_count = 1;
+        uint64_t nonzero_prod = 1;
         for (int64_t d : e.shape) {
-            if (d < 0 || !checked_mul(elem_count, static_cast<uint64_t>(d), elem_count)) {
+            if (d < 0) {
+                err = path + ": negative dimension for tensor '" + e.name + "'";
+                return false;
+            }
+            if (d > 0) {
+                if (!checked_mul(nonzero_prod, static_cast<uint64_t>(d), nonzero_prod) ||
+                    nonzero_prod > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                    err = path + ": shape overflow for tensor '" + e.name + "'";
+                    return false;
+                }
+            }
+            if (!checked_mul(elem_count, static_cast<uint64_t>(d), elem_count)) {
                 err = path + ": shape overflow for tensor '" + e.name + "'";
                 return false;
             }
@@ -260,14 +302,15 @@ bool SafetensorsArchive::open(const std::string& model_dir, std::string& err) {
     namespace fs = std::filesystem;
 
     const fs::path root(model_dir);
-    if (!fs::is_directory(root)) {
+    std::error_code ec;
+    if (!fs::is_directory(root, ec) || ec) {
         err = "model path is not a directory: " + model_dir;
         return false;
     }
 
     std::vector<std::string> shard_paths;
     const fs::path index_path = root / "model.safetensors.index.json";
-    if (fs::is_regular_file(index_path)) {
+    if (fs::is_regular_file(index_path, ec) && !ec) {
         JsonValue index_json;
         if (!parse_json_file(index_path.string(), index_json, err)) {
             return false;
@@ -284,7 +327,19 @@ bool SafetensorsArchive::open(const std::string& model_dir, std::string& err) {
                 err = "model.safetensors.index.json has non-string shard filename";
                 return false;
             }
-            unique_shards.insert(shard_val.as_string());
+            const std::string& rel = shard_val.as_string();
+            if (rel.empty() || rel.find('\0') != std::string::npos ||
+                rel.find('\\') != std::string::npos || fs::path(rel).is_absolute()) {
+                err = "model.safetensors.index.json has invalid shard filename";
+                return false;
+            }
+            for (const auto& part : fs::path(rel)) {
+                if (part == ".." || part == ".") {
+                    err = "model.safetensors.index.json has invalid path component in shard filename";
+                    return false;
+                }
+            }
+            unique_shards.insert(rel);
         }
         if (unique_shards.empty()) {
             err = "model.safetensors.index.json lists zero shards";
@@ -294,8 +349,9 @@ bool SafetensorsArchive::open(const std::string& model_dir, std::string& err) {
             shard_paths.push_back((root / rel).string());
         }
     } else {
+        ec.clear();
         const fs::path single = root / "model.safetensors";
-        if (!fs::is_regular_file(single)) {
+        if (!fs::is_regular_file(single, ec) || ec) {
             err = "no model.safetensors.index.json or model.safetensors found in " + model_dir;
             return false;
         }

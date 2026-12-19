@@ -823,6 +823,10 @@ int main(int argc, char** argv) {
         "synth_moe_mixed_bits", 256, 512, 8, {3, 4, 5, 6, 3, 4, 5, 6}, 4, 2, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
         "synth_moe_wmma_bm64_t140", 256, 512, 8, std::vector<int>(8, 4), 4, 140, 16.0f, 3.16f, stream);
+    all_ok &= test_synth_moe(
+        "synth_moe_uniform_k4_t6", 256, 512, 8, std::vector<int>(8, 4), 4, 6, 16.0f, 3.16f, stream);
+    all_ok &= test_synth_moe(
+        "synth_moe_mixed_bits_t70", 128, 256, 4, {3, 4, 5, 6}, 2, 70, 16.0f, 3.16f, stream);
 
     if (!real_model_dir.empty()) {
         all_ok &= test_real_model(real_model_dir, stream);

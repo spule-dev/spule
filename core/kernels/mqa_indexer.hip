@@ -1,5 +1,8 @@
 // Copyright 2026 spule-dev
 // SPDX-License-Identifier: Apache-2.0
+//
+// Ported and adapted from nemochonk-gufo-extension (MIT License,
+// Copyright (c) 2026 NemoChonk Gufo Extension Contributors).
 
 #include "kernels/mqa_indexer.hpp"
 
@@ -197,7 +200,7 @@ __global__ void query_key_tile_kernel(const float* q,
 #pragma unroll
         for (int m = 0; m < 4; ++m)
             keys[k][m] = first + k < end
-                             ? __half2float(cache[(first + k) * 128 + m * 32 + lane])
+                             ? __half2float(cache[static_cast<std::size_t>(first + k) * 128u + m * 32 + lane])
                              : 0.f;
     const float scale = rsqrtf(512.f);
 #pragma unroll
@@ -210,7 +213,7 @@ __global__ void query_key_tile_kernel(const float* q,
             float dots[Keys] = {};
 #pragma unroll
             for (int m = 0; m < 4; ++m) {
-                const float x = q[(t * 4 + h) * 128 + m * 32 + lane];
+                const float x = q[(static_cast<std::size_t>(t) * 4u + h) * 128u + m * 32 + lane];
 #pragma unroll
                 for (int k = 0; k < Keys; ++k)
                     dots[k] = fmaf(x, keys[k][m], dots[k]);
@@ -225,7 +228,8 @@ __global__ void query_key_tile_kernel(const float* q,
 #pragma unroll
             for (int k = 0; k < Keys; ++k)
                 if (first + k < stride)
-                    scores[t * stride + first + k] = first + k <= pos0 + t ? total[k] : -FLT_MAX;
+                    scores[static_cast<std::size_t>(t) * stride + first + k] =
+                        first + k <= pos0 + t ? total[k] : -FLT_MAX;
         }
     }
 }
@@ -454,7 +458,7 @@ __global__ void radix_histogram_kernel(const float* scores,
     const int start = static_cast<int>(blockIdx.x) * span;
     const int end = min(valid, start + span);
     for (int j = start + tid; j < end; j += 256) {
-        const unsigned key = float_to_ordered_u32(scores[t * stride + j]);
+        const unsigned key = float_to_ordered_u32(scores[static_cast<std::size_t>(t) * stride + j]);
         if ((key & mask) == prefix) atomicAdd(&bins[(key >> shift) & 255], 1u);
     }
     __syncthreads();
@@ -525,7 +529,7 @@ __global__ void radix_gather_kernel(const float* scores,
     }
     for (int base = first; base < end; base += 32) {
         const int j = base + lane;
-        const unsigned key = j < end ? float_to_ordered_u32(scores[t * stride + j]) : 0;
+        const unsigned key = j < end ? float_to_ordered_u32(scores[static_cast<std::size_t>(t) * stride + j]) : 0;
         const unsigned high = __ballot(j < end && key > threshold);
         const unsigned same = __ballot(j < end && key == threshold);
         if constexpr (Write) {
@@ -533,7 +537,8 @@ __global__ void radix_gather_kernel(const float* scores,
             if (j < end && key >= threshold) {
                 const unsigned dest = key > threshold ? gt + __popc(high & before)
                                                       : eq + __popc(same & before);
-                if (dest < static_cast<unsigned>(top_k)) output[t * top_k + dest] = j;
+                if (dest < static_cast<unsigned>(top_k))
+                    output[static_cast<std::size_t>(t) * top_k + dest] = j;
             }
         }
         gt += __popc(high);
@@ -566,7 +571,7 @@ __launch_bounds__(256, 2) __global__
     const int t = static_cast<int>(blockIdx.y);
     const int wave = static_cast<int>(threadIdx.x) / 32;
     const int lane = static_cast<int>(threadIdx.x) % 32;
-    const int base = (t * heads + 2 * static_cast<int>(blockIdx.x)) * kMqaDim;
+    const std::size_t base = (static_cast<std::size_t>(t) * heads + 2 * static_cast<int>(blockIdx.x)) * kMqaDim;
     float query[2][8], acc[2][8] = {};
     float mx[2] = {-FLT_MAX, -FLT_MAX}, sum[2] = {};
 #pragma unroll
@@ -576,9 +581,9 @@ __launch_bounds__(256, 2) __global__
             query[h][d] = q[base + h * kMqaDim + lane * 8 + d] * scale;
 
     for (int i = wave; i < top_k; i += 8) {
-        const int j = indices[t * top_k + i];
+        const int j = indices[static_cast<std::size_t>(t) * top_k + i];
         if (j < 0 || j > pos0 + t) continue;
-        const int offset = j * kMqaDim + lane * 8;
+        const std::size_t offset = static_cast<std::size_t>(j) * kMqaDim + lane * 8;
         Half8 key, value;
         __builtin_memcpy(&key, __builtin_assume_aligned(k + offset, 16), 16);
         __builtin_memcpy(&value, __builtin_assume_aligned(v + offset, 16), 16);
@@ -683,6 +688,7 @@ __launch_bounds__(128, 2) __global__
         sh_m[tid] = -FLT_MAX;
         sh_l[tid] = 0.0f;
     }
+    __syncthreads();
 
     const int valid_kv = pos0 + t + 1;
     const bool sparse = (topk_indices != nullptr);
@@ -1321,7 +1327,8 @@ __launch_bounds__(256, 2) __global__
 
     const float scale = rsqrtf(static_cast<float>(idx_heads * idx_dim));
     const std::uint8_t* row = idx_k_cache + static_cast<std::size_t>(j) * kFp8IdxRowBytes;
-    const float ks = *reinterpret_cast<const float*>(row + 128u);
+    float ks = 0.0f;
+    std::memcpy(&ks, row + 128u, sizeof(float));
     std::uint32_t k4 = 0u;
     std::memcpy(&k4, row + lane * 4, 4);
     const float kv0 = e4m3_to_f32(k4 & 0xFFu);
@@ -1334,7 +1341,8 @@ __launch_bounds__(256, 2) __global__
 
     float total = 0.0f;
     for (int h = 0; h < idx_heads; ++h) {
-        const float4 qv = *reinterpret_cast<const float4*>(qt + h * idx_dim + lane * 4);
+        float4 qv;
+        std::memcpy(&qv, qt + static_cast<std::size_t>(h) * idx_dim + lane * 4, sizeof(float4));
         float dot = fmaf(qv.x, kv0, fmaf(qv.y, kv1, fmaf(qv.z, kv2, qv.w * kv3)));
         dot = wave32_sum(dot);
         total = fmaf(fmaxf(dot, 0.0f), wt[h] * scale, total);
@@ -1621,6 +1629,7 @@ __launch_bounds__(128, 2) __global__
         sh_m[tid] = -FLT_MAX;
         sh_l[tid] = 0.0f;
     }
+    __syncthreads();
 
     const int valid_kv = pos0 + t + 1;
     const bool sparse = (topk_indices != nullptr);
@@ -2206,7 +2215,7 @@ bool launch_indexer_scores(const float* q,
                            hipStream_t stream,
                            bool tiled) {
     if (n <= 0) return true;
-    if (dim > 128 || stride < pos0 + n) return false;
+    if (dim <= 0 || dim > 128 || (dim & 31) != 0 || heads <= 0 || stride < pos0 + n) return false;
     const auto* cache = reinterpret_cast<const __half*>(keys);
     const int blocks = (stride + 7) / 8;
     if (tiled && heads == 4 && dim == 128) {
@@ -2300,7 +2309,7 @@ bool launch_indexer_scores_fp8(const float* q,
                                hipStream_t stream,
                                bool tiled) {
     if (n <= 0) return true;
-    if (dim != 128 || stride < pos0 + n) return false;
+    if (dim != 128 || heads <= 0 || stride < pos0 + n) return false;
     if (tiled && heads == 4 && dim == 128 &&
         (reinterpret_cast<std::uintptr_t>(q) & 15u) == 0u) {
         if (n >= 5 && is_rdna3_idx_device()) {
@@ -2490,7 +2499,7 @@ bool launch_mqa_attention(const float* q,
                           MqaSplitScratch* split_scratch,
                           bool wmma_mqa) {
     if (n_tokens <= 0) return true;
-    if (head_dim != kMqaDim) return false;
+    if (head_dim != kMqaDim || (topk_indices != nullptr && top_k <= 0)) return false;
     if (wmma_mqa && n_heads == 16 && head_dim == 256 &&
         (reinterpret_cast<std::uintptr_t>(q) & 15u) == 0u &&
         (reinterpret_cast<std::uintptr_t>(k_cache) & 15u) == 0u &&
@@ -2613,7 +2622,8 @@ bool launch_mqa_attention_fp8(const float* q,
                               MqaSplitScratch* split_scratch,
                               bool wmma_mqa) {
     if (n_tokens <= 0) return true;
-    if (head_dim != kMqaDim || (reinterpret_cast<std::uintptr_t>(kv_cache) & 15u) != 0u) {
+    if (head_dim != kMqaDim || (topk_indices != nullptr && top_k <= 0) ||
+        (reinterpret_cast<std::uintptr_t>(kv_cache) & 15u) != 0u) {
         return false;
     }
     if (wmma_mqa && n_heads == 16 && (reinterpret_cast<std::uintptr_t>(q) & 15u) == 0u) {

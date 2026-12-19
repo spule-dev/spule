@@ -43,6 +43,7 @@ struct Exl3EmbedSpec {
     uint32_t group_size = 0;
     uint32_t stride_i16 = 0;
     uint32_t bits = 0;
+    strix_codebook codebook = STRIX_CODEBOOK_MUL1;
     const TensorView* trellis = nullptr;
     const TensorView* signs = nullptr;
 };

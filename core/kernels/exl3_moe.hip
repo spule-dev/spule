@@ -1607,8 +1607,16 @@ hipError_t launch_exl3_moe(
     const auto& l2 = params.w2_bank->layout;
     const uint32_t I = l1.input_dim;
     const uint32_t H = l1.output_dim;
-    if (l1.num_experts == 0 || l1.num_experts != l2.num_experts || l2.input_dim != H ||
+    if (l1.num_experts == 0 || l1.num_experts != l2.num_experts ||
+        I == 0 || H == 0 || l2.input_dim != H ||
         l2.output_dim != I || (I % 128u) != 0 || (H % 128u) != 0) {
+        return hipErrorInvalidValue;
+    }
+    if ((reinterpret_cast<uintptr_t>(params.d_workspace) & 15u) != 0u) {
+        return hipErrorInvalidValue;
+    }
+    if (static_cast<uint64_t>(params.num_tokens) * params.top_k >
+        static_cast<uint64_t>(UINT32_MAX)) {
         return hipErrorInvalidValue;
     }
 

@@ -4,6 +4,7 @@
 #include "loader/hf_config.hpp"
 
 #include <filesystem>
+#include <limits>
 
 #include "loader/json_lite.hpp"
 
@@ -11,18 +12,24 @@ namespace spule::loader {
 
 namespace {
 
+uint32_t clamp_u32(int64_t x) noexcept {
+    if (x <= 0) return 0u;
+    if (x > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+        return std::numeric_limits<uint32_t>::max();
+    }
+    return static_cast<uint32_t>(x);
+}
+
 uint32_t get_u32_either(
     const JsonValue& primary,
     const JsonValue& fallback,
     std::string_view key,
     uint32_t def = 0) noexcept {
     if (const JsonValue* v = primary.get(key); v && v->is_number()) {
-        const int64_t x = v->as_int(0);
-        return x > 0 ? static_cast<uint32_t>(x) : 0u;
+        return clamp_u32(v->as_int(0));
     }
     if (const JsonValue* v = fallback.get(key); v && v->is_number()) {
-        const int64_t x = v->as_int(0);
-        return x > 0 ? static_cast<uint32_t>(x) : 0u;
+        return clamp_u32(v->as_int(0));
     }
     return def;
 }
@@ -126,7 +133,8 @@ bool load_hf_config(const std::string& model_dir, HfModelConfig& out, std::strin
 
     const fs::path root(model_dir);
     const fs::path cfg_path = root / "config.json";
-    if (!fs::is_regular_file(cfg_path)) {
+    std::error_code ec;
+    if (!fs::is_regular_file(cfg_path, ec) || ec) {
         err = "missing config.json in " + model_dir;
         return false;
     }
@@ -248,13 +256,13 @@ bool load_hf_config(const std::string& model_dir, HfModelConfig& out, std::strin
 
     if (const JsonValue* vis = cfg.get("vision_config"); vis && vis->is_object()) {
         out.has_vision = true;
-        out.vision_hidden_size = static_cast<uint32_t>(vis->get_int("hidden_size", 0));
-        out.vision_intermediate_size = static_cast<uint32_t>(vis->get_int("intermediate_size", 0));
-        out.vision_num_layers = static_cast<uint32_t>(vis->get_int("num_hidden_layers", 0));
-        out.vision_num_heads = static_cast<uint32_t>(vis->get_int("num_attention_heads", 0));
-        out.vision_patch_size = static_cast<uint32_t>(vis->get_int("patch_size", 0));
-        out.vision_image_size = static_cast<uint32_t>(vis->get_int("image_size", 0));
-        out.spatial_merge_size = static_cast<uint32_t>(
+        out.vision_hidden_size = clamp_u32(vis->get_int("hidden_size", 0));
+        out.vision_intermediate_size = clamp_u32(vis->get_int("intermediate_size", 0));
+        out.vision_num_layers = clamp_u32(vis->get_int("num_hidden_layers", 0));
+        out.vision_num_heads = clamp_u32(vis->get_int("num_attention_heads", 0));
+        out.vision_patch_size = clamp_u32(vis->get_int("patch_size", 0));
+        out.vision_image_size = clamp_u32(vis->get_int("image_size", 0));
+        out.spatial_merge_size = clamp_u32(
             vis->get_int("spatial_merge_size", cfg.get_int("spatial_merge_size", 0)));
     }
 
@@ -266,7 +274,8 @@ bool load_hf_config(const std::string& model_dir, HfModelConfig& out, std::strin
     // Some EXL3 checkpoints embed a huge tensor_storage map (tens of MB) there.
     if (!out.quant.present) {
         const fs::path qc_path = root / "quantization_config.json";
-        if (fs::is_regular_file(qc_path)) {
+        std::error_code qc_ec;
+        if (fs::is_regular_file(qc_path, qc_ec) && !qc_ec) {
             JsonValue qc_file;
             if (!parse_json_file(qc_path.string(), qc_file, err)) {
                 return false;

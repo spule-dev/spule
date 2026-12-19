@@ -1,4 +1,5 @@
 // Independent EXL3 GEMV: exact FP16 decode, packed FP16 dot / FP32 accumulation.
+// Modified by spule-dev (2026): added launch_mul1_fast<Bits>() dispatch for K=2..8 mul1.
 #include "gemv_lds.hpp"
 #include "trellis_optimized.hpp"
 #include "packed_decoder.hpp"

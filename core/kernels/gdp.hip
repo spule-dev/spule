@@ -1,5 +1,8 @@
 // Copyright 2026 spule-dev
 // SPDX-License-Identifier: Apache-2.0
+//
+// Ported and adapted from nemochonk-gufo-extension (MIT License,
+// Copyright (c) 2026 NemoChonk Gufo Extension Contributors).
 
 #include "kernels/gdp.hpp"
 

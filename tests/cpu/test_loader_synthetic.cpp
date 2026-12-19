@@ -13,6 +13,7 @@
 #include "loader/exl3_loader.hpp"
 #include "loader/expert_bank_packer.hpp"
 #include "loader/hf_config.hpp"
+#include "loader/json_lite.hpp"
 #include "loader/safetensors_mmap.hpp"
 
 #define SPULE_CHECK(expr)                                                         \
@@ -286,6 +287,116 @@ int main() {
     SPULE_CHECK(cfg2.quant.present);
     SPULE_CHECK(cfg2.quant.codebook == "mul1");
     SPULE_CHECK(cfg2.num_hidden_layers == 2);
+
+    // Review regression tests:
+    // (1) Deep JSON (>128 nesting) rejected.
+    {
+        const std::string deep = std::string(140, '[') + std::string(140, ']');
+        spule::loader::JsonValue jv;
+        std::string jerr;
+        SPULE_CHECK(!spule::loader::parse_json(deep, jv, jerr));
+    }
+
+    // (2) JsonValue::as_int on 1e30 returns fallback.
+    {
+        spule::loader::JsonValue jv;
+        std::string jerr;
+        SPULE_CHECK(spule::loader::parse_json("1e30", jv, jerr));
+        SPULE_CHECK(jv.as_int(-42) == -42);
+    }
+
+    // (3) Path traversal in weight_map rejected (../escape.safetensors and /etc/passwd).
+    for (const char* bad_shard : {"../escape.safetensors", "/etc/passwd"}) {
+        const fs::path bad_dir = tmp_dir / (bad_shard[0] == '/' ? "bad_abs" : "bad_rel");
+        fs::create_directories(bad_dir, ec);
+        write_text_file(bad_dir / "config.json", R"({"model_type":"nemochonk"})");
+        write_text_file(
+            bad_dir / "model.safetensors.index.json",
+            std::string(R"({"metadata":{},"weight_map":{"x.weight":")") + bad_shard + R"("}})");
+        spule::loader::SafetensorsArchive bad_arch;
+        std::string aerr;
+        SPULE_CHECK(!bad_arch.open(bad_dir.string(), aerr));
+    }
+
+    // (4) Zero-dim huge shape [4611686018427387904, 2, 0] rejected.
+    {
+        const fs::path huge_dir = tmp_dir / "huge_zero";
+        fs::create_directories(huge_dir, ec);
+        std::vector<SynthTensor> t = {
+            {"huge.zero", "U8", {4611686018427387904LL, 2, 0}, {}},
+        };
+        SPULE_CHECK(write_safetensors_shard(huge_dir / "model.safetensors", t));
+        spule::loader::SafetensorsArchive huge_arch;
+        std::string aerr;
+        SPULE_CHECK(!huge_arch.open(huge_dir.string(), aerr));
+    }
+
+    // (5) Expert .bias rejected in compute_expert_bank_layout.
+    {
+        SPULE_CHECK(!inv.expert_groups.empty());
+        spule::loader::Exl3ExpertGroupSpec bad_group = inv.expert_groups[0];
+        bad_group.experts[0].bias = &archive.tensors()[0];
+        spule::loader::ExpertBankLayout bad_layout;
+        std::string berr;
+        SPULE_CHECK(!spule::loader::compute_expert_bank_layout(bad_group, bad_layout, berr));
+    }
+
+    // (6) Embedding .mul1 accepted and .mcg rejected.
+    {
+        const fs::path emb_mul1_dir = tmp_dir / "emb_mul1";
+        fs::create_directories(emb_mul1_dir, ec);
+        std::vector<SynthTensor> t = {
+            {"embed.trellis", "I16", {4, 194}, std::vector<uint8_t>(4u * 194u * 2u, 0x22u)},
+            {"embed.signs", "F16", {2, 256}, std::vector<uint8_t>(2u * 256u * 2u, 0x3Cu)},
+            {"embed.mul1", "I32", {}, make_le32_bytes(STRIX_EXL3_MARKER_MUL1)},
+        };
+        SPULE_CHECK(write_safetensors_shard(emb_mul1_dir / "model.safetensors", t));
+        spule::loader::SafetensorsArchive ea;
+        spule::loader::Exl3ModelInventory ei;
+        std::string eerr;
+        SPULE_CHECK(ea.open(emb_mul1_dir.string(), eerr));
+        SPULE_CHECK(spule::loader::build_exl3_inventory(ea, ei, eerr));
+        SPULE_CHECK(ei.embeddings.size() == 1);
+        SPULE_CHECK(ei.embeddings[0].codebook == STRIX_CODEBOOK_MUL1);
+        SPULE_CHECK(ei.companions.empty());
+
+        const fs::path emb_mcg_dir = tmp_dir / "emb_mcg";
+        fs::create_directories(emb_mcg_dir, ec);
+        t[2].name = "embed.mcg";
+        t[2].bytes = make_le32_bytes(STRIX_EXL3_MARKER_MCG);
+        SPULE_CHECK(write_safetensors_shard(emb_mcg_dir / "model.safetensors", t));
+        spule::loader::SafetensorsArchive ea2;
+        spule::loader::Exl3ModelInventory ei2;
+        SPULE_CHECK(ea2.open(emb_mcg_dir.string(), eerr));
+        SPULE_CHECK(!spule::loader::build_exl3_inventory(ea2, ei2, eerr));
+    }
+
+    // (7) Unaligned (odd byte offset) F16 and BF16 linear .bias accepted.
+    {
+        const fs::path bias_dir = tmp_dir / "unaligned_bias";
+        fs::create_directories(bias_dir, ec);
+        std::vector<SynthTensor> t;
+        t.push_back({"pad.byte", "U8", {1}, {0x00u}});
+        t.push_back({"lin16.bias", "F16", {128}, std::vector<uint8_t>(128u * 2u, 0x3Cu)});
+        t.push_back({"linbf16.bias", "BF16", {128}, std::vector<uint8_t>(128u * 2u, 0x3Fu)});
+        add_exl3_linear(t, "lin16", 128, 128, 4, 0x3Cu);
+        add_exl3_linear(t, "linbf16", 128, 128, 4, 0x3Cu);
+        SPULE_CHECK(write_safetensors_shard(bias_dir / "model.safetensors", t));
+        spule::loader::SafetensorsArchive ba;
+        spule::loader::Exl3ModelInventory bi;
+        std::string berr;
+        SPULE_CHECK(ba.open(bias_dir.string(), berr));
+        SPULE_CHECK(spule::loader::build_exl3_inventory(ba, bi, berr));
+        SPULE_CHECK(bi.dense_linears.size() == 2);
+        bool saw_f16 = false, saw_bf16 = false;
+        for (const auto& d : bi.dense_linears) {
+            SPULE_CHECK(d.bias != nullptr);
+            SPULE_CHECK((reinterpret_cast<uintptr_t>(d.bias->data) & 1u) == 1u);
+            if (d.prefix == "lin16" && d.bias->dtype == spule::loader::DType::F16) saw_f16 = true;
+            if (d.prefix == "linbf16" && d.bias->dtype == spule::loader::DType::BF16) saw_bf16 = true;
+        }
+        SPULE_CHECK(saw_f16 && saw_bf16);
+    }
 
     std::printf("test_loader_synthetic: PASS\n");
     return 0;

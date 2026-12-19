@@ -1,6 +1,7 @@
 // Copyright 2026 spule-dev
 // SPDX-License-Identifier: Apache-2.0
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -43,10 +44,20 @@ int main() {
     SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_INVALID_ARG);
     cfg.struct_size = static_cast<uint32_t>(sizeof(SpuleEngineConfig));
 
-    // Bad api_version major rejected
+    // Bad api_version major or exact minor mismatch rejected
     cfg.api_version = (1u << 16);
     SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_INVALID_ARG);
+    cfg.api_version = 0u;
+    SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_INVALID_ARG);
     cfg.api_version = SPULE_API_VERSION;
+
+    // Non-zero reserved fields rejected
+    cfg.reserved_flags = 1u;
+    SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_INVALID_ARG);
+    cfg.reserved_flags = 0u;
+    cfg.reserved[0] = 1u;
+    SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_INVALID_ARG);
+    cfg.reserved[0] = 0u;
 
     // Bad world_size / rank rejected
     cfg.world_size = 0;
@@ -121,6 +132,30 @@ int main() {
     cancel = 0;
     SPULE_CHECK(spule_decode_step(s1, &params, out_tokens, 4, &n_out, &cancel, &stats) == SPULE_ERR_NOT_IMPLEMENTED);
     SPULE_CHECK(spule_decode_step(s1, &params, out_tokens, 0, &n_out, &cancel, &stats) == SPULE_ERR_INVALID_ARG);
+
+    // Invalid SpuleSamplingParams rejected
+    {
+        SpuleSamplingParams bad{};
+        spule_sampling_params_init(&bad);
+        bad.repeat_penalty = 0.0f;
+        SPULE_CHECK(spule_decode_step(s1, &bad, out_tokens, 4, &n_out, &cancel, &stats) == SPULE_ERR_INVALID_ARG);
+        bad.repeat_penalty = -1.0f;
+        SPULE_CHECK(spule_decode_step(s1, &bad, out_tokens, 4, &n_out, &cancel, &stats) == SPULE_ERR_INVALID_ARG);
+
+        spule_sampling_params_init(&bad);
+        bad.temperature = NAN;
+        SPULE_CHECK(spule_decode_step(s1, &bad, out_tokens, 4, &n_out, &cancel, &stats) == SPULE_ERR_INVALID_ARG);
+        bad.temperature = -0.1f;
+        SPULE_CHECK(spule_decode_step(s1, &bad, out_tokens, 4, &n_out, &cancel, &stats) == SPULE_ERR_INVALID_ARG);
+
+        spule_sampling_params_init(&bad);
+        bad.top_p = 1.5f;
+        SPULE_CHECK(spule_decode_step(s1, &bad, out_tokens, 4, &n_out, &cancel, &stats) == SPULE_ERR_INVALID_ARG);
+
+        spule_sampling_params_init(&bad);
+        bad.min_p = -0.1f;
+        SPULE_CHECK(spule_decode_step(s1, &bad, out_tokens, 4, &n_out, &cancel, &stats) == SPULE_ERR_INVALID_ARG);
+    }
 
     spule_session_destroy(s2);
     spule_session_destroy(s1);

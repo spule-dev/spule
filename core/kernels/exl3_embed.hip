@@ -224,9 +224,22 @@ bool upload_exl3_embed(
         err = "upload_exl3_embed: unsupported bits " + std::to_string(spec.bits);
         return false;
     }
+    if (spec.vocab_size == 0 || spec.groups == 0) {
+        err = "upload_exl3_embed: vocab_size and groups must be positive";
+        return false;
+    }
     const uint32_t expected_stride = 1u + (spec.group_size * spec.bits) / 16u;
     if (spec.stride_i16 != expected_stride) {
         err = "upload_exl3_embed: stride_i16 mismatch";
+        return false;
+    }
+    const size_t expected_trellis_bytes =
+        static_cast<size_t>(spec.vocab_size) * spec.groups * spec.stride_i16 * sizeof(uint16_t);
+    const size_t expected_signs_bytes =
+        static_cast<size_t>(spec.groups) * spec.group_size * sizeof(uint16_t);
+    if (spec.trellis->nbytes != expected_trellis_bytes ||
+        spec.signs->nbytes != expected_signs_bytes) {
+        err = "upload_exl3_embed: tensor byte size mismatch";
         return false;
     }
     if (spec.signs->dtype != loader::DType::F16) {
@@ -235,6 +248,7 @@ bool upload_exl3_embed(
     }
 
     auto fail_hip = [&](const char* what, hipError_t rc) {
+        (void)hipStreamSynchronize(stream);
         out.release();
         err = std::string(what) + ": " + hipGetErrorString(rc);
         return false;
@@ -282,7 +296,7 @@ hipError_t launch_exl3_embed_lookup(
     if (n_tokens == 0) {
         return hipSuccess;
     }
-    if (!embed.d_trellis || !embed.d_signs || !d_token_ids || !d_out) {
+    if (!embed.d_trellis || !embed.d_signs || !d_token_ids || !d_out || embed.groups == 0u) {
         return hipErrorInvalidValue;
     }
     switch (embed.group_size) {

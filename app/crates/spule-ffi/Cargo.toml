@@ -3,5 +3,6 @@ name = "spule-ffi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+links = "spule_core"
 
 [dependencies]

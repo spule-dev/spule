@@ -1,4 +1,5 @@
 #pragma once
+// Modified by spule-dev (2026): updated measured_vector_splits() for NemoChonk shapes.
 
 namespace strix_trellis {
 inline bool pipeline_k2_candidate(int input,int output,int bits,int codebook,

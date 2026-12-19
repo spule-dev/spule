@@ -1,4 +1,5 @@
 // Register-blocked, double-buffered WMMA prefill core for gfx1151.
+// Modified by spule-dev (2026): extended policy_tile() dispatch for K=2..8 and rows>=32.
 // Numerics are those of wmma_core (gemm.hip): every output accumulates the
 // split's K16 tiles in ascending order with v_wmma_f32_16x16x16_f16 from +0,
 // on the same decoded FP16 Q and the same FP16 input. Only the decomposition

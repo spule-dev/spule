@@ -269,6 +269,152 @@ bool run_case(strix_context ctx, int I, int N, int K, int B, bool use_gemm) {
     return ok;
 }
 
+bool run_plan_case(strix_context ctx, int I, int N, int K, int B) {
+    uint64_t rng = 0xA5A50001ull ^ (static_cast<uint64_t>(I) << 24) ^
+                   (static_cast<uint64_t>(N) << 12) ^ (static_cast<uint64_t>(K) << 4) ^
+                   static_cast<uint64_t>(B);
+    const int i_tiles = I / 16;
+    const int n_tiles = N / 16;
+    const size_t total_words = static_cast<size_t>(i_tiles) * n_tiles * static_cast<size_t>(K) * 8;
+
+    std::vector<uint32_t> trellis_words(total_words);
+    for (size_t i = 0; i < total_words; ++i) trellis_words[i] = static_cast<uint32_t>(splitmix64(rng));
+    std::vector<uint16_t> suh(I), svh(N);
+    for (int i = 0; i < I; ++i) {
+        const float s = (splitmix64(rng) & 1u) ? 1.0f : -1.0f;
+        suh[i] = float_to_half_bits(s * 0.25f);
+    }
+    for (int n = 0; n < N; ++n) {
+        const float s = (splitmix64(rng) & 1u) ? 1.0f : -1.0f;
+        svh[n] = float_to_half_bits(s * 0.25f);
+    }
+
+    strix_exl3_parts_desc parts{};
+    parts.struct_size = sizeof(parts);
+    parts.abi_version = STRIX_TRELLIS_ABI_VERSION;
+    parts.transport_version = STRIX_TRELLIS_TRANSPORT_VERSION;
+    parts.bits_x2 = static_cast<uint32_t>(K) * 2u;
+    parts.rows = static_cast<uint64_t>(N);
+    parts.columns = static_cast<uint64_t>(I);
+    parts.codebook = STRIX_CODEBOOK_MUL1;
+    parts.marker = STRIX_EXL3_MARKER_MUL1;
+    parts.trellis = {trellis_words.data(), trellis_words.size() * sizeof(uint32_t)};
+    parts.suh = {suh.data(), suh.size() * sizeof(uint16_t)};
+    parts.svh = {svh.data(), svh.size() * sizeof(uint16_t)};
+
+    strix_stream stream{};
+    stream.struct_size = sizeof(stream);
+    stream.abi_version = STRIX_TRELLIS_ABI_VERSION;
+
+    strix_weights weights = nullptr;
+    if (strix_weights_prepare_parts(ctx, &parts, &stream, &weights) != STRIX_SUCCESS) {
+        std::fprintf(stderr, "FAIL plan prepare I=%d N=%d K=%d B=%d\n", I, N, K, B);
+        return false;
+    }
+
+    const size_t x_elems = static_cast<size_t>(B) * I;
+    const size_t y_elems = static_cast<size_t>(B) * N;
+    const size_t x_bytes = x_elems * sizeof(float);
+    const size_t y_bytes = y_elems * sizeof(float);
+    float* d_x = nullptr;
+    float* d_y_gemv = nullptr;
+    float* d_y_plan = nullptr;
+    void* d_ws = nullptr;
+    strix_linear_plan plan = nullptr;
+    bool ok = false;
+
+    auto cleanup = [&]() {
+        (void)hipDeviceSynchronize();
+        if (plan) (void)strix_linear_plan_destroy(plan);
+        if (d_ws) (void)hipFree(d_ws);
+        if (d_x) (void)hipFree(d_x);
+        if (d_y_gemv) (void)hipFree(d_y_gemv);
+        if (d_y_plan) (void)hipFree(d_y_plan);
+        if (weights) (void)strix_weights_destroy(weights);
+    };
+
+    if (hipMalloc(&d_x, x_bytes) != hipSuccess ||
+        hipMalloc(&d_y_gemv, y_bytes) != hipSuccess ||
+        hipMalloc(&d_y_plan, y_bytes) != hipSuccess) {
+        cleanup();
+        return false;
+    }
+
+    strix_matmul_desc md_gemv{};
+    strix_matmul_desc_init(&md_gemv);
+    md_gemv.weights = weights;
+    md_gemv.input.data = d_x;
+    md_gemv.input.buffer_bytes = x_bytes;
+    md_gemv.input.rank = 2;
+    md_gemv.input.shape[0] = static_cast<uint64_t>(B);
+    md_gemv.input.shape[1] = static_cast<uint64_t>(I);
+    md_gemv.input.strides[0] = static_cast<uint64_t>(I);
+    md_gemv.input.strides[1] = 1;
+    md_gemv.output.data = d_y_gemv;
+    md_gemv.output.buffer_bytes = y_bytes;
+    md_gemv.output.rank = 2;
+    md_gemv.output.shape[0] = static_cast<uint64_t>(B);
+    md_gemv.output.shape[1] = static_cast<uint64_t>(N);
+    md_gemv.output.strides[0] = static_cast<uint64_t>(N);
+    md_gemv.output.strides[1] = 1;
+
+    uint64_t ws_bytes = 0;
+    if (strix_matmul_workspace_bytes(ctx, &md_gemv, &ws_bytes) != STRIX_SUCCESS) {
+        cleanup();
+        return false;
+    }
+    if (ws_bytes > 0 && hipMalloc(&d_ws, static_cast<size_t>(ws_bytes)) != hipSuccess) {
+        cleanup();
+        return false;
+    }
+    md_gemv.workspace = d_ws;
+    md_gemv.workspace_bytes = ws_bytes;
+
+    strix_matmul_desc md_plan = md_gemv;
+    md_plan.output.data = d_y_plan;
+
+    strix_status rc = strix_linear_plan_create(ctx, &md_plan, &stream, STRIX_OPERATION_GEMV, &plan);
+    if (rc != STRIX_SUCCESS) {
+        std::fprintf(stderr, "FAIL strix_linear_plan_create I=%d N=%d K=%d B=%d: %s\n",
+                     I, N, K, B, strix_status_string(rc));
+        cleanup();
+        return false;
+    }
+
+    double max_abs = 0.0;
+    ok = true;
+    for (int iter = 0; iter < 2; ++iter) {
+        std::vector<float> h_x(x_elems);
+        for (size_t i = 0; i < x_elems; ++i) {
+            const int32_t u = static_cast<int32_t>(splitmix64(rng) & 0xFFFFu) - 32768;
+            h_x[i] = static_cast<float>(u) / 32768.0f;
+        }
+        if (hipMemcpy(d_x, h_x.data(), x_bytes, hipMemcpyHostToDevice) != hipSuccess ||
+            strix_gemv(ctx, &md_gemv, &stream) != STRIX_SUCCESS ||
+            strix_linear_plan_submit(plan) != STRIX_SUCCESS ||
+            hipDeviceSynchronize() != hipSuccess) {
+            ok = false;
+            break;
+        }
+        std::vector<float> h_ref(y_elems, 0.0f), h_got(y_elems, 0.0f);
+        if (hipMemcpy(h_ref.data(), d_y_gemv, y_bytes, hipMemcpyDeviceToHost) != hipSuccess ||
+            hipMemcpy(h_got.data(), d_y_plan, y_bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+            ok = false;
+            break;
+        }
+        for (size_t i = 0; i < y_elems; ++i) {
+            const double d = std::fabs(static_cast<double>(h_got[i]) - static_cast<double>(h_ref[i]));
+            if (!std::isfinite(h_got[i]) || d > max_abs) max_abs = d;
+            if (!std::isfinite(h_got[i]) || d > 0.0) ok = false;
+        }
+    }
+
+    cleanup();
+    std::printf("%s linear_plan I=%4d N=%4d K=%d B=%2d max_abs=%.3e\n",
+                ok ? "PASS" : "FAIL", I, N, K, B, max_abs);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -322,6 +468,9 @@ int main() {
     all_ok &= run_case(ctx, 3072, 768, 6, 4, false);
     all_ok &= run_case(ctx, 3072, 768, 6, 32, true);
     all_ok &= run_case(ctx, 3072, 768, 6, 64, true);
+    // Review regression: strix_linear_plan_create/submit/destroy parity (B=1, B=4)
+    all_ok &= run_plan_case(ctx, 512, 1024, 4, 1);
+    all_ok &= run_plan_case(ctx, 512, 1024, 4, 4);
 
     (void)strix_context_destroy(ctx);
     std::printf("test_trellis_parity: %s\n", all_ok ? "PASS" : "FAIL");

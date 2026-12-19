@@ -1031,6 +1031,165 @@ bool test_mqa_and_indexer() {
     return true;
 }
 
+// ---------------- 6. Review Regression Stress Tests ----------------
+bool test_review_regressions() {
+    uint64_t rng = 0xDEADBEEFCAFE1234ull;
+
+    // (1) layernorm d=128, 32 tokens, 20 iterations (guards WAR race on wave scratch)
+    {
+        const int n_tokens = 32;
+        const int d = 128;
+        const float eps = 1e-5f;
+        std::vector<float> h_x(static_cast<size_t>(n_tokens) * d);
+        std::vector<float> h_w(d), h_b(d);
+        for (auto& v : h_x) v = rand_f32(rng, -2.0f, 2.0f);
+        for (auto& v : h_w) v = rand_f32(rng, 0.5f, 1.5f);
+        for (auto& v : h_b) v = rand_f32(rng, -0.3f, 0.3f);
+
+        std::vector<float> ref_ln(h_x.size());
+        for (int t = 0; t < n_tokens; ++t) {
+            double mean = 0.0;
+            for (int i = 0; i < d; ++i) mean += h_x[t * d + i];
+            mean /= d;
+            double var = 0.0;
+            for (int i = 0; i < d; ++i) {
+                const double diff = h_x[t * d + i] - mean;
+                var += diff * diff;
+            }
+            const double inv_std = 1.0 / std::sqrt(var / d + eps);
+            for (int i = 0; i < d; ++i) {
+                ref_ln[t * d + i] = static_cast<float>((h_x[t * d + i] - mean) * inv_std * h_w[i] + h_b[i]);
+            }
+        }
+
+        DevBuf<float> d_x, d_w, d_b, d_out;
+        CHECK(d_x.upload(h_x) && d_w.upload(h_w) && d_b.upload(h_b) && d_out.alloc(h_x.size()));
+        double worst = 0.0;
+        for (int it = 0; it < 20; ++it) {
+            CHECK(launch_layernorm(d_x.ptr, d_w.ptr, d_b.ptr, d_out.ptr, n_tokens, d, eps, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> got;
+            CHECK(d_out.download(got));
+            const Metrics m = compare_vec(got, ref_ln);
+            CHECK(m.finite && m.max_abs < 1e-5);
+            worst = std::max(worst, m.max_abs);
+        }
+        std::printf("  reg_layernorm_d128_32x20: max_abs=%.3e\n", worst);
+    }
+
+    // (2) moe_route_topk with E=16, -INFINITY and tied -FLT_MAX logits
+    {
+        const int E = 16;
+        const int top_k = 4;
+        const std::vector<float> h_inf(E, -INFINITY);
+        const std::vector<float> h_fltmax(E, -FLT_MAX);
+        DevBuf<float> d_logits, d_w;
+        DevBuf<int32_t> d_ids;
+        CHECK(d_logits.alloc(E) && d_ids.alloc(top_k) && d_w.alloc(top_k));
+
+        for (int mode = 0; mode < 2; ++mode) {
+            const auto& h_in = (mode == 0) ? h_inf : h_fltmax;
+            CHECK(d_logits.upload(h_in));
+            CHECK(launch_moe_route_topk(d_logits.ptr, nullptr, d_ids.ptr, d_w.ptr,
+                                        1, E, top_k, false, true, 1.0f, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<int32_t> ids;
+            std::vector<float> w;
+            CHECK(d_ids.download(ids) && d_w.download(w));
+            std::vector<uint8_t> seen(E, 0);
+            for (int k = 0; k < top_k; ++k) {
+                CHECK(ids[k] >= 0 && ids[k] < E && !seen[ids[k]]);
+                seen[ids[k]] = 1;
+                CHECK(std::isfinite(w[k]));
+            }
+        }
+        std::printf("  reg_moe_route_topk_extremes (E=16, -inf/-FLT_MAX): ok\n");
+    }
+
+    // (3) argmax_confidence with all -FLT_MAX, all -INFINITY, and tied +INFINITY
+    {
+        const int vocab = 1024;
+        DevBuf<float> d_logits, d_bmax, d_bsum, d_prob;
+        DevBuf<int32_t> d_bidx, d_id;
+        CHECK(d_logits.alloc(vocab) && d_bmax.alloc(ArgmaxScratch::kBlocks) &&
+              d_bsum.alloc(ArgmaxScratch::kBlocks) && d_bidx.alloc(ArgmaxScratch::kBlocks) &&
+              d_id.alloc(1) && d_prob.alloc(1));
+        ArgmaxScratch asc{d_bmax.ptr, d_bidx.ptr, d_bsum.ptr, d_id.ptr, d_prob.ptr};
+
+        auto run_am = [&](const std::vector<float>& h_l, int32_t& oid, float& oprob) {
+            CHECK(d_logits.upload(h_l));
+            CHECK(launch_argmax_confidence(d_logits.ptr, vocab, asc, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<int32_t> idv;
+            std::vector<float> pv;
+            CHECK(d_id.download(idv) && d_prob.download(pv));
+            oid = idv[0];
+            oprob = pv[0];
+            return true;
+        };
+
+        int32_t id = -1;
+        float prob = -1.0f;
+        CHECK(run_am(std::vector<float>(vocab, -FLT_MAX), id, prob));
+        CHECK(id == 0 && std::isfinite(prob) && std::fabs(prob - 1.0f / vocab) < 1e-4f);
+
+        CHECK(run_am(std::vector<float>(vocab, -INFINITY), id, prob));
+        CHECK(id == 0 && std::isfinite(prob) && std::fabs(prob - 1.0f / vocab) < 1e-4f);
+
+        std::vector<float> tied_inf(vocab, -1.0f);
+        tied_inf[17] = INFINITY;
+        tied_inf[512] = INFINITY;
+        CHECK(run_am(tied_inf, id, prob));
+        CHECK(id == 17 && std::isfinite(prob) && std::fabs(prob - 0.5f) < 1e-4f);
+
+        std::printf("  reg_argmax_conf_extremes (-FLT_MAX/-inf/tied+inf): ok\n");
+    }
+
+    // (4) indexer_scores_fp8 with 4-byte-aligned (non-16B-aligned, ptr + 1) q
+    {
+        const int idx_heads = 4;
+        const int idx_dim = 128;
+        const int kv_len = 64;
+        const int pos0 = kv_len - 1;
+        std::vector<float> h_ik(static_cast<size_t>(kv_len) * idx_dim);
+        std::vector<float> h_iq(static_cast<size_t>(idx_heads) * idx_dim);
+        std::vector<float> h_iw(idx_heads);
+        for (auto& v : h_ik) v = rand_f32(rng, -0.8f, 0.8f);
+        for (auto& v : h_iq) v = rand_f32(rng, -0.8f, 0.8f);
+        for (auto& v : h_iw) v = rand_f32(rng, 0.2f, 1.5f);
+
+        // Place q at base + 1 float (4-byte aligned, guaranteed not 16-byte aligned).
+        std::vector<float> h_iq_padded(h_iq.size() + 1, 0.0f);
+        std::copy(h_iq.begin(), h_iq.end(), h_iq_padded.begin() + 1);
+
+        DevBuf<float> d_ik, d_iq_pad, d_iw, d_scores_aligned, d_scores_unaligned;
+        DevBuf<uint8_t> d_ikc8;
+        CHECK(d_ik.upload(h_ik) && d_iq_pad.upload(h_iq_padded) && d_iw.upload(h_iw));
+        CHECK(d_ikc8.alloc(static_cast<size_t>(kv_len) * kFp8IdxRowBytes));
+        CHECK(d_scores_aligned.alloc(kv_len) && d_scores_unaligned.alloc(kv_len));
+        CHECK(launch_idx_cache_append_fp8(d_ik.ptr, d_ikc8.ptr, 0, kv_len, idx_dim, nullptr));
+
+        const float* d_iq_unaligned = d_iq_pad.ptr + 1;
+        CHECK((reinterpret_cast<std::uintptr_t>(d_iq_unaligned) & 15u) == 4u);
+
+        DevBuf<float> d_iq_aligned;
+        CHECK(d_iq_aligned.upload(h_iq));
+        CHECK(launch_indexer_scores_fp8(d_iq_aligned.ptr, d_iw.ptr, d_ikc8.ptr, d_scores_aligned.ptr,
+                                        pos0, 1, idx_heads, idx_dim, kv_len, nullptr, false));
+        CHECK(launch_indexer_scores_fp8(d_iq_unaligned, d_iw.ptr, d_ikc8.ptr, d_scores_unaligned.ptr,
+                                        pos0, 1, idx_heads, idx_dim, kv_len, nullptr, false));
+        HIP_OK(hipDeviceSynchronize());
+
+        std::vector<float> s_ref, s_got;
+        CHECK(d_scores_aligned.download(s_ref) && d_scores_unaligned.download(s_got));
+        const Metrics m = compare_vec(s_got, s_ref);
+        CHECK(m.finite && m.max_abs == 0.0);
+        std::printf("  reg_indexer_scores_fp8_unaligned_q (ptr+1): exact match\n");
+    }
+
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1040,6 +1199,7 @@ int main() {
     if (!test_moe_route_topk()) return 1;
     if (!test_gdp()) return 1;
     if (!test_mqa_and_indexer()) return 1;
+    if (!test_review_regressions()) return 1;
     std::printf("ALL NEMOCHONK OPS TESTS PASSED\n");
     return 0;
 }

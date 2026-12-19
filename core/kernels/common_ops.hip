@@ -1,5 +1,8 @@
 // Copyright 2026 spule-dev
 // SPDX-License-Identifier: Apache-2.0
+//
+// Ported and adapted from nemochonk-gufo-extension (MIT License,
+// Copyright (c) 2026 NemoChonk Gufo Extension Contributors).
 
 #include "kernels/common_ops.hpp"
 
@@ -7,6 +10,7 @@
 #include <hip/hip_runtime.h>
 
 #include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -695,9 +699,9 @@ __global__ void hc_write_read_rmsnorm_pair_kernel(
     }
 }
 
-__global__ void rmsnorm_kernel(const float* __restrict__ x,
+__global__ void rmsnorm_kernel(const float* x,
                                const float* __restrict__ w,
-                               float* __restrict__ out,
+                               float* out,
                                int n_tokens,
                                int d,
                                float eps) {
@@ -718,10 +722,10 @@ __global__ void rmsnorm_kernel(const float* __restrict__ x,
     }
 }
 
-__global__ void layernorm_kernel(const float* __restrict__ x,
+__global__ void layernorm_kernel(const float* x,
                                  const float* __restrict__ w,
                                  const float* __restrict__ b,
-                                 float* __restrict__ out,
+                                 float* out,
                                  int n_tokens,
                                  int d,
                                  float eps) {
@@ -734,15 +738,16 @@ __global__ void layernorm_kernel(const float* __restrict__ x,
     for (int i = static_cast<int>(threadIdx.x); i < d; i += static_cast<int>(blockDim.x)) {
         sum += src[i];
     }
-    __shared__ float s_wave[8];
-    const float mean = block_sum_256(sum, s_wave) / static_cast<float>(d);
+    __shared__ float s_wave_a[8];
+    __shared__ float s_wave_b[8];
+    const float mean = block_sum_256(sum, s_wave_a) / static_cast<float>(d);
 
     float var_sum = 0.0f;
     for (int i = static_cast<int>(threadIdx.x); i < d; i += static_cast<int>(blockDim.x)) {
         const float diff = src[i] - mean;
         var_sum = fmaf(diff, diff, var_sum);
     }
-    const float inv_std = rsqrtf(block_sum_256(var_sum, s_wave) / static_cast<float>(d) + eps);
+    const float inv_std = rsqrtf(block_sum_256(var_sum, s_wave_b) / static_cast<float>(d) + eps);
 
     for (int i = static_cast<int>(threadIdx.x); i < d; i += static_cast<int>(blockDim.x)) {
         const float norm = (src[i] - mean) * inv_std;
@@ -750,8 +755,8 @@ __global__ void layernorm_kernel(const float* __restrict__ x,
     }
 }
 
-__global__ void clamped_relu_sqr_kernel(const float* __restrict__ x,
-                                        float* __restrict__ y,
+__global__ void clamped_relu_sqr_kernel(const float* x,
+                                        float* y,
                                         std::size_t n,
                                         float clamp_limit) {
     const std::size_t idx =
@@ -766,9 +771,9 @@ __global__ void clamped_relu_sqr_kernel(const float* __restrict__ x,
     }
 }
 
-__global__ void add_f32_kernel(const float* __restrict__ a,
-                               const float* __restrict__ b,
-                               float* __restrict__ out,
+__global__ void add_f32_kernel(const float* a,
+                               const float* b,
+                               float* out,
                                std::size_t n) {
     const std::size_t idx =
         static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -789,13 +794,14 @@ __global__ void mtp_concat_norms_kernel(const float* __restrict__ e,
     const float* h_row = h + static_cast<std::size_t>(t) * d;
     float* dst = out_2d + static_cast<std::size_t>(t) * (2 * d);
 
-    __shared__ float s_wave[8];
+    __shared__ float s_wave_a[8];
+    __shared__ float s_wave_b[8];
     float sse = 0.0f;
     for (int i = static_cast<int>(threadIdx.x); i < d; i += static_cast<int>(blockDim.x)) {
         const float v = e_row[i];
         sse = fmaf(v, v, sse);
     }
-    const float inv_e = rsqrtf(block_sum_256(sse, s_wave) / static_cast<float>(d) + eps);
+    const float inv_e = rsqrtf(block_sum_256(sse, s_wave_a) / static_cast<float>(d) + eps);
     for (int i = static_cast<int>(threadIdx.x); i < d; i += static_cast<int>(blockDim.x)) {
         dst[i] = e_row[i] * inv_e * enorm_w[i];
     }
@@ -805,7 +811,7 @@ __global__ void mtp_concat_norms_kernel(const float* __restrict__ e,
         const float v = h_row[i];
         ssh = fmaf(v, v, ssh);
     }
-    const float inv_h = rsqrtf(block_sum_256(ssh, s_wave) / static_cast<float>(d) + eps);
+    const float inv_h = rsqrtf(block_sum_256(ssh, s_wave_b) / static_cast<float>(d) + eps);
     for (int i = static_cast<int>(threadIdx.x); i < d; i += static_cast<int>(blockDim.x)) {
         dst[d + i] = h_row[i] * inv_h * hnorm_w[i];
     }
@@ -834,13 +840,16 @@ __launch_bounds__(256, 4) __global__
     __shared__ float s_prob[512];
     __shared__ float s_wv[8];
     __shared__ int s_we[8];
+    __shared__ int s_wa[8];
     __shared__ int s_best_e;
     __shared__ int s_out_ids[32];
     __shared__ float s_out_w[32];
 
-    float sel0 = -FLT_MAX;
-    float sel1 = -FLT_MAX;
-    if (tid < n_experts) {
+    bool avail0 = (tid < n_experts);
+    bool avail1 = false;
+    float sel0 = -INFINITY;
+    float sel1 = -INFINITY;
+    if (avail0) {
         const float lg = row[tid];
         const float pr = 1.0f / (1.0f + __expf(-lg));
         s_prob[tid] = pr;
@@ -849,6 +858,7 @@ __launch_bounds__(256, 4) __global__
     }
     const int e1 = tid + 256;
     if (e1 < n_experts) {
+        avail1 = true;
         const float lg = row[e1];
         const float pr = 1.0f / (1.0f + __expf(-lg));
         s_prob[e1] = pr;
@@ -859,48 +869,61 @@ __launch_bounds__(256, 4) __global__
 
     float w_sum = 0.0f;
     for (int k = 0; k < top_k; ++k) {
+        int ma = avail0 ? 1 : 0;
         float mv = sel0;
         int me = tid;
-        if (sel1 > mv) {
+        if (avail1 && (!ma || sel1 > mv)) {
+            ma = 1;
             mv = sel1;
             me = e1;
         }
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
+            const int oa = __shfl_xor(ma, off, 32);
             const float ov = __shfl_xor(mv, off, 32);
             const int oe = __shfl_xor(me, off, 32);
-            if (ov > mv || (ov == mv && oe < me)) {
+            if ((oa > ma) || (oa == ma && (ov > mv || (ov == mv && oe < me)))) {
+                ma = oa;
                 mv = ov;
                 me = oe;
             }
         }
         if (lane == 0) {
+            s_wa[wave] = ma;
             s_wv[wave] = mv;
             s_we[wave] = me;
         }
         __syncthreads();
 
         if (tid == 0) {
+            int ba = s_wa[0];
             float bv = s_wv[0];
             int be = s_we[0];
 #pragma unroll
             for (int w = 1; w < 8; ++w) {
-                if (s_wv[w] > bv || (s_wv[w] == bv && s_we[w] < be)) {
+                if ((s_wa[w] > ba) || (s_wa[w] == ba && (s_wv[w] > bv || (s_wv[w] == bv && s_we[w] < be)))) {
+                    ba = s_wa[w];
                     bv = s_wv[w];
                     be = s_we[w];
                 }
             }
-            s_best_e = be;
-            s_out_ids[k] = be;
-            const float pr = s_prob[be];
+            s_best_e = (ba > 0) ? be : -1;
+            s_out_ids[k] = (ba > 0) ? be : -1;
+            const float pr = (ba > 0 && be >= 0 && be < n_experts) ? s_prob[be] : 0.0f;
             s_out_w[k] = pr;
             w_sum += pr;
         }
         __syncthreads();
 
         const int chosen = s_best_e;
-        if (tid == chosen) sel0 = -FLT_MAX;
-        if (e1 == chosen) sel1 = -FLT_MAX;
+        if (tid == chosen) {
+            avail0 = false;
+            sel0 = -INFINITY;
+        }
+        if (e1 == chosen) {
+            avail1 = false;
+            sel1 = -INFINITY;
+        }
     }
 
     if (tid == 0) {
@@ -921,8 +944,8 @@ __global__ void argmax_conf_stage1_kernel(const float* __restrict__ logits,
                                           float* __restrict__ block_max,
                                           std::int32_t* __restrict__ block_idx,
                                           float* __restrict__ block_sum) {
-    float m = -FLT_MAX;
-    std::int32_t best = 0;
+    float m = -INFINITY;
+    std::int32_t best = INT_MAX;
     float s = 0.0f;
 
     const int stride = static_cast<int>(gridDim.x * blockDim.x);
@@ -930,10 +953,12 @@ __global__ void argmax_conf_stage1_kernel(const float* __restrict__ logits,
          i < vocab_size;
          i += stride) {
         const float v = logits[i];
-        if (v > m) {
-            s = (m == -FLT_MAX) ? 1.0f : (s * __expf(m - v) + 1.0f);
+        if (s == 0.0f || v > m) {
+            s = (s == 0.0f) ? 1.0f : ((m == v) ? (s + 1.0f) : (s * __expf(m - v) + 1.0f));
             m = v;
             best = i;
+        } else if (v == m) {
+            s += 1.0f;
         } else {
             const float d = v - m;
             if (d > -20.0f) s += __expf(d);
@@ -956,14 +981,16 @@ __global__ void argmax_conf_stage1_kernel(const float* __restrict__ logits,
             float m1 = sm[threadIdx.x];
             std::int32_t i1 = si[threadIdx.x];
             float s1 = ss[threadIdx.x];
-            if (m2 > m1 || (m2 == m1 && i2 < i1)) {
-                const float sc = (m1 == -FLT_MAX) ? 0.0f : __expf(m1 - m2);
-                s1 = s2 + s1 * sc;
-                m1 = m2;
-                i1 = i2;
-            } else {
-                const float sc = (m2 == -FLT_MAX) ? 0.0f : __expf(m2 - m1);
-                s1 = s1 + s2 * sc;
+            if (s2 > 0.0f) {
+                if (s1 == 0.0f || m2 > m1 || (m2 == m1 && i2 < i1)) {
+                    const float sc = (s1 == 0.0f) ? 0.0f : ((m1 == m2) ? 1.0f : __expf(m1 - m2));
+                    s1 = s2 + s1 * sc;
+                    m1 = m2;
+                    i1 = i2;
+                } else {
+                    const float sc = (m2 == m1) ? 1.0f : __expf(m2 - m1);
+                    s1 = s1 + s2 * sc;
+                }
             }
             sm[threadIdx.x] = m1;
             si[threadIdx.x] = i1;
@@ -993,8 +1020,8 @@ __global__ void argmax_conf_stage2_kernel(const float* __restrict__ block_max,
         si[tid] = block_idx[tid];
         ss[tid] = block_sum[tid];
     } else {
-        sm[tid] = -FLT_MAX;
-        si[tid] = 0;
+        sm[tid] = -INFINITY;
+        si[tid] = INT_MAX;
         ss[tid] = 0.0f;
     }
     __syncthreads();
@@ -1007,14 +1034,16 @@ __global__ void argmax_conf_stage2_kernel(const float* __restrict__ block_max,
             float m1 = sm[tid];
             std::int32_t i1 = si[tid];
             float s1 = ss[tid];
-            if (m2 > m1 || (m2 == m1 && i2 < i1)) {
-                const float sc = (m1 == -FLT_MAX) ? 0.0f : __expf(m1 - m2);
-                s1 = s2 + s1 * sc;
-                m1 = m2;
-                i1 = i2;
-            } else {
-                const float sc = (m2 == -FLT_MAX) ? 0.0f : __expf(m2 - m1);
-                s1 = s1 + s2 * sc;
+            if (s2 > 0.0f) {
+                if (s1 == 0.0f || m2 > m1 || (m2 == m1 && i2 < i1)) {
+                    const float sc = (s1 == 0.0f) ? 0.0f : ((m1 == m2) ? 1.0f : __expf(m1 - m2));
+                    s1 = s2 + s1 * sc;
+                    m1 = m2;
+                    i1 = i2;
+                } else {
+                    const float sc = (m2 == m1) ? 1.0f : __expf(m2 - m1);
+                    s1 = s1 + s2 * sc;
+                }
             }
             sm[tid] = m1;
             si[tid] = i1;
@@ -1023,8 +1052,8 @@ __global__ void argmax_conf_stage2_kernel(const float* __restrict__ block_max,
         __syncthreads();
     }
     if (tid == 0) {
-        *out_id = si[0];
-        *out_prob = (ss[0] > 0.0f) ? (1.0f / ss[0]) : 0.0f;
+        *out_id = (ss[0] > 0.0f && si[0] != INT_MAX) ? si[0] : 0;
+        *out_prob = (ss[0] > 0.0f && isfinite(ss[0])) ? (1.0f / ss[0]) : 0.0f;
     }
 }
 
@@ -1153,6 +1182,7 @@ bool launch_hc_init_streams(const float* x,
                             int d,
                             hipStream_t stream) {
     if (n_tokens <= 0) return true;
+    if (d <= 0) return false;
     hipLaunchKernelGGL(hc_init_streams_kernel,
                        dim3((d + 255) / 256, n_tokens),
                        dim3(256),
@@ -1174,6 +1204,7 @@ bool launch_hc_read_rmsnorm(const float* streams,
                             float eps,
                             hipStream_t stream) {
     if (n_tokens <= 0) return true;
+    if (d <= 0) return false;
     hipLaunchKernelGGL(hc_read_rmsnorm_kernel,
                        dim3(n_tokens),
                        dim3(256),
@@ -1201,6 +1232,7 @@ bool launch_hc_read_rmsnorm_pair(const float* streams,
                                  float eps,
                                  hipStream_t stream) {
     if (n_tokens <= 0) return true;
+    if (d <= 0) return false;
     const bool aligned =
         ptr_aligned_16(streams) && ptr_aligned_16(norm_w_a) &&
         ptr_aligned_16(norm_w_b) && ptr_aligned_16(out_a) &&
@@ -1235,6 +1267,7 @@ bool launch_hc_write(float* streams,
                      int d,
                      hipStream_t stream) {
     if (n_tokens <= 0) return true;
+    if (d <= 0) return false;
     if ((d & 3) == 0 && ptr_aligned_16(streams) && ptr_aligned_16(update)) {
         const int d4 = d >> 2;
         hipLaunchKernelGGL(hc_write_vec4_kernel,
@@ -1276,6 +1309,7 @@ bool launch_hc_write_read_rmsnorm(float* streams,
                                   float eps,
                                   hipStream_t stream) {
     if (n_tokens <= 0) return true;
+    if (d <= 0) return false;
     const bool aligned =
         ptr_aligned_16(streams) && ptr_aligned_16(update) &&
         ptr_aligned_16(norm_w) && ptr_aligned_16(out);
@@ -1316,6 +1350,7 @@ bool launch_hc_write_read_rmsnorm_pair(float* streams,
                                        float eps,
                                        hipStream_t stream) {
     if (n_tokens <= 0) return true;
+    if (d <= 0) return false;
     const bool aligned =
         ptr_aligned_16(streams) && ptr_aligned_16(update) &&
         ptr_aligned_16(norm_w_a) && ptr_aligned_16(norm_w_b) &&
@@ -1354,6 +1389,7 @@ bool launch_rmsnorm(const float* x,
                     float eps,
                     hipStream_t stream) {
     if (n_tokens <= 0) return true;
+    if (d <= 0) return false;
     hipLaunchKernelGGL(rmsnorm_kernel,
                        dim3(n_tokens),
                        dim3(256),
@@ -1377,6 +1413,7 @@ bool launch_layernorm(const float* x,
                       float eps,
                       hipStream_t stream) {
     if (n_tokens <= 0) return true;
+    if (d <= 0) return false;
     hipLaunchKernelGGL(layernorm_kernel,
                        dim3(n_tokens),
                        dim3(256),
@@ -1398,9 +1435,10 @@ bool launch_clamped_relu_sqr(const float* x,
                              float clamp_limit,
                              hipStream_t stream) {
     if (n == 0) return true;
-    const int blocks = static_cast<int>((n + 255) / 256);
+    const std::size_t blocks = (n + 255u) / 256u;
+    if (blocks > static_cast<std::size_t>(UINT_MAX)) return false;
     hipLaunchKernelGGL(clamped_relu_sqr_kernel,
-                       dim3(blocks),
+                       dim3(static_cast<unsigned int>(blocks)),
                        dim3(256),
                        0,
                        stream,
@@ -1417,9 +1455,10 @@ bool launch_add_f32(const float* a,
                     std::size_t n,
                     hipStream_t stream) {
     if (n == 0) return true;
-    const int blocks = static_cast<int>((n + 255) / 256);
+    const std::size_t blocks = (n + 255u) / 256u;
+    if (blocks > static_cast<std::size_t>(UINT_MAX)) return false;
     hipLaunchKernelGGL(add_f32_kernel,
-                       dim3(blocks),
+                       dim3(static_cast<unsigned int>(blocks)),
                        dim3(256),
                        0,
                        stream,
@@ -1440,6 +1479,7 @@ bool launch_mtp_concat_norms(const float* e,
                              float eps,
                              hipStream_t stream) {
     if (n_tokens <= 0) return true;
+    if (d <= 0) return false;
     hipLaunchKernelGGL(mtp_concat_norms_kernel,
                        dim3(n_tokens),
                        dim3(256),
@@ -1493,7 +1533,10 @@ bool launch_argmax_confidence(const float* logits,
                               int vocab_size,
                               const ArgmaxScratch& scratch,
                               hipStream_t stream) {
-    if (vocab_size <= 0) return false;
+    if (vocab_size <= 0 || !logits || !scratch.block_max || !scratch.block_idx ||
+        !scratch.block_sum || !scratch.out_id || !scratch.out_prob) {
+        return false;
+    }
     hipLaunchKernelGGL(argmax_conf_stage1_kernel,
                        dim3(ArgmaxScratch::kBlocks),
                        dim3(256),
