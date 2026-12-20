@@ -120,8 +120,10 @@ target_link_libraries(spule_trellis_obj
 add_library(spule_core STATIC
   $<TARGET_OBJECTS:spule_trellis_obj>
   core/dist/noop_comm.cpp
+  core/dist/rdma_comm.cpp
   core/engine/hip_probe.hip
   core/engine/spule_api.cpp
+  core/kernels/comm_ops.hip
   core/kernels/common_ops.hip
   core/kernels/exl3_embed.hip
   core/kernels/exl3_moe.hip
@@ -252,6 +254,19 @@ if(SPULE_BUILD_TESTS)
   )
   add_test(NAME nemochonk_ops COMMAND spule_test_nemochonk_ops)
   set_tests_properties(nemochonk_ops PROPERTIES LABELS gpu TIMEOUT 600)
+
+  if(SPULE_HAVE_RDMA)
+    add_executable(spule_test_rdma tests/rdma/test_rdma_comm.hip)
+    target_include_directories(spule_test_rdma
+      PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/core"
+    )
+    target_link_libraries(spule_test_rdma PRIVATE spule_core)
+    target_compile_options(spule_test_rdma PRIVATE -O3 -ffp-contract=off -Wno-unused-command-line-argument)
+    set_target_properties(spule_test_rdma PROPERTIES
+      BUILD_RPATH "${_spule_rpath}"
+    )
+  endif()
 endif()
 
 # Emit link metadata consumed by app/crates/spule-ffi/build.rs.

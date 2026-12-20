@@ -31,6 +31,19 @@ public:
         return SPULE_OK;
     }
 
+    SpuleStatus all_reduce_f32_pair(
+        float* buf_a,
+        size_t n_a,
+        float* buf_b,
+        size_t n_b,
+        bool /*use_bf16_wire*/,
+        void* /*stream*/) override {
+        if ((n_a > 0 && buf_a == nullptr) || (n_b > 0 && buf_b == nullptr)) {
+            return SPULE_ERR_INVALID_ARG;
+        }
+        return SPULE_OK;
+    }
+
     SpuleStatus all_gather(
         const void* send_buf,
         void* recv_buf,
@@ -52,6 +65,29 @@ public:
             if (rc != hipSuccess) {
                 return SPULE_ERR_HIP;
             }
+        }
+        return SPULE_OK;
+    }
+
+    SpuleStatus all_gather_host(
+        const void* send_buf,
+        void* recv_buf,
+        size_t bytes_per_rank) override {
+        if (bytes_per_rank == 0) {
+            return SPULE_OK;
+        }
+        if (send_buf == nullptr || recv_buf == nullptr) {
+            return SPULE_ERR_INVALID_ARG;
+        }
+        if (send_buf != recv_buf) {
+            std::memcpy(recv_buf, send_buf, bytes_per_rank);
+        }
+        return SPULE_OK;
+    }
+
+    SpuleStatus broadcast_host(void* buf, size_t bytes, uint32_t root_rank) override {
+        if (root_rank != 0 || (bytes > 0 && buf == nullptr)) {
+            return SPULE_ERR_INVALID_ARG;
         }
         return SPULE_OK;
     }
