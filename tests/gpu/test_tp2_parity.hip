@@ -46,6 +46,7 @@ struct SynthExl3Linear {
     std::vector<uint16_t> suh;
     std::vector<uint16_t> svh;
     std::vector<float> bias;
+    std::vector<uint16_t> bias16;
     spule::loader::TensorView tv_trellis;
     spule::loader::TensorView tv_suh;
     spule::loader::TensorView tv_svh;
@@ -53,7 +54,8 @@ struct SynthExl3Linear {
     spule::loader::Exl3LinearSpec spec;
 
     void build(const std::string& prefix, uint32_t in_dim, uint32_t out_dim, uint16_t bits,
-               bool with_bias, uint32_t& seed) {
+               bool with_bias, uint32_t& seed,
+               spule::loader::DType bias_dtype = spule::loader::DType::F32) {
         const size_t n_ti = in_dim / 16u;
         const size_t n_tn = out_dim / 16u;
         const size_t n_k = bits * 16u;
@@ -99,10 +101,25 @@ struct SynthExl3Linear {
         spec.svh = &tv_svh;
         if (with_bias) {
             tv_bias.name = prefix + ".bias";
-            tv_bias.dtype = spule::loader::DType::F32;
+            tv_bias.dtype = bias_dtype;
             tv_bias.shape = {static_cast<int64_t>(out_dim)};
-            tv_bias.data = reinterpret_cast<const uint8_t*>(bias.data());
-            tv_bias.nbytes = bias.size() * sizeof(float);
+            if (bias_dtype == spule::loader::DType::F32) {
+                tv_bias.data = reinterpret_cast<const uint8_t*>(bias.data());
+                tv_bias.nbytes = bias.size() * sizeof(float);
+            } else {
+                bias16.resize(out_dim);
+                for (size_t i = 0; i < out_dim; ++i) {
+                    if (bias_dtype == spule::loader::DType::F16) {
+                        bias16[i] = f32_to_fp16(bias[i]);
+                    } else {
+                        uint32_t u = 0;
+                        std::memcpy(&u, &bias[i], 4);
+                        bias16[i] = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+                    }
+                }
+                tv_bias.data = reinterpret_cast<const uint8_t*>(bias16.data());
+                tv_bias.nbytes = bias16.size() * sizeof(uint16_t);
+            }
             spec.bias = &tv_bias;
         }
     }
@@ -146,8 +163,9 @@ bool test_dense_exl3_sharding(strix_context ctx, hipStream_t stream) {
     const uint32_t D = 256;
     const uint32_t H = 512;
     SynthExl3Linear w1, w2;
-    w1.build("test.w1", D, H, 4, true, seed);
-    w2.build("test.w2", H, D, 4, true, seed);
+    // Exercise both BF16 ColumnParallel bias slicing (w1) and F16 RowParallel rank-0 bias (w2).
+    w1.build("test.w1", D, H, 4, true, seed, spule::loader::DType::BF16);
+    w2.build("test.w2", H, D, 4, true, seed, spule::loader::DType::F16);
 
     std::string err;
     strix_weights w1_full = nullptr, w2_full = nullptr;
@@ -259,8 +277,10 @@ bool test_moe_bank_and_rmsnorm_slice(hipStream_t stream) {
     g2.proj_name = "w2";
     g2.num_experts = E;
     for (uint32_t e = 0; e < E; ++e) {
-        w1_ex[e].build("e" + std::to_string(e) + ".w1", L, H, 4, false, seed);
-        w2_ex[e].build("e" + std::to_string(e) + ".w2", H, L, 4, false, seed);
+        // Mix 4-bit and 3-bit experts to exercise heterogeneous hipMemcpy2DAsync pitches.
+        const uint16_t bits = (e % 2u == 0u) ? 4u : 3u;
+        w1_ex[e].build("e" + std::to_string(e) + ".w1", L, H, bits, false, seed);
+        w2_ex[e].build("e" + std::to_string(e) + ".w2", H, L, bits, false, seed);
         g1.experts.push_back(w1_ex[e].spec);
         g2.experts.push_back(w2_ex[e].spec);
     }
@@ -437,18 +457,21 @@ bool test_distributed_argmax_and_q1s(strix_context ctx, hipStream_t stream) {
     void* d_ws = nullptr;
     const size_t ws_bytes = 8u * 1024u * 1024u;
     spule::kernels::ArgmaxScratch sc{};
-    (void)hipMalloc(&d_h, D * sizeof(float));
-    (void)hipMalloc(&d_lf, V * sizeof(float));
-    (void)hipMalloc(&d_l0, (V / 2) * sizeof(float));
-    (void)hipMalloc(&d_l1, (V / 2) * sizeof(float));
-    (void)hipMalloc(&d_ws, ws_bytes);
-    (void)hipMalloc(&sc.block_max, spule::kernels::ArgmaxScratch::kBlocks * sizeof(float));
-    (void)hipMalloc(&sc.block_idx, spule::kernels::ArgmaxScratch::kBlocks * sizeof(int32_t));
-    (void)hipMalloc(&sc.block_sum, spule::kernels::ArgmaxScratch::kBlocks * sizeof(float));
-    (void)hipMalloc(&sc.out_id, sizeof(int32_t));
-    (void)hipMalloc(&sc.out_prob, sizeof(float));
-    (void)hipMalloc(&sc.out_max, sizeof(float));
-    (void)hipMalloc(&sc.out_sum, sizeof(float));
+    if (hipMalloc(&d_h, D * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_lf, V * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_l0, (V / 2) * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_l1, (V / 2) * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_ws, ws_bytes) != hipSuccess ||
+        hipMalloc(&sc.block_max, spule::kernels::ArgmaxScratch::kBlocks * sizeof(float)) != hipSuccess ||
+        hipMalloc(&sc.block_idx, spule::kernels::ArgmaxScratch::kBlocks * sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&sc.block_sum, spule::kernels::ArgmaxScratch::kBlocks * sizeof(float)) != hipSuccess ||
+        hipMalloc(&sc.out_id, sizeof(int32_t)) != hipSuccess ||
+        hipMalloc(&sc.out_prob, sizeof(float)) != hipSuccess ||
+        hipMalloc(&sc.out_max, sizeof(float)) != hipSuccess ||
+        hipMalloc(&sc.out_sum, sizeof(float)) != hipSuccess) {
+        std::fprintf(stderr, "FAIL argmax/q1s hipMalloc\n");
+        return false;
+    }
 
     std::vector<float> hh(D);
     for (auto& v : hh) v = rand_f(seed, 1.0f);
@@ -635,8 +658,8 @@ bool run_real_model_parity(const std::string& model_path, bool wire_bf16, uint32
     cfg.enable_mtp = 1;
     cfg.mtp_drafts = 3;
 
-    // 1. Run TP=1 baseline (both N=1 greedy and MTP3 greedy + fork 8 tokens) and free GPU memory before TP=2.
-    std::vector<uint32_t> tp1_n1, tp1_mtp, tp1_fork;
+    // 1. Run TP=1 baseline (both N=1 greedy and MTP3 greedy via forked session) and free GPU memory before TP=2.
+    std::vector<uint32_t> tp1_n1, tp1_mtp;
     {
         spule::models::NemoChonkEngine eng1;
         std::string err;
@@ -680,12 +703,11 @@ bool run_real_model_parity(const std::string& model_path, bool wire_bf16, uint32
                 tp1_mtp.push_back(out[i]);
             }
         }
-        tp1_fork.assign(tp1_n1.begin(), tp1_n1.begin() + std::min<size_t>(8, tp1_n1.size()));
     }
 
     // 2. Run 2-rank TP=2 in-process on M1 (2 threads, ~24 GiB each = ~48 GiB total).
     auto [c0, c1] = spule::dist::make_local_two_rank_comms(wire_bf16);
-    std::vector<uint32_t> tp2_n1[2], tp2_mtp[2], tp2_fork[2], tp2_stoch[2];
+    std::vector<uint32_t> tp2_n1[2], tp2_mtp[2], tp2_stoch[2];
     bool ok[2] = {false, false};
     std::string errs[2];
     uint64_t wb[2] = {0, 0};
@@ -737,7 +759,6 @@ bool run_real_model_parity(const std::string& model_path, bool wire_bf16, uint32
             }
             tp2_stoch[r].push_back(out[0]);
         }
-        tp2_fork[r].assign(tp2_n1[r].begin(), tp2_n1[r].begin() + std::min<size_t>(8, tp2_n1[r].size()));
         ok[r] = true;
     };
 

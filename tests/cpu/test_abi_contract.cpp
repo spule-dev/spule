@@ -76,7 +76,48 @@ int main() {
     cfg.rank = 1;
     cfg.rdma_peer = ":29500";
     SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_INVALID_ARG);
+    // spule_run_worker negative & ABI contract validation
     SPULE_CHECK(spule_run_worker(nullptr) == SPULE_ERR_INVALID_ARG);
+    {
+        SpuleEngineConfig wcfg{};
+        spule_engine_config_init(&wcfg);
+        wcfg.model_path = "/nonexistent/model";
+        wcfg.world_size = 2;
+        wcfg.rank = 1;
+        wcfg.rdma_peer = ":29500";
+
+        wcfg.struct_size = 4;
+        SPULE_CHECK(spule_run_worker(&wcfg) == SPULE_ERR_INVALID_ARG);
+        wcfg.struct_size = static_cast<uint32_t>(sizeof(SpuleEngineConfig));
+
+        wcfg.api_version = (1u << 16);
+        SPULE_CHECK(spule_run_worker(&wcfg) == SPULE_ERR_INVALID_ARG);
+        wcfg.api_version = SPULE_API_VERSION;
+
+        wcfg.reserved_flags = 1u;
+        SPULE_CHECK(spule_run_worker(&wcfg) == SPULE_ERR_INVALID_ARG);
+        wcfg.reserved_flags = 0u;
+        wcfg.reserved[0] = 1u;
+        SPULE_CHECK(spule_run_worker(&wcfg) == SPULE_ERR_INVALID_ARG);
+        wcfg.reserved[0] = 0u;
+
+        wcfg.world_size = 1;
+        SPULE_CHECK(spule_run_worker(&wcfg) == SPULE_ERR_INVALID_ARG);
+        wcfg.world_size = 2;
+        wcfg.rank = 0;
+        SPULE_CHECK(spule_run_worker(&wcfg) == SPULE_ERR_INVALID_ARG);
+        wcfg.rank = 1;
+        wcfg.rdma_peer = nullptr;
+        SPULE_CHECK(spule_run_worker(&wcfg) == SPULE_ERR_INVALID_ARG);
+        wcfg.rdma_peer = "";
+        SPULE_CHECK(spule_run_worker(&wcfg) == SPULE_ERR_INVALID_ARG);
+        wcfg.rdma_peer = ":29500";
+
+        wcfg.model_path = "stub://m0";
+        SPULE_CHECK(spule_run_worker(&wcfg) == SPULE_ERR_NOT_IMPLEMENTED);
+        wcfg.model_path = "/nonexistent/model";
+        SPULE_CHECK(spule_run_worker(&wcfg) == SPULE_ERR_IO);
+    }
     cfg.rank = 0;
     cfg.rdma_peer = nullptr;
 

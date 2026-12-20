@@ -186,6 +186,8 @@ public:
     bool kv_fp8() const noexcept { return kv_fp8_; }
     uint32_t mtp_drafts() const noexcept { return mtp_drafts_; }
     void sync_stream() noexcept;
+    [[nodiscard]] bool is_poisoned() const noexcept { return engine_poisoned_; }
+    void poison() noexcept { engine_poisoned_ = true; }
     void on_session_destroy(const NemoChonkSession* session) noexcept;
 
     SpuleStatus create_session(std::unique_ptr<NemoChonkSession>& out, std::string& err);

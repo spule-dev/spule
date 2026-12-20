@@ -268,10 +268,28 @@ int main() {
         if (g.proj_name == "w1") {
             SPULE_CHECK(layout.input_dim == 768 && layout.output_dim == 4096);
             SPULE_CHECK(layout.shared_suh);
+            // Verify TP=2 ColumnParallel sharding and bad divisibility rejection.
+            spule::loader::ExpertBankLayout sh_col;
+            SPULE_CHECK(spule::loader::compute_expert_bank_layout(
+                g, sh_col, err, {spule::loader::ShardMode::ColumnParallel, 1, 2}));
+            SPULE_CHECK(sh_col.input_dim == 768 && sh_col.output_dim == 2048);
+            SPULE_CHECK(sh_col.shared_suh);
+            SPULE_CHECK(!spule::loader::compute_expert_bank_layout(
+                g, sh_col, err, {spule::loader::ShardMode::ColumnParallel, 0, 3}));
+            SPULE_CHECK(!spule::loader::compute_expert_bank_layout(
+                g, sh_col, err, {static_cast<spule::loader::ShardMode>(99), 0, 2}));
             saw_w1 = true;
         } else if (g.proj_name == "w2") {
             SPULE_CHECK(layout.input_dim == 4096 && layout.output_dim == 768);
             SPULE_CHECK(!layout.shared_suh);
+            // Verify TP=2 RowParallel sharding halves input_dim and keeps distinct suh.
+            spule::loader::ExpertBankLayout sh_row;
+            SPULE_CHECK(spule::loader::compute_expert_bank_layout(
+                g, sh_row, err, {spule::loader::ShardMode::RowParallel, 1, 2}));
+            SPULE_CHECK(sh_row.input_dim == 2048 && sh_row.output_dim == 768);
+            SPULE_CHECK(!sh_row.shared_suh);
+            SPULE_CHECK(!spule::loader::compute_expert_bank_layout(
+                g, sh_row, err, {spule::loader::ShardMode::RowParallel, 2, 2}));
             saw_w2 = true;
         }
     }

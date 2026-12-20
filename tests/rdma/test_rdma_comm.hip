@@ -90,7 +90,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (!have_rank || cfg.peer.empty()) {
+    if (!have_rank || cfg.peer.empty() || bench_iters <= 0 || graph_iters <= 0) {
         usage(argv[0]);
         return 2;
     }

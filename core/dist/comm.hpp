@@ -12,20 +12,6 @@
 
 namespace spule::dist {
 
-enum class ShardKind : uint8_t {
-    Replicated = 0,
-    ColumnParallel = 1,
-    RowParallel = 2,
-    HeadParallel = 3,
-    ExpertSlice = 4,
-};
-
-struct ShardSpec {
-    ShardKind kind = ShardKind::Replicated;
-    uint32_t rank = 0;
-    uint32_t world_size = 1;
-};
-
 struct CommStats {
     uint64_t all_reduce_calls = 0;
     uint64_t all_reduce_bytes = 0;
@@ -42,6 +28,7 @@ public:
     [[nodiscard]] virtual uint32_t world_size() const noexcept = 0;
     [[nodiscard]] virtual const char* backend_name() const noexcept = 0;
     [[nodiscard]] virtual bool supports_graph_capture() const noexcept { return true; }
+    [[nodiscard]] virtual size_t graph_max_bytes() const noexcept { return SIZE_MAX; }
     [[nodiscard]] virtual bool wire_bf16() const noexcept { return true; }
 
     virtual SpuleStatus all_reduce_bf16(void* buf, size_t n_elems, void* stream) = 0;
@@ -49,7 +36,7 @@ public:
 
     // Coalesced 1- or 2-buffer FP32 AllReduce (optional BF16 wire compression).
     // When buf_b == nullptr or n_b == 0, reduces buf_a alone. Safe inside captured
-    // HIP graphs when supports_graph_capture() is true and n_a + n_b <= graph_max_elems().
+    // HIP graphs when supports_graph_capture() is true and wire bytes <= graph_max_bytes().
     virtual SpuleStatus all_reduce_f32_pair(
         float* buf_a,
         size_t n_a,
@@ -78,9 +65,6 @@ public:
 
     // Non-blocking error check after GPU graph execution (checks device doorbell abort flag).
     virtual SpuleStatus check_device_error() noexcept { return SPULE_OK; }
-
-    // Optional cancel byte observed during blocking collectives / proxy waits.
-    virtual void set_cancel_flag(uint8_t* /*cancel*/) noexcept {}
 
     // Telemetry counters for SPULE_TELEMETRY=1.
     virtual void reset_stats() noexcept {}

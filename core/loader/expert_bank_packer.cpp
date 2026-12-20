@@ -88,8 +88,10 @@ bool compute_expert_bank_layout(
         err = "expert group is empty: " + group.layer_prefix + "." + group.proj_name;
         return false;
     }
-    if (shard.world_size == 0u || shard.rank >= shard.world_size) {
-        err = "invalid expert bank shard rank/world_size in " + group.layer_prefix + "." +
+    if (shard.world_size == 0u || shard.rank >= shard.world_size ||
+        (shard.mode != ShardMode::Replicated && shard.mode != ShardMode::ColumnParallel &&
+         shard.mode != ShardMode::RowParallel)) {
+        err = "invalid expert bank shard spec in " + group.layer_prefix + "." +
               group.proj_name;
         return false;
     }
@@ -135,7 +137,7 @@ bool compute_expert_bank_layout(
             ? (static_cast<uint64_t>(shard.rank) * local_in * sizeof(uint16_t))
             : 0u;
     const uint64_t local_suh_bytes = static_cast<uint64_t>(local_in) * sizeof(uint16_t);
-    const uint8_t* first_suh_slice = first.suh->data + suh_slice_byte_off;
+    const uint8_t* first_suh_slice = nullptr;
 
     uint64_t trellis_cursor = 0;
     uint32_t suh_cursor = 0;
@@ -154,6 +156,8 @@ bool compute_expert_bank_layout(
             return false;
         }
         if (ex.input_dim == 0 || ex.output_dim == 0 ||
+            ex.input_dim > static_cast<uint32_t>(INT32_MAX) ||
+            ex.output_dim > static_cast<uint32_t>(INT32_MAX) ||
             (ex.input_dim % 128u) != 0 || (ex.output_dim % 128u) != 0 ||
             ex.bits < 1 || ex.bits > 8) {
             err = "invalid expert dimensions or bits in " + group.layer_prefix + "." +
@@ -182,9 +186,10 @@ bool compute_expert_bank_layout(
             static_cast<uint64_t>(local_out / 16u) *
             static_cast<uint64_t>(ex.bits * 16u) * sizeof(uint16_t);
 
-        if (e > 0 &&
-            std::memcmp(ex.suh->data + suh_slice_byte_off, first_suh_slice,
-                        static_cast<size_t>(local_suh_bytes)) != 0) {
+        if (e == 0) {
+            first_suh_slice = ex.suh->data + suh_slice_byte_off;
+        } else if (std::memcmp(ex.suh->data + suh_slice_byte_off, first_suh_slice,
+                               static_cast<size_t>(local_suh_bytes)) != 0) {
             out.shared_suh = false;
         }
         if (ex.bits != first.bits) {
@@ -291,7 +296,7 @@ bool pack_expert_bank_to_gpu(
                 hipMemcpyHostToDevice,
                 stream);
             if (rc != hipSuccess) return fail_hip("hipMemcpyAsync(trellis row-shard)", rc);
-        } else {
+        } else if (shard.mode == ShardMode::ColumnParallel) {
             // ColumnParallel: slice columns [rank * local_N/16 .. (rank+1) * local_N/16) directly
             // from mmap into contiguous GPU trellis buffer via 2D DMA without host bounce buffer.
             const size_t spitch =
@@ -311,6 +316,11 @@ bool pack_expert_bank_to_gpu(
                 hipMemcpyHostToDevice,
                 stream);
             if (rc != hipSuccess) return fail_hip("hipMemcpy2DAsync(trellis col-shard)", rc);
+        } else {
+            (void)hipStreamSynchronize(stream);
+            out.release();
+            err = "unsupported expert bank shard mode";
+            return false;
         }
 
         rc = hipMemcpyAsync(

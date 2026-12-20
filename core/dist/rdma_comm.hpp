@@ -33,6 +33,7 @@ public:
     [[nodiscard]] virtual const std::string& device_name() const noexcept = 0;
     [[nodiscard]] virtual int gid_index() const noexcept = 0;
     [[nodiscard]] virtual bool doorbell_enabled() const noexcept = 0;
+    [[nodiscard]] virtual uint32_t timeout_ms() const noexcept = 0;
 
     // Persistent TCP bootstrap socket (TCP_NODELAY) reused by M4.3 Rank-0/Rank-1 control RPCs.
     [[nodiscard]] virtual int control_fd() const noexcept = 0;

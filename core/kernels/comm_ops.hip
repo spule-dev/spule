@@ -5,11 +5,19 @@
 
 #include <hip/hip_runtime.h>
 
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 
 namespace spule::kernels {
 namespace {
+
+bool ranges_overlap(const void* p1, size_t n1, const void* p2, size_t n2) noexcept {
+    if (!p1 || !p2 || n1 == 0u || n2 == 0u) return false;
+    const auto a1 = reinterpret_cast<uintptr_t>(p1);
+    const auto a2 = reinterpret_cast<uintptr_t>(p2);
+    return (a1 <= a2) ? ((a2 - a1) < n1) : ((a1 - a2) < n2);
+}
 
 __device__ __forceinline__ uint16_t f32_to_bf16_rne(float v) {
     uint32_t u = __float_as_uint(v);
@@ -59,7 +67,9 @@ __launch_bounds__(256, 1) __global__ void rdma_allreduce_doorbell_kernel(
             s_seq = 0ull;
         } else {
             s_abort = 0u;
-            s_seq = doorbell->gpu_counter + 1ull;
+            const uint64_t prev =
+                __hip_atomic_load(&doorbell->gpu_counter, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            s_seq = prev + 1ull;
         }
     }
     __syncthreads();
@@ -75,8 +85,10 @@ __launch_bounds__(256, 1) __global__ void rdma_allreduce_doorbell_kernel(
     // whenever aligned to 16 bytes, reducing uncached coherent UMA traffic by 4x.
     if constexpr (WireBf16) {
         auto* dst = reinterpret_cast<uint16_t*>(send_ptr);
+        const bool dst_vec = ((reinterpret_cast<uintptr_t>(send_ptr) & 7u) == 0u);
         const bool vec_a =
-            ((n_a & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(buf_a) & 15u) == 0u);
+            (n_a > 0u) && dst_vec && ((n_a & 3u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(buf_a) & 15u) == 0u);
         if (vec_a) {
             const uint32_t na4 = n_a >> 2;
             const auto* src4 = reinterpret_cast<const float4*>(buf_a);
@@ -95,7 +107,7 @@ __launch_bounds__(256, 1) __global__ void rdma_allreduce_doorbell_kernel(
             }
         }
         const bool vec_b =
-            (n_b > 0u) && ((n_a & 3u) == 0u) && ((n_b & 3u) == 0u) &&
+            (n_b > 0u) && dst_vec && ((n_a & 3u) == 0u) && ((n_b & 3u) == 0u) &&
             ((reinterpret_cast<uintptr_t>(buf_b) & 15u) == 0u);
         if (vec_b) {
             const uint32_t nb4 = n_b >> 2;
@@ -116,8 +128,10 @@ __launch_bounds__(256, 1) __global__ void rdma_allreduce_doorbell_kernel(
         }
     } else {
         auto* dst = reinterpret_cast<float*>(send_ptr);
+        const bool dst_vec = ((reinterpret_cast<uintptr_t>(send_ptr) & 15u) == 0u);
         const bool vec_a =
-            ((n_a & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(buf_a) & 15u) == 0u);
+            (n_a > 0u) && dst_vec && ((n_a & 3u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(buf_a) & 15u) == 0u);
         if (vec_a) {
             const uint32_t na4 = n_a >> 2;
             const auto* src4 = reinterpret_cast<const float4*>(buf_a);
@@ -131,7 +145,7 @@ __launch_bounds__(256, 1) __global__ void rdma_allreduce_doorbell_kernel(
             }
         }
         const bool vec_b =
-            (n_b > 0u) && ((n_a & 3u) == 0u) && ((n_b & 3u) == 0u) &&
+            (n_b > 0u) && dst_vec && ((n_a & 3u) == 0u) && ((n_b & 3u) == 0u) &&
             ((reinterpret_cast<uintptr_t>(buf_b) & 15u) == 0u);
         if (vec_b) {
             const uint32_t nb4 = n_b >> 2;
@@ -153,19 +167,19 @@ __launch_bounds__(256, 1) __global__ void rdma_allreduce_doorbell_kernel(
 
     // 2. Thread 0 rings CPU proxy doorbell and waits for peer RDMA completion.
     if (tid == 0u) {
-        doorbell->gpu_counter = seq;
-        doorbell->op_kind = WireBf16 ? 0u : 1u;
-        doorbell->n_elems = total;
+        __hip_atomic_store(&doorbell->gpu_counter, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(&doorbell->op_kind, WireBf16 ? 0u : 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(&doorbell->n_elems, total, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         __hip_atomic_store(&doorbell->req_seq, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 
         uint32_t aborted = 0u;
         while (true) {
             const uint64_t done =
-                __hip_atomic_load(&doorbell->done_seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+                __hip_atomic_load(&doorbell->done_seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
             if (done >= seq) {
                 break;
             }
-            if (__hip_atomic_load(&doorbell->abort_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+            if (__hip_atomic_load(&doorbell->abort_flag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
                 __hip_atomic_store(&doorbell->gpu_error, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
                 aborted = 1u;
                 break;
@@ -183,8 +197,10 @@ __launch_bounds__(256, 1) __global__ void rdma_allreduce_doorbell_kernel(
     // 3. Unpack peer data from coherent UMA recv slot and add into buf_a / buf_b.
     if constexpr (WireBf16) {
         const auto* src = reinterpret_cast<const uint16_t*>(recv_ptr);
+        const bool src_vec = ((reinterpret_cast<uintptr_t>(recv_ptr) & 7u) == 0u);
         const bool vec_a =
-            ((n_a & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(buf_a) & 15u) == 0u);
+            (n_a > 0u) && src_vec && ((n_a & 3u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(buf_a) & 15u) == 0u);
         if (vec_a) {
             const uint32_t na4 = n_a >> 2;
             const auto* src4 = reinterpret_cast<const uint2*>(src);
@@ -204,7 +220,7 @@ __launch_bounds__(256, 1) __global__ void rdma_allreduce_doorbell_kernel(
             }
         }
         const bool vec_b =
-            (n_b > 0u) && ((n_a & 3u) == 0u) && ((n_b & 3u) == 0u) &&
+            (n_b > 0u) && src_vec && ((n_a & 3u) == 0u) && ((n_b & 3u) == 0u) &&
             ((reinterpret_cast<uintptr_t>(buf_b) & 15u) == 0u);
         if (vec_b) {
             const uint32_t nb4 = n_b >> 2;
@@ -226,8 +242,10 @@ __launch_bounds__(256, 1) __global__ void rdma_allreduce_doorbell_kernel(
         }
     } else {
         const auto* src = reinterpret_cast<const float*>(recv_ptr);
+        const bool src_vec = ((reinterpret_cast<uintptr_t>(recv_ptr) & 15u) == 0u);
         const bool vec_a =
-            ((n_a & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(buf_a) & 15u) == 0u);
+            (n_a > 0u) && src_vec && ((n_a & 3u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(buf_a) & 15u) == 0u);
         if (vec_a) {
             const uint32_t na4 = n_a >> 2;
             const auto* src4 = reinterpret_cast<const float4*>(src);
@@ -247,7 +265,7 @@ __launch_bounds__(256, 1) __global__ void rdma_allreduce_doorbell_kernel(
             }
         }
         const bool vec_b =
-            (n_b > 0u) && ((n_a & 3u) == 0u) && ((n_b & 3u) == 0u) &&
+            (n_b > 0u) && src_vec && ((n_a & 3u) == 0u) && ((n_b & 3u) == 0u) &&
             ((reinterpret_cast<uintptr_t>(buf_b) & 15u) == 0u);
         if (vec_b) {
             const uint32_t nb4 = n_b >> 2;
@@ -322,6 +340,7 @@ bool launch_rdma_allreduce_doorbell(
     RdmaDoorbell* doorbell_dev,
     bool wire_bf16,
     hipStream_t stream) {
+    if (n_a > SIZE_MAX - n_b) return false;
     const size_t total = n_a + n_b;
     if (total == 0u) return true;
     if ((n_a > 0u && buf_a == nullptr) || (n_b > 0u && buf_b == nullptr) ||
@@ -329,8 +348,28 @@ bool launch_rdma_allreduce_doorbell(
         return false;
     }
     const size_t elem_bytes = wire_bf16 ? sizeof(uint16_t) : sizeof(float);
-    if (total > 0xFFFFFFFFu || slot_stride_bytes > 0xFFFFFFFFu ||
-        total * elem_bytes > slot_stride_bytes) {
+    if (ring_mask == 0u || (ring_mask & (ring_mask + 1u)) != 0u ||
+        total > 0xFFFFFFFFu || slot_stride_bytes > 0xFFFFFFFFu ||
+        total > slot_stride_bytes / elem_bytes) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(send_slots_dev) & (elem_bytes - 1u)) != 0u ||
+        (reinterpret_cast<uintptr_t>(recv_slots_dev) & (elem_bytes - 1u)) != 0u ||
+        (slot_stride_bytes & (elem_bytes - 1u)) != 0u ||
+        (reinterpret_cast<uintptr_t>(doorbell_dev) & (alignof(RdmaDoorbell) - 1u)) != 0u) {
+        return false;
+    }
+    const size_t n_slots = static_cast<size_t>(ring_mask) + 1u;
+    if (n_slots > SIZE_MAX / slot_stride_bytes) return false;
+    const size_t ring_bytes = n_slots * slot_stride_bytes;
+    const size_t a_bytes = n_a * sizeof(float);
+    const size_t b_bytes = n_b * sizeof(float);
+    if (ranges_overlap(buf_a, a_bytes, buf_b, b_bytes) ||
+        ranges_overlap(send_slots_dev, ring_bytes, recv_slots_dev, ring_bytes) ||
+        ranges_overlap(buf_a, a_bytes, send_slots_dev, ring_bytes) ||
+        ranges_overlap(buf_a, a_bytes, recv_slots_dev, ring_bytes) ||
+        ranges_overlap(buf_b, b_bytes, send_slots_dev, ring_bytes) ||
+        ranges_overlap(buf_b, b_bytes, recv_slots_dev, ring_bytes)) {
         return false;
     }
     if (wire_bf16) {
@@ -377,12 +416,26 @@ bool launch_rdma_pack_pair(
     void* dst_dev,
     bool wire_bf16,
     hipStream_t stream) {
+    if (n_a > SIZE_MAX - n_b) return false;
     const size_t total = n_a + n_b;
     if (total == 0u) return true;
     if ((n_a > 0u && buf_a == nullptr) || (n_b > 0u && buf_b == nullptr) || dst_dev == nullptr) {
         return false;
     }
-    const uint32_t blocks = static_cast<uint32_t>((total + 255u) / 256u);
+    const size_t elem_bytes = wire_bf16 ? sizeof(uint16_t) : sizeof(float);
+    if ((reinterpret_cast<uintptr_t>(dst_dev) & (elem_bytes - 1u)) != 0u ||
+        total > SIZE_MAX / elem_bytes || total > SIZE_MAX - 255u) {
+        return false;
+    }
+    const size_t blocks_sz = (total + 255u) / 256u;
+    if (blocks_sz > static_cast<size_t>(UINT_MAX)) return false;
+    if (n_a > SIZE_MAX / sizeof(float) || n_b > SIZE_MAX / sizeof(float)) return false;
+    const size_t dst_bytes = total * elem_bytes;
+    if (ranges_overlap(dst_dev, dst_bytes, buf_a, n_a * sizeof(float)) ||
+        ranges_overlap(dst_dev, dst_bytes, buf_b, n_b * sizeof(float))) {
+        return false;
+    }
+    const uint32_t blocks = static_cast<uint32_t>(blocks_sz);
     if (wire_bf16) {
         hipLaunchKernelGGL(
             (rdma_pack_pair_kernel<true>),
@@ -419,12 +472,29 @@ bool launch_rdma_unpack_add_pair(
     const void* src_dev,
     bool wire_bf16,
     hipStream_t stream) {
+    if (n_a > SIZE_MAX - n_b) return false;
     const size_t total = n_a + n_b;
     if (total == 0u) return true;
     if ((n_a > 0u && buf_a == nullptr) || (n_b > 0u && buf_b == nullptr) || src_dev == nullptr) {
         return false;
     }
-    const uint32_t blocks = static_cast<uint32_t>((total + 255u) / 256u);
+    const size_t elem_bytes = wire_bf16 ? sizeof(uint16_t) : sizeof(float);
+    if ((reinterpret_cast<uintptr_t>(src_dev) & (elem_bytes - 1u)) != 0u ||
+        total > SIZE_MAX / elem_bytes || total > SIZE_MAX - 255u) {
+        return false;
+    }
+    const size_t blocks_sz = (total + 255u) / 256u;
+    if (blocks_sz > static_cast<size_t>(UINT_MAX)) return false;
+    if (n_a > SIZE_MAX / sizeof(float) || n_b > SIZE_MAX / sizeof(float)) return false;
+    const size_t a_bytes = n_a * sizeof(float);
+    const size_t b_bytes = n_b * sizeof(float);
+    const size_t src_bytes = total * elem_bytes;
+    if (ranges_overlap(buf_a, a_bytes, buf_b, b_bytes) ||
+        ranges_overlap(buf_a, a_bytes, src_dev, src_bytes) ||
+        ranges_overlap(buf_b, b_bytes, src_dev, src_bytes)) {
+        return false;
+    }
+    const uint32_t blocks = static_cast<uint32_t>(blocks_sz);
     if (wire_bf16) {
         hipLaunchKernelGGL(
             (rdma_unpack_add_pair_kernel<true>),

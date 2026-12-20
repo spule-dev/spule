@@ -243,7 +243,8 @@ SpuleStatus spule_open(const SpuleEngineConfig* cfg, SpuleEngine** out) {
                              spule_status_str(rst), err.c_str());
                 return rst;
             }
-            engine->leader = std::make_unique<spule::dist::TpControlLeader>(rcomm->control_fd());
+            engine->leader = std::make_unique<spule::dist::TpControlLeader>(
+                rcomm->control_fd(), rcomm->timeout_ms());
             engine->comm = std::move(rcomm);
         } else {
             engine->comm = spule::dist::make_noop_comm();
@@ -251,19 +252,29 @@ SpuleStatus spule_open(const SpuleEngineConfig* cfg, SpuleEngine** out) {
 
         engine->nemochonk = std::make_unique<spule::models::NemoChonkEngine>();
         const SpuleStatus st = engine->nemochonk->load(*cfg, err, engine->comm.get());
-        if (st != SPULE_OK) {
-            std::fprintf(stderr, "spule_open failed (%s): %s\n", spule_status_str(st), err.c_str());
-            if (engine->leader) engine->leader->send_close();
-            return st;
-        }
         if (cfg->world_size == 2) {
+            std::string ready_err;
+            const SpuleStatus rdy_st =
+                engine->leader->exchange_load_ready(st == SPULE_OK, ready_err);
+            if (st != SPULE_OK) {
+                std::fprintf(stderr, "spule_open failed (%s): %s\n", spule_status_str(st), err.c_str());
+                return st;
+            }
+            if (rdy_st != SPULE_OK) {
+                std::fprintf(stderr, "spule_open post-load sync failed (%s): %s\n",
+                             spule_status_str(rdy_st), ready_err.c_str());
+                return rdy_st;
+            }
             const SpuleStatus bst = engine->comm->barrier();
             if (bst != SPULE_OK) {
                 std::fprintf(stderr, "spule_open post-load RDMA barrier failed (%s)\n",
                              spule_status_str(bst));
-                if (engine->leader) engine->leader->send_close();
+                engine->leader->mark_broken();
                 return bst;
             }
+        } else if (st != SPULE_OK) {
+            std::fprintf(stderr, "spule_open failed (%s): %s\n", spule_status_str(st), err.c_str());
+            return st;
         }
 
         const auto& mcfg = engine->nemochonk->config();
@@ -374,10 +385,18 @@ SpuleStatus spule_run_worker(const SpuleEngineConfig* cfg) {
 
         auto engine = std::make_unique<spule::models::NemoChonkEngine>();
         const SpuleStatus lst = engine->load(*cfg, err, rcomm.get());
+        std::string ready_err;
+        const SpuleStatus rdy_st =
+            spule::dist::tp_worker_exchange_load_ready(rcomm->control_fd(), lst == SPULE_OK, ready_err);
         if (lst != SPULE_OK) {
             std::fprintf(stderr, "spule_run_worker load failed (%s): %s\n",
                          spule_status_str(lst), err.c_str());
             return lst;
+        }
+        if (rdy_st != SPULE_OK) {
+            std::fprintf(stderr, "spule_run_worker post-load sync failed (%s): %s\n",
+                         spule_status_str(rdy_st), ready_err.c_str());
+            return rdy_st;
         }
         const SpuleStatus bst = rcomm->barrier();
         if (bst != SPULE_OK) {
@@ -415,6 +434,12 @@ SpuleStatus spule_session_create(SpuleEngine* engine, SpuleSession** out) {
         session->sid = ++engine->next_sid;
         session->position = 0;
         if (!engine->is_stub && engine->nemochonk) {
+            if (engine->nemochonk->is_poisoned()) {
+                return SPULE_ERR_HIP;
+            }
+            if (engine->leader && engine->leader->is_broken()) {
+                return SPULE_ERR_RDMA;
+            }
             std::string err;
             const SpuleStatus st = engine->nemochonk->create_session(session->nemochonk, err);
             if (st != SPULE_OK) {
@@ -425,6 +450,10 @@ SpuleStatus spule_session_create(SpuleEngine* engine, SpuleSession** out) {
                 const SpuleStatus wst = engine->leader->create_session(session->sid, err);
                 if (wst != SPULE_OK) {
                     std::fprintf(stderr, "spule_session_create worker failed: %s\n", err.c_str());
+                    engine->nemochonk->on_session_destroy(session->nemochonk.get());
+                    engine->nemochonk->sync_stream();
+                    session->nemochonk.reset();
+                    if (engine->leader->is_broken()) engine->nemochonk->poison();
                     return wst;
                 }
             }
@@ -456,6 +485,12 @@ SpuleStatus spule_session_fork(
         session->sid = ++engine->next_sid;
         session->position = src->position;
         if (!engine->is_stub && engine->nemochonk && src->nemochonk) {
+            if (engine->nemochonk->is_poisoned() || src->nemochonk->poisoned) {
+                return SPULE_ERR_HIP;
+            }
+            if (engine->leader && engine->leader->is_broken()) {
+                return SPULE_ERR_RDMA;
+            }
             std::string err;
             const SpuleStatus st =
                 engine->nemochonk->fork_session(*src->nemochonk, session->nemochonk, err);
@@ -468,6 +503,10 @@ SpuleStatus spule_session_fork(
                     engine->leader->fork_session(src->sid, session->sid, err);
                 if (wst != SPULE_OK) {
                     std::fprintf(stderr, "spule_session_fork worker failed: %s\n", err.c_str());
+                    engine->nemochonk->on_session_destroy(session->nemochonk.get());
+                    engine->nemochonk->sync_stream();
+                    session->nemochonk.reset();
+                    if (engine->leader->is_broken()) engine->nemochonk->poison();
                     return wst;
                 }
             }
@@ -490,6 +529,12 @@ SpuleStatus spule_session_reset(SpuleSession* session) {
         if (session->engine && !session->engine->is_stub &&
             session->engine->nemochonk && session->nemochonk) {
             std::lock_guard<std::mutex> lock(session->engine->mu);
+            if (session->engine->nemochonk->is_poisoned()) {
+                return SPULE_ERR_HIP;
+            }
+            if (session->engine->leader && session->engine->leader->is_broken()) {
+                return SPULE_ERR_RDMA;
+            }
             std::string err;
             const SpuleStatus st =
                 session->engine->nemochonk->reset_session(*session->nemochonk, err);
@@ -497,14 +542,17 @@ SpuleStatus spule_session_reset(SpuleSession* session) {
                 std::fprintf(stderr, "spule_session_reset failed: %s\n", err.c_str());
                 return st;
             }
+            session->position = 0;
             if (session->engine->leader) {
                 const SpuleStatus wst = session->engine->leader->reset_session(session->sid, err);
                 if (wst != SPULE_OK) {
                     std::fprintf(stderr, "spule_session_reset worker failed: %s\n", err.c_str());
+                    session->nemochonk->poisoned = true;
+                    session->engine->nemochonk->poison();
+                    session->engine->leader->mark_broken();
                     return wst;
                 }
             }
-            session->position = 0;
             return SPULE_OK;
         }
         session->position = 0;
@@ -556,27 +604,60 @@ SpuleStatus spule_prefill(
             return SPULE_ERR_NOT_IMPLEMENTED;
         }
         std::lock_guard<std::mutex> lock(session->engine->mu);
+        if (cancel_requested(cancel)) {
+            return SPULE_ERR_CANCELLED;
+        }
+        if (session->engine->nemochonk->is_poisoned() || session->nemochonk->poisoned) {
+            return SPULE_ERR_HIP;
+        }
+        if (session->engine->leader && session->engine->leader->is_broken()) {
+            return SPULE_ERR_RDMA;
+        }
         std::string err;
+        bool sent_rpc = false;
         if (session->engine->leader) {
             const SpuleStatus sst =
                 session->engine->leader->send_prefill(session->sid, tokens, n_tokens, err);
             if (sst != SPULE_OK) {
                 std::fprintf(stderr, "spule_prefill leader send failed: %s\n", err.c_str());
+                if (session->engine->leader->is_broken()) {
+                    session->nemochonk->poisoned = true;
+                    session->engine->nemochonk->poison();
+                }
                 return sst;
             }
+            sent_rpc = true;
         }
-        const SpuleStatus st =
-            session->engine->nemochonk->prefill(*session->nemochonk, tokens, n_tokens, cancel, stats, err);
+        auto is_benign_status = [](SpuleStatus s) {
+            return s == SPULE_OK || s == SPULE_ERR_CANCELLED ||
+                   s == SPULE_ERR_CONTEXT_FULL || s == SPULE_ERR_INVALID_ARG;
+        };
+        SpuleStatus st = SPULE_OK;
+        try {
+            st = session->engine->nemochonk->prefill(*session->nemochonk, tokens, n_tokens, cancel, stats, err);
+        } catch (...) {
+            if (sent_rpc && session->engine->leader) {
+                session->nemochonk->poisoned = true;
+                session->engine->nemochonk->poison();
+                session->engine->leader->mark_broken();
+            }
+            throw;
+        }
         if (st != SPULE_OK && st != SPULE_ERR_CANCELLED) {
             std::fprintf(stderr, "spule_prefill failed (%s): %s\n", spule_status_str(st), err.c_str());
         }
         session->position = session->nemochonk->pos;
-        if (session->engine->leader) {
+        if (sent_rpc && session->engine->leader) {
             std::string rep_err;
             const SpuleStatus wst = session->engine->leader->recv_reply(rep_err);
-            if (st == SPULE_OK && wst != SPULE_OK) {
-                std::fprintf(stderr, "spule_prefill worker failed: %s\n", rep_err.c_str());
-                return wst;
+            if (wst != st || !is_benign_status(st) || !is_benign_status(wst)) {
+                if (wst != SPULE_OK && wst != SPULE_ERR_CANCELLED) {
+                    std::fprintf(stderr, "spule_prefill worker failed: %s\n", rep_err.c_str());
+                }
+                session->nemochonk->poisoned = true;
+                session->engine->nemochonk->poison();
+                session->engine->leader->mark_broken();
+                return (st != SPULE_OK) ? st : wst;
             }
         }
         return st;
@@ -636,27 +717,61 @@ SpuleStatus spule_decode_step(
             return SPULE_ERR_NOT_IMPLEMENTED;
         }
         std::lock_guard<std::mutex> lock(session->engine->mu);
+        if (cancel_requested(cancel)) {
+            return SPULE_ERR_CANCELLED;
+        }
+        if (session->engine->nemochonk->is_poisoned() || session->nemochonk->poisoned) {
+            return SPULE_ERR_HIP;
+        }
+        if (session->engine->leader && session->engine->leader->is_broken()) {
+            return SPULE_ERR_RDMA;
+        }
         std::string err;
+        bool sent_rpc = false;
         if (session->engine->leader) {
             const SpuleStatus sst =
                 session->engine->leader->send_decode_step(session->sid, *params, max_out, err);
             if (sst != SPULE_OK) {
                 std::fprintf(stderr, "spule_decode_step leader send failed: %s\n", err.c_str());
+                if (session->engine->leader->is_broken()) {
+                    session->nemochonk->poisoned = true;
+                    session->engine->nemochonk->poison();
+                }
                 return sst;
             }
+            sent_rpc = true;
         }
-        const SpuleStatus st = session->engine->nemochonk->decode_step(
-            *session->nemochonk, *params, out_tokens, max_out, n_out, cancel, stats, err);
+        auto is_benign_status = [](SpuleStatus s) {
+            return s == SPULE_OK || s == SPULE_ERR_CANCELLED ||
+                   s == SPULE_ERR_CONTEXT_FULL || s == SPULE_ERR_INVALID_ARG;
+        };
+        SpuleStatus st = SPULE_OK;
+        try {
+            st = session->engine->nemochonk->decode_step(
+                *session->nemochonk, *params, out_tokens, max_out, n_out, cancel, stats, err);
+        } catch (...) {
+            if (sent_rpc && session->engine->leader) {
+                session->nemochonk->poisoned = true;
+                session->engine->nemochonk->poison();
+                session->engine->leader->mark_broken();
+            }
+            throw;
+        }
         if (st != SPULE_OK && st != SPULE_ERR_CANCELLED) {
             std::fprintf(stderr, "spule_decode_step failed (%s): %s\n", spule_status_str(st), err.c_str());
         }
         session->position = session->nemochonk->pos;
-        if (session->engine->leader) {
+        if (sent_rpc && session->engine->leader) {
             std::string rep_err;
             const SpuleStatus wst = session->engine->leader->recv_reply(rep_err);
-            if (st == SPULE_OK && wst != SPULE_OK) {
-                std::fprintf(stderr, "spule_decode_step worker failed: %s\n", rep_err.c_str());
-                return wst;
+            if (wst != st || !is_benign_status(st) || !is_benign_status(wst)) {
+                if (wst != SPULE_OK && wst != SPULE_ERR_CANCELLED) {
+                    std::fprintf(stderr, "spule_decode_step worker failed: %s\n", rep_err.c_str());
+                }
+                session->nemochonk->poisoned = true;
+                session->engine->nemochonk->poison();
+                session->engine->leader->mark_broken();
+                return (st != SPULE_OK) ? st : wst;
             }
         }
         return st;

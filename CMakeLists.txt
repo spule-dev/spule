@@ -46,6 +46,10 @@ set(SPULE_ROCM_LIB_DIR "${SPULE_ROCM_ROOT}/lib")
 set(SPULE_HAVE_RDMA 0)
 set(SPULE_IBVERBS_LIB_DIR "")
 
+if(NOT SPULE_ENABLE_RDMA MATCHES "^(AUTO|ON|OFF)$")
+  message(FATAL_ERROR "Invalid SPULE_ENABLE_RDMA='${SPULE_ENABLE_RDMA}' (expected AUTO, ON, or OFF)")
+endif()
+
 if(NOT SPULE_ENABLE_RDMA STREQUAL "OFF")
   set(_spule_rdma_hints "")
   if(SPULE_RDMA_ROOT)
@@ -77,7 +81,11 @@ endif()
 
 message(STATUS "spule HIP arch: ${CMAKE_HIP_ARCHITECTURES}")
 message(STATUS "spule ROCm lib dir: ${SPULE_ROCM_LIB_DIR}")
-message(STATUS "spule RDMA (libibverbs): ${SPULE_HAVE_RDMA} (${_spule_ibverbs_library})")
+if(SPULE_HAVE_RDMA)
+  message(STATUS "spule RDMA (libibverbs): 1 (${_spule_ibverbs_library})")
+else()
+  message(STATUS "spule RDMA (libibverbs): 0 (disabled)")
+endif()
 
 # Cherry-picked Apache-2.0 strix-trellis core runtime (compiled with -ffp-contract=off).
 add_library(spule_trellis_obj OBJECT

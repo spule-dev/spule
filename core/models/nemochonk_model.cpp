@@ -735,17 +735,18 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         return SPULE_ERR_UNSUPPORTED_MODEL;
     }
     if ((init_mqa > 0 || expect_mtp) &&
-        (cfg_.num_key_value_heads != 1u || cfg_.head_dim != 256u ||
-         cfg_.dsa_head_dim != 128u || cfg_.dsa_topk == 0u)) {
+        (cfg_.num_attention_heads == 0u || cfg_.num_key_value_heads != 1u ||
+         cfg_.head_dim != 256u || cfg_.dsa_head_dim != 128u || cfg_.dsa_topk == 0u)) {
         err = "unsupported MQA/DSA geometry in config.json";
         return SPULE_ERR_UNSUPPORTED_MODEL;
     }
     if (tp_size_ > 1u) {
-        auto check_sharded_128 = [&](uint32_t dim, const char* name) -> bool {
-            if ((dim % tp_size_) != 0u || ((dim / tp_size_) % 128u) != 0u) {
+        auto check_sharded_128 = [&](uint64_t dim, const char* name) -> bool {
+            if (dim == 0u || dim > static_cast<uint64_t>(std::numeric_limits<int>::max()) ||
+                (dim % tp_size_) != 0u || ((dim / tp_size_) % 128u) != 0u) {
                 err = std::string("TP=") + std::to_string(tp_size_) +
                       " requires " + name + " (" + std::to_string(dim) +
-                      ") divisible by " + std::to_string(128u * tp_size_);
+                      ") positive, <= INT_MAX, and divisible by " + std::to_string(128u * tp_size_);
                 return false;
             }
             return true;
@@ -755,15 +756,18 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         }
         if (init_gdp > 0) {
             if ((cfg_.num_qk_heads % tp_size_) != 0u ||
-                !check_sharded_128(cfg_.num_qk_heads * cfg_.qk_head_dim, "gdp_q_dim") ||
-                !check_sharded_128(cfg_.num_v_heads * cfg_.v_head_dim, "gdp_v_dim")) {
+                !check_sharded_128(static_cast<uint64_t>(cfg_.num_qk_heads) * cfg_.qk_head_dim,
+                                   "gdp_q_dim") ||
+                !check_sharded_128(static_cast<uint64_t>(cfg_.num_v_heads) * cfg_.v_head_dim,
+                                   "gdp_v_dim")) {
                 if (err.empty()) err = "TP requires num_qk_heads divisible by world_size";
                 return SPULE_ERR_UNSUPPORTED_MODEL;
             }
         }
         if (init_mqa > 0 || expect_mtp) {
             if ((cfg_.num_attention_heads % tp_size_) != 0u ||
-                !check_sharded_128(cfg_.num_attention_heads * cfg_.head_dim, "mqa_q_dim")) {
+                !check_sharded_128(static_cast<uint64_t>(cfg_.num_attention_heads) * cfg_.head_dim,
+                                   "mqa_q_dim")) {
                 if (err.empty()) err = "TP requires num_attention_heads divisible by world_size";
                 return SPULE_ERR_UNSUPPORTED_MODEL;
             }
@@ -777,7 +781,7 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         if (expect_mtp) {
             if (cfg_.mtp_is_moe) has_moe_ffn = true;
             else has_dense_ffn = true;
-            if (!check_sharded_128(cfg_.hidden_size * 2u, "mtp_fc_in")) {
+            if (!check_sharded_128(static_cast<uint64_t>(cfg_.hidden_size) * 2u, "mtp_fc_in")) {
                 return SPULE_ERR_UNSUPPORTED_MODEL;
             }
         }
@@ -1257,6 +1261,15 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
             !loader::pack_expert_bank_to_gpu(*it2->second, stream_, w.w2_bank, err, shard_row)) {
             return false;
         }
+        if (w.w1_bank.layout.num_experts != cfg_.num_routed_experts ||
+            w.w1_bank.layout.input_dim != cfg_.moe_expert_latent_dim ||
+            w.w1_bank.layout.output_dim != local_moe_h_ ||
+            w.w2_bank.layout.num_experts != cfg_.num_routed_experts ||
+            w.w2_bank.layout.input_dim != local_moe_h_ ||
+            w.w2_bank.layout.output_dim != cfg_.moe_expert_latent_dim) {
+            err = "MoE expert bank geometry mismatch with config.json under " + ffn_pfx;
+            return false;
+        }
         weight_bytes_ += w.w1_bank.layout.total_trellis_bytes +
                          w.w1_bank.layout.total_suh_bytes +
                          w.w1_bank.layout.total_svh_bytes +
@@ -1389,7 +1402,7 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
     // 3. Optional single-stream MTP layer (mtp.layers.0).
     mtp_dense_bytes_ = 0;
     mtp_routed_per_tok_bytes_ = 0;
-    if (cfg.enable_mtp && cfg_.mtp_num_hidden_layers > 0 && dense_map.count("mtp.fc") > 0) {
+    if (expect_mtp && dense_map.count("mtp.fc") > 0) {
         const uint64_t wb_before_mtp = weight_bytes_;
         const std::string mpfx = "mtp.layers.0";
         if (!upload_f32_vec("mtp.pre_fc_norm_embedding.weight", cfg_.hidden_size, mtp_.pre_fc_norm_embed) ||
@@ -2790,8 +2803,19 @@ bool NemoChonkEngine::forward_trunk_decode(
     float* d_hidden_out,
     std::string& err) {
     const int pos0 = static_cast<int>(session.pos);
+    const size_t ar_elem_bytes = rdma_wire_bf16_ ? sizeof(uint16_t) : sizeof(float);
+    const size_t max_graph_ar_elems =
+        static_cast<size_t>(n_tokens) *
+        (aux_stream_enabled()
+             ? static_cast<size_t>(cfg_.hidden_size)
+             : (static_cast<size_t>(cfg_.hidden_size) +
+                static_cast<size_t>(cfg_.moe_expert_latent_dim)));
+    const bool comm_graph_ok =
+        (tp_size_ <= 1u) ||
+        (comm_->supports_graph_capture() &&
+         max_graph_ar_elems <= comm_->graph_max_bytes() / ar_elem_bytes);
     const bool graph_compat =
-        use_graphs_ && n_tokens >= 1 && n_tokens <= kMaxVerifyTokens &&
+        use_graphs_ && comm_graph_ok && n_tokens >= 1 && n_tokens <= kMaxVerifyTokens &&
         d_logits_out == d_logits_ &&
         ((n_tokens == 1 && !all_logits && !record_gdp_steps && d_hidden_out == nullptr) ||
          (n_tokens >= 2 && all_logits && record_gdp_steps && d_hidden_out == d_chunk_h_));
@@ -3891,7 +3915,14 @@ bool NemoChonkEngine::forward_mtp_greedy(
     else if (d_h_in == d_mtp_h_a_) front_slot = 1;
     else if (d_h_in == d_mtp_h_b_) front_slot = 2;
 
-    if (use_graphs_ && front_slot >= 0) {
+    const size_t mtp_ar_bytes =
+        static_cast<size_t>(D) * (rdma_wire_bf16_ ? sizeof(uint16_t) : sizeof(float));
+    const bool mtp_graph_ok =
+        use_graphs_ &&
+        (tp_size_ <= 1u ||
+         (comm_->supports_graph_capture() && mtp_ar_bytes <= comm_->graph_max_bytes()));
+
+    if (mtp_graph_ok && front_slot >= 0) {
         if (!ensure_mtp_front_graph(session, front_slot, err)) return finish(false);
         const hipError_t lrc = hipGraphLaunch(session.mtp_front_graph[front_slot], stream_);
         if (lrc != hipSuccess) {
@@ -3968,7 +3999,7 @@ bool NemoChonkEngine::forward_mtp_greedy(
         return finish(false);
     }
 
-    if (use_graphs_) {
+    if (mtp_graph_ok) {
         if (!ensure_mtp_tail_graph(session, slot, err)) return finish(false);
         const hipError_t lrc = hipGraphLaunch(session.mtp_tail_graph[slot], stream_);
         if (lrc != hipSuccess) {
@@ -4129,12 +4160,19 @@ bool NemoChonkEngine::sample_logits(
 
     if (params.temperature <= 0.0f) {
         uint32_t best = vocab_offset_;
-        float best_v = local_logits[0];
-        for (size_t i = 1; i < local_v; ++i) {
-            if (local_logits[i] > best_v) {
-                best_v = local_logits[i];
+        float best_v = -std::numeric_limits<float>::infinity();
+        bool found_valid = false;
+        for (size_t i = 0; i < local_v; ++i) {
+            const float v = local_logits[i];
+            if (std::isnan(v)) continue;
+            if (!found_valid || v > best_v) {
+                best_v = v;
                 best = vocab_offset_ + static_cast<uint32_t>(i);
+                found_valid = true;
             }
+        }
+        if (!found_valid) {
+            best_v = std::numeric_limits<float>::quiet_NaN();
         }
         if (tp_size_ > 1u) {
             struct ShardMax {
@@ -4473,7 +4511,7 @@ SpuleStatus NemoChonkEngine::prefill(
     SpuleDecodeStats* stats,
     std::string& err) {
     if (stats) std::memset(stats, 0, sizeof(*stats));
-    if (is_cancelled(cancel)) {
+    if (tp_size_ <= 1u && is_cancelled(cancel)) {
         if (stats) stats->cached_tokens = session.pos;
         return SPULE_ERR_CANCELLED;
     }
@@ -4530,13 +4568,6 @@ SpuleStatus NemoChonkEngine::prefill(
         prof_reset_totals();
     }
     session.has_pending_logits = false;
-    if (comm_) comm_->set_cancel_flag(cancel);
-    struct PrefillCancelGuard {
-        dist::Comm* c = nullptr;
-        ~PrefillCancelGuard() noexcept {
-            if (c) c->set_cancel_flag(nullptr);
-        }
-    } cancel_guard{comm_};
     auto fail_hip = [&]() -> SpuleStatus {
         sync_stream();
         engine_poisoned_ = true;
@@ -4545,7 +4576,20 @@ SpuleStatus NemoChonkEngine::prefill(
     };
     const auto t0 = std::chrono::steady_clock::now();
     for (size_t off = 0; off < total; off += prefill_chunk_) {
-        if (is_cancelled(cancel)) {
+        // Check cancellation symmetrically across both ranks at every chunk boundary so
+        // TP=2 never breaks lockstep or triggers an asymmetric RDMA timeout.
+        if (tp_size_ > 1u) {
+            uint8_t cflag = (tp_rank_ == 0u && is_cancelled(cancel)) ? 1u : 0u;
+            if (comm_->broadcast_host(&cflag, 1u, 0u) != SPULE_OK) {
+                err = "TP prefill cancel broadcast failed";
+                return fail_hip();
+            }
+            if (cflag != 0u) {
+                sync_stream();
+                if (stats) stats->cached_tokens = session.pos;
+                return SPULE_ERR_CANCELLED;
+            }
+        } else if (is_cancelled(cancel)) {
             sync_stream();
             if (stats) stats->cached_tokens = session.pos;
             return SPULE_ERR_CANCELLED;
@@ -4619,7 +4663,9 @@ SpuleStatus NemoChonkEngine::decode_step(
     std::string& err) {
     *n_out = 0;
     if (stats) std::memset(stats, 0, sizeof(*stats));
-    if (is_cancelled(cancel)) return SPULE_ERR_CANCELLED;
+    // For TP=2, spule_decode_step checks cancel before dispatching the RPC to Rank 1;
+    // do not bail asymmetrically after the RPC has already entered lockstep execution.
+    if (tp_size_ <= 1u && is_cancelled(cancel)) return SPULE_ERR_CANCELLED;
     if (engine_poisoned_) {
         err = "engine is poisoned after prior HIP execution error; recreate engine";
         return SPULE_ERR_HIP;
@@ -4639,14 +4685,6 @@ SpuleStatus NemoChonkEngine::decode_step(
         err = "decode_step called before prefill";
         return SPULE_ERR_INVALID_ARG;
     }
-
-    if (comm_) comm_->set_cancel_flag(cancel);
-    struct DecodeCancelGuard {
-        dist::Comm* c = nullptr;
-        ~DecodeCancelGuard() noexcept {
-            if (c) c->set_cancel_flag(nullptr);
-        }
-    } cancel_guard{comm_};
 
     auto fail_hip = [&]() -> SpuleStatus {
         sync_stream();
@@ -4769,12 +4807,23 @@ SpuleStatus NemoChonkEngine::decode_step(
         }
         cur_h = next_h;
         if (mtp_adaptive_) {
-            if (!mtp_cost_keep(mtp_cost_, draft_prob, &cost_st)) {
+            uint8_t decision = 0u;
+            if (tp_size_ <= 1u || tp_rank_ == 0u) {
+                const bool keep = mtp_cost_keep(mtp_cost_, draft_prob, &cost_st);
+                const bool more = keep && (j + 1u < max_k) &&
+                                  mtp_cost_more(mtp_cost_, draft_prob, cost_st);
+                decision = static_cast<uint8_t>((keep ? 1u : 0u) | (more ? 2u : 0u));
+            }
+            if (tp_size_ > 1u && comm_->broadcast_host(&decision, 1u, 0u) != SPULE_OK) {
+                err = "TP adaptive MTP decision broadcast failed";
+                return fail_hip();
+            }
+            if ((decision & 1u) == 0u) {
                 break;
             }
             verify_tokens[j + 1u] = draft_tok;
             ++k_drafted;
-            if (j + 1u < max_k && !mtp_cost_more(mtp_cost_, draft_prob, cost_st)) {
+            if (j + 1u < max_k && (decision & 2u) == 0u) {
                 break;
             }
         } else {
@@ -4908,44 +4957,5 @@ SpuleStatus NemoChonkEngine::decode_step(
     }
     return SPULE_OK;
 }
-
-struct AuxJoinGuard {
-    hipStream_t main_stream = nullptr;
-    hipStream_t aux_stream = nullptr;
-    hipEvent_t ev_join = nullptr;
-    bool active = false;
-    bool join_recorded = false;
-
-    void mark_recorded() noexcept { join_recorded = true; }
-    void disarm() noexcept { active = false; }
-
-    ~AuxJoinGuard() noexcept {
-        if (!active) return;
-        if (!join_recorded && aux_stream && ev_join) {
-            (void)hipEventRecord(ev_join, aux_stream);
-        }
-        if (main_stream && ev_join) {
-            (void)hipStreamWaitEvent(main_stream, ev_join, 0);
-        }
-    }
-};
-
-struct CaptureGuard {
-    hipStream_t s = nullptr;
-    bool* capturing = nullptr;
-    bool* poisoned = nullptr;
-    bool active = false;
-
-    ~CaptureGuard() noexcept {
-        if (!active) return;
-        hipGraph_t g = nullptr;
-        const hipError_t rc = hipStreamEndCapture(s, &g);
-        if (g) (void)hipGraphDestroy(g);
-        if (capturing) *capturing = false;
-        if ((rc != hipSuccess || !g) && poisoned) {
-            *poisoned = true;
-        }
-    }
-};
 
 }  // namespace spule::models

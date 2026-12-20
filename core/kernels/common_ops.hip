@@ -1256,6 +1256,7 @@ __global__ void argmax_conf_stage1_kernel(const float* __restrict__ logits,
          i < vocab_size;
          i += stride) {
         const float v = logits[i];
+        if (isnan(v)) continue;
         if (s == 0.0f || v > m) {
             s = (s == 0.0f) ? 1.0f : ((m == v) ? (s + 1.0f) : (s * __expf(m - v) + 1.0f));
             m = v;
@@ -1357,14 +1358,14 @@ __global__ void argmax_conf_stage2_kernel(const float* __restrict__ block_max,
         __syncthreads();
     }
     if (tid == 0) {
-        const bool valid = (ss[0] > 0.0f && si[0] != INT_MAX);
+        const bool valid = (ss[0] > 0.0f && si[0] != INT_MAX && !isnan(sm[0]));
         *out_id = valid ? si[0] : 0;
-        *out_prob = (ss[0] > 0.0f && isfinite(ss[0])) ? (1.0f / ss[0]) : 0.0f;
+        *out_prob = (valid && isfinite(ss[0])) ? (1.0f / ss[0]) : 0.0f;
         if (out_max != nullptr) {
             *out_max = valid ? sm[0] : -INFINITY;
         }
         if (out_sum != nullptr) {
-            *out_sum = (ss[0] > 0.0f && isfinite(ss[0])) ? ss[0] : 0.0f;
+            *out_sum = (valid && isfinite(ss[0])) ? ss[0] : 0.0f;
         }
     }
 }
@@ -1982,9 +1983,12 @@ bool launch_rmsnorm_slice(const float* x,
                           int slice_len,
                           float eps,
                           hipStream_t stream) {
-    if (n_tokens <= 0 || slice_len == 0) return true;
-    if (d <= 0 || slice_off < 0 || slice_len < 0 || slice_off > d || slice_len > d - slice_off ||
-        !x || !w || !out) {
+    if (n_tokens <= 0) return true;
+    if (d <= 0 || slice_off < 0 || slice_len < 0 || slice_off > d || slice_len > d - slice_off) {
+        return false;
+    }
+    if (slice_len == 0) return true;
+    if (!x || !w || !out) {
         return false;
     }
     if (slice_off == 0 && slice_len == d) {

@@ -41,6 +41,21 @@ inline uint64_t now_ns() noexcept {
             .count());
 }
 
+inline uint64_t mix_tag_u64(uint64_t h, uint64_t v) noexcept {
+    h ^= v;
+    h *= 0x100000001B3ull;
+    return h;
+}
+
+inline size_t make_op_tag(uint64_t op, uint64_t a, uint64_t b, uint64_t c = 0) noexcept {
+    uint64_t h = 0xCBF29CE484222325ull;
+    h = mix_tag_u64(h, op);
+    h = mix_tag_u64(h, a);
+    h = mix_tag_u64(h, b);
+    h = mix_tag_u64(h, c);
+    return static_cast<size_t>(h);
+}
+
 struct LocalTwoRankHub {
     std::mutex mu;
     std::condition_variable cv;
@@ -85,6 +100,11 @@ struct LocalTwoRankHub {
         lk.unlock();
         const SpuleStatus copy_st = copy_out(slot[peer]);
         lk.lock();
+        if (copy_st != SPULE_OK) {
+            aborted = true;
+            cv.notify_all();
+            return copy_st;
+        }
 
         // Leave barrier so neither rank overwrites slot[rank] before peer finishes reading.
         ++arrived;
@@ -113,23 +133,31 @@ public:
     uint32_t world_size() const noexcept override { return 2u; }
     const char* backend_name() const noexcept override { return "local-2rank"; }
     bool supports_graph_capture() const noexcept override { return false; }
+    size_t graph_max_bytes() const noexcept override { return 0u; }
     bool wire_bf16() const noexcept override { return wire_bf16_; }
 
     SpuleStatus all_reduce_bf16(void* buf, size_t n_elems, void* stream) override {
         if (n_elems == 0u) return SPULE_OK;
-        if (!buf) return SPULE_ERR_INVALID_ARG;
+        if (!buf) {
+            hub_->abort();
+            return SPULE_ERR_INVALID_ARG;
+        }
         auto* hip_s = static_cast<hipStream_t>(stream);
-        if (hipStreamSynchronize(hip_s) != hipSuccess) return SPULE_ERR_HIP;
+        if (hipStreamSynchronize(hip_s) != hipSuccess) {
+            hub_->abort();
+            return SPULE_ERR_HIP;
+        }
         const size_t bytes = n_elems * sizeof(uint16_t);
         std::vector<uint8_t> send_b(bytes);
         if (hipMemcpy(send_b.data(), buf, bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+            hub_->abort();
             return SPULE_ERR_HIP;
         }
         std::vector<uint16_t> self_u16(n_elems);
         std::memcpy(self_u16.data(), send_b.data(), bytes);
         std::vector<uint16_t> out_u16(n_elems);
         const SpuleStatus st = hub_->exchange(
-            rank_, 0x100000000ull ^ bytes, std::move(send_b),
+            rank_, make_op_tag(1u, bytes, 0u), std::move(send_b),
             [&](const std::vector<uint8_t>& peer_b) -> SpuleStatus {
                 if (peer_b.size() != bytes) return SPULE_ERR_RDMA;
                 const auto* peer_u16 = reinterpret_cast<const uint16_t*>(peer_b.data());
@@ -140,6 +168,7 @@ public:
             });
         if (st != SPULE_OK) return st;
         if (hipMemcpy(buf, out_u16.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) {
+            hub_->abort();
             return SPULE_ERR_HIP;
         }
         return SPULE_OK;
@@ -158,19 +187,27 @@ public:
         void* stream) override {
         const size_t total = n_a + n_b;
         if (total == 0u) return SPULE_OK;
-        if ((n_a > 0u && !buf_a) || (n_b > 0u && !buf_b)) return SPULE_ERR_INVALID_ARG;
+        if ((n_a > 0u && !buf_a) || (n_b > 0u && !buf_b)) {
+            hub_->abort();
+            return SPULE_ERR_INVALID_ARG;
+        }
         auto* hip_s = static_cast<hipStream_t>(stream);
-        if (hipStreamSynchronize(hip_s) != hipSuccess) return SPULE_ERR_HIP;
+        if (hipStreamSynchronize(hip_s) != hipSuccess) {
+            hub_->abort();
+            return SPULE_ERR_HIP;
+        }
 
         const uint64_t t0 = now_ns();
         std::vector<float> h_a(n_a);
         std::vector<float> h_b(n_b);
         if (n_a > 0u &&
             hipMemcpy(h_a.data(), buf_a, n_a * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
+            hub_->abort();
             return SPULE_ERR_HIP;
         }
         if (n_b > 0u &&
             hipMemcpy(h_b.data(), buf_b, n_b * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
+            hub_->abort();
             return SPULE_ERR_HIP;
         }
 
@@ -186,8 +223,7 @@ public:
             if (n_b > 0u) std::memcpy(dst + n_a, h_b.data(), n_b * sizeof(float));
         }
 
-        const size_t tag = (static_cast<size_t>(use_bf16_wire ? 1u : 0u) << 62) ^
-                           (n_a << 20) ^ n_b;
+        const size_t tag = make_op_tag(2u, use_bf16_wire ? 1u : 0u, n_a, n_b);
         const SpuleStatus st = hub_->exchange(
             rank_, tag, std::move(send_b),
             [&](const std::vector<uint8_t>& peer_b) -> SpuleStatus {
@@ -207,10 +243,12 @@ public:
 
         if (n_a > 0u &&
             hipMemcpy(buf_a, h_a.data(), n_a * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) {
+            hub_->abort();
             return SPULE_ERR_HIP;
         }
         if (n_b > 0u &&
             hipMemcpy(buf_b, h_b.data(), n_b * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) {
+            hub_->abort();
             return SPULE_ERR_HIP;
         }
         const uint64_t t1 = now_ns();
@@ -226,17 +264,25 @@ public:
         size_t bytes_per_rank,
         void* stream) override {
         if (bytes_per_rank == 0u) return SPULE_OK;
-        if (!send_buf || !recv_buf) return SPULE_ERR_INVALID_ARG;
+        if (!send_buf || !recv_buf) {
+            hub_->abort();
+            return SPULE_ERR_INVALID_ARG;
+        }
         auto* hip_s = static_cast<hipStream_t>(stream);
-        if (hipStreamSynchronize(hip_s) != hipSuccess) return SPULE_ERR_HIP;
+        if (hipStreamSynchronize(hip_s) != hipSuccess) {
+            hub_->abort();
+            return SPULE_ERR_HIP;
+        }
         std::vector<uint8_t> hs(bytes_per_rank);
         std::vector<uint8_t> hr(bytes_per_rank * 2u);
         if (hipMemcpy(hs.data(), send_buf, bytes_per_rank, hipMemcpyDeviceToHost) != hipSuccess) {
+            hub_->abort();
             return SPULE_ERR_HIP;
         }
         const SpuleStatus st = all_gather_host(hs.data(), hr.data(), bytes_per_rank);
         if (st != SPULE_OK) return st;
         if (hipMemcpy(recv_buf, hr.data(), bytes_per_rank * 2u, hipMemcpyHostToDevice) != hipSuccess) {
+            hub_->abort();
             return SPULE_ERR_HIP;
         }
         return SPULE_OK;
@@ -247,7 +293,10 @@ public:
         void* recv_buf,
         size_t bytes_per_rank) override {
         if (bytes_per_rank == 0u) return SPULE_OK;
-        if (!send_buf || !recv_buf) return SPULE_ERR_INVALID_ARG;
+        if (!send_buf || !recv_buf) {
+            hub_->abort();
+            return SPULE_ERR_INVALID_ARG;
+        }
         const uint64_t t0 = now_ns();
         std::vector<uint8_t> send_b(bytes_per_rank);
         std::memcpy(send_b.data(), send_buf, bytes_per_rank);
@@ -258,7 +307,7 @@ public:
             std::memmove(dst_self, send_buf, bytes_per_rank);
         }
         const SpuleStatus st = hub_->exchange(
-            rank_, 0x200000000ull ^ bytes_per_rank, std::move(send_b),
+            rank_, make_op_tag(3u, bytes_per_rank, 0u), std::move(send_b),
             [&](const std::vector<uint8_t>& peer_b) -> SpuleStatus {
                 if (peer_b.size() != bytes_per_rank) return SPULE_ERR_RDMA;
                 std::memcpy(dst_peer, peer_b.data(), bytes_per_rank);
@@ -271,7 +320,10 @@ public:
     }
 
     SpuleStatus broadcast_host(void* buf, size_t bytes, uint32_t root_rank) override {
-        if (root_rank >= 2u || (bytes > 0u && !buf)) return SPULE_ERR_INVALID_ARG;
+        if (root_rank >= 2u || (bytes > 0u && !buf)) {
+            hub_->abort();
+            return SPULE_ERR_INVALID_ARG;
+        }
         if (bytes == 0u) return SPULE_OK;
         const uint64_t t0 = now_ns();
         std::vector<uint8_t> send_b;
@@ -280,7 +332,7 @@ public:
             std::memcpy(send_b.data(), buf, bytes);
         }
         const SpuleStatus st = hub_->exchange(
-            rank_, 0x300000000ull ^ (static_cast<size_t>(root_rank) << 40) ^ bytes,
+            rank_, make_op_tag(4u, root_rank, bytes),
             std::move(send_b),
             [&](const std::vector<uint8_t>& peer_b) -> SpuleStatus {
                 if (rank_ != root_rank) {
@@ -297,7 +349,7 @@ public:
 
     SpuleStatus barrier() override {
         std::vector<uint8_t> empty;
-        return hub_->exchange(rank_, 0x400000000ull, std::move(empty),
+        return hub_->exchange(rank_, make_op_tag(5u, 0u, 0u), std::move(empty),
                               [](const std::vector<uint8_t>&) { return SPULE_OK; });
     }
 

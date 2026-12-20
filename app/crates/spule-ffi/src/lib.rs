@@ -645,4 +645,34 @@ mod tests {
         p.top_p = 1.5;
         assert_eq!(s.decode_step(&p, &mut out, None), Err(Status::InvalidArg));
     }
+
+    #[test]
+    fn run_worker_validation_contract() {
+        let mut cfg = EngineConfig::new("stub://m0");
+        cfg.world_size = 1;
+        cfg.rank = 1;
+        cfg.rdma_peer = Some(":29500".into());
+        assert_eq!(Engine::run_worker(&cfg), Err(Status::InvalidArg));
+
+        cfg.world_size = 2;
+        cfg.rank = 0;
+        assert_eq!(Engine::run_worker(&cfg), Err(Status::InvalidArg));
+
+        cfg.rank = 1;
+        cfg.rdma_peer = None;
+        assert_eq!(Engine::run_worker(&cfg), Err(Status::InvalidArg));
+
+        cfg.rdma_peer = Some(":29500".into());
+        assert_eq!(Engine::run_worker(&cfg), Err(Status::NotImplemented));
+
+        cfg.model_path = "/nonexistent/model".into();
+        assert_eq!(Engine::run_worker(&cfg), Err(Status::Io));
+
+        cfg.model_path = "bad\0path".into();
+        assert_eq!(Engine::run_worker(&cfg), Err(Status::InvalidArg));
+
+        cfg.model_path = "/nonexistent/model".into();
+        cfg.rdma_peer = Some("bad\0peer".into());
+        assert_eq!(Engine::run_worker(&cfg), Err(Status::InvalidArg));
+    }
 }

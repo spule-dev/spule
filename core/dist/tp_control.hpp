@@ -13,9 +13,9 @@
 
 namespace spule::dist {
 
-// Computes a deterministic 64-bit fingerprint covering model geometry and runtime
-// engine configuration so Rank 0 and Rank 1 fail fast during RDMA handshake if
-// launched with mismatched model directories, max_context, kv_fp8, or MTP flags.
+// Computes a deterministic 64-bit fingerprint covering model geometry, quantization metadata,
+// engine configuration, and collective-affecting runtime knobs so Rank 0 and Rank 1 fail fast
+// during RDMA handshake if launched with mismatched settings.
 uint64_t compute_tp_model_fingerprint(
     const SpuleEngineConfig& cfg,
     const loader::HfModelConfig& mcfg) noexcept;
@@ -24,11 +24,18 @@ uint64_t compute_tp_model_fingerprint(
 // Caller holds the engine mutex around all calls; methods are not thread-safe.
 class TpControlLeader {
 public:
-    explicit TpControlLeader(int fd) noexcept;
+    explicit TpControlLeader(int fd, uint32_t rdma_timeout_ms = 10000u) noexcept;
     ~TpControlLeader() = default;
 
     TpControlLeader(const TpControlLeader&) = delete;
     TpControlLeader& operator=(const TpControlLeader&) = delete;
+
+    [[nodiscard]] bool is_broken() const noexcept { return broken_ || fd_ < 0; }
+    void mark_broken() noexcept;
+
+    // Post-load TCP ready handshake (generous 300s timeout for asymmetric cold/warm NVMe loads).
+    // Must be called by both Rank 0 and Rank 1 after engine->load() before RDMA barrier().
+    SpuleStatus exchange_load_ready(bool local_ok, std::string& err);
 
     // Synchronous lifecycle RPCs (send + wait for Rank-1 ControlReply).
     SpuleStatus create_session(uint64_t sid, std::string& err);
@@ -47,8 +54,18 @@ public:
     SpuleStatus recv_reply(std::string& err);
 
 private:
+    void apply_rpc_timeouts() noexcept;
+
     int fd_ = -1;
+    uint32_t rpc_timeout_sec_ = 30u;
+    bool broken_ = false;
 };
+
+// Rank-1 companion to TpControlLeader::exchange_load_ready().
+SpuleStatus tp_worker_exchange_load_ready(
+    int control_fd,
+    bool local_ok,
+    std::string& err);
 
 // Rank-1 worker event loop over the open RDMA bootstrap TCP socket.
 // Blocks waiting for commands from Rank 0, executes them on `engine`, and exits

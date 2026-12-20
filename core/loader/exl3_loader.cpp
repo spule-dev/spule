@@ -404,13 +404,55 @@ bool prepare_dense_exl3_linear(
     strix_weights* out,
     std::string& err,
     const ShardSpec& shard) {
-    if (!ctx || !out || !spec.trellis || !spec.suh || !spec.svh) {
+    if (!ctx || !out || !spec.trellis || !spec.suh || !spec.svh ||
+        !spec.trellis->data || !spec.suh->data || !spec.svh->data) {
         err = "invalid arguments to prepare_dense_exl3_linear";
         return false;
     }
-    if (shard.world_size == 0u || shard.rank >= shard.world_size) {
-        err = "invalid shard rank/world_size for " + spec.prefix;
+    if (shard.world_size == 0u || shard.rank >= shard.world_size ||
+        (shard.mode != ShardMode::Replicated && shard.mode != ShardMode::ColumnParallel &&
+         shard.mode != ShardMode::RowParallel)) {
+        err = "invalid shard spec for " + spec.prefix;
         return false;
+    }
+    if (spec.input_dim == 0u || spec.output_dim == 0u ||
+        spec.input_dim > static_cast<uint32_t>(INT32_MAX) ||
+        spec.output_dim > static_cast<uint32_t>(INT32_MAX) ||
+        (spec.input_dim % 128u) != 0u || (spec.output_dim % 128u) != 0u ||
+        spec.bits < 1u || spec.bits > 8u) {
+        err = "invalid EXL3 dimensions or bits for " + spec.prefix;
+        return false;
+    }
+    const uint64_t exp_suh_bytes = static_cast<uint64_t>(spec.input_dim) * sizeof(uint16_t);
+    const uint64_t exp_svh_bytes = static_cast<uint64_t>(spec.output_dim) * sizeof(uint16_t);
+    const uint64_t exp_trellis_bytes =
+        static_cast<uint64_t>(spec.input_dim / 16u) *
+        static_cast<uint64_t>(spec.output_dim / 16u) *
+        static_cast<uint64_t>(spec.bits) * 16u * sizeof(uint16_t);
+    if (spec.suh->nbytes != exp_suh_bytes || spec.svh->nbytes != exp_svh_bytes ||
+        spec.trellis->nbytes != exp_trellis_bytes) {
+        err = "EXL3 tensor byte size mismatch for " + spec.prefix;
+        return false;
+    }
+    if (spec.bias != nullptr) {
+        if (!spec.bias->data) {
+            err = "EXL3 bias tensor has null data for " + spec.prefix;
+            return false;
+        }
+        size_t bias_elem_bytes = 0u;
+        if (spec.bias->dtype == DType::F32) {
+            bias_elem_bytes = sizeof(float);
+        } else if (spec.bias->dtype == DType::F16 || spec.bias->dtype == DType::BF16) {
+            bias_elem_bytes = sizeof(uint16_t);
+        } else {
+            err = "unsupported EXL3 bias dtype for " + spec.prefix;
+            return false;
+        }
+        const uint64_t exp_bias_bytes = static_cast<uint64_t>(spec.output_dim) * bias_elem_bytes;
+        if (spec.bias->nbytes != exp_bias_bytes) {
+            err = "EXL3 bias byte size mismatch for " + spec.prefix;
+            return false;
+        }
     }
 
     const bool do_shard = (shard.world_size > 1u && shard.mode != ShardMode::Replicated);

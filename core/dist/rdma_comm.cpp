@@ -18,10 +18,12 @@
 
 #if defined(SPULE_HAVE_RDMA) && SPULE_HAVE_RDMA
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <infiniband/verbs.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -46,7 +48,9 @@ SpuleStatus make_rdma_comm(
 namespace {
 
 constexpr uint32_t kHandshakeMagic = 0x53505244u;  // "SPRD"
-constexpr uint32_t kHandshakeVersion = 1u;
+constexpr uint32_t kHandshakeVersion = 2u;
+constexpr uint32_t kHandshakeFlagDoorbell = 1u << 0;
+constexpr uint32_t kHandshakeFlagWireBf16 = 1u << 1;
 constexpr uint32_t kRingSlots = 4u;
 constexpr uint32_t kRingMask = kRingSlots - 1u;
 constexpr uint32_t kHostSlots = 2u;
@@ -144,6 +148,14 @@ void set_tcp_nodelay(int fd) {
     (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 }
 
+void set_socket_timeouts_ms(int fd, uint32_t timeout_ms) {
+    timeval tv{};
+    tv.tv_sec = static_cast<time_t>(timeout_ms / 1000u);
+    tv.tv_usec = static_cast<suseconds_t>((timeout_ms % 1000u) * 1000u);
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
 int tcp_listen_and_accept(const std::string& bind_host, int port, uint32_t timeout_ms, std::string& err) {
     const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) {
@@ -214,7 +226,32 @@ int tcp_connect_retry(const std::string& host, int port, uint32_t timeout_ms, st
                 last_err = errno;
                 continue;
             }
-            if (::connect(s, ai->ai_addr, ai->ai_addrlen) == 0) {
+            const int fl = ::fcntl(s, F_GETFL, 0);
+            if (fl >= 0) (void)::fcntl(s, F_SETFL, fl | O_NONBLOCK);
+            int crc = ::connect(s, ai->ai_addr, ai->ai_addrlen);
+            if (crc != 0 && errno == EINPROGRESS) {
+                const uint64_t now = now_ns();
+                const int rem_ms = (now < deadline)
+                    ? static_cast<int>(std::min<uint64_t>((deadline - now) / 1000000ull, 2000ull))
+                    : 0;
+                pollfd pfd{};
+                pfd.fd = s;
+                pfd.events = POLLOUT;
+                const int prc = ::poll(&pfd, 1, std::max(1, rem_ms));
+                if (prc > 0) {
+                    int so_err = 0;
+                    socklen_t len = sizeof(so_err);
+                    if (::getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &len) == 0 && so_err == 0) {
+                        crc = 0;
+                    } else {
+                        errno = (so_err != 0) ? so_err : ECONNREFUSED;
+                    }
+                } else {
+                    errno = (prc == 0) ? ETIMEDOUT : errno;
+                }
+            }
+            if (crc == 0) {
+                if (fl >= 0) (void)::fcntl(s, F_SETFL, fl);
                 fd = s;
                 break;
             }
@@ -530,6 +567,9 @@ public:
             return SPULE_ERR_RDMA;
         }
 
+        // Bound handshake send/recv so a wedged peer never stalls bootstrap indefinitely.
+        set_socket_timeouts_ms(tcp_fd_, 15000u);
+
         // 4. Exchange QP / MR / GID metadata over TCP.
         const uint32_t seed_psn = static_cast<uint32_t>(now_ns() & 0xFFFFFFu);
         RdmaHandshake local{};
@@ -542,7 +582,8 @@ public:
         local.qpn_host = qp_host_->qp_num;
         local.psn_host = (seed_psn + 0x101u) & 0xFFFFFFu;
         local.rkey = mr_->rkey;
-        local.flags = use_doorbell_ ? 1u : 0u;
+        local.flags = (use_doorbell_ ? kHandshakeFlagDoorbell : 0u) |
+                      (wire_bf16_ ? kHandshakeFlagWireBf16 : 0u);
         local.remote_base_addr = reinterpret_cast<uintptr_t>(uma_host_);
         local.model_fingerprint = cfg.model_fingerprint;
         std::memcpy(local.gid, &local_gid, 16);
@@ -571,9 +612,16 @@ public:
             shutdown();
             return SPULE_ERR_RDMA;
         }
+        if (remote.flags != local.flags) {
+            err = "RDMA handshake transport mode mismatch between ranks (local flags=" +
+                  std::to_string(local.flags) + ", remote flags=" + std::to_string(remote.flags) +
+                  "; ensure SPULE_RDMA_HOST_SYNC and SPULE_RDMA_FP32 match on both nodes)";
+            shutdown();
+            return SPULE_ERR_RDMA;
+        }
         if (cfg.model_fingerprint != 0 && remote.model_fingerprint != 0 &&
             remote.model_fingerprint != cfg.model_fingerprint) {
-            err = "RDMA handshake model fingerprint mismatch between rank 0 and rank 1";
+            err = "RDMA handshake model/runtime fingerprint mismatch between rank 0 and rank 1";
             shutdown();
             return SPULE_ERR_RDMA;
         }
@@ -623,6 +671,8 @@ public:
             shutdown();
             return SPULE_ERR_RDMA;
         }
+        // Clear bootstrap socket timeouts so control layer configures its own timeouts.
+        set_socket_timeouts_ms(tcp_fd_, 0u);
 
         // 6. Start CPU doorbell proxy thread when GPU-doorbell mode is enabled.
         if (use_doorbell_) {
@@ -638,15 +688,18 @@ public:
         return use_doorbell_ ? "donnerkeule-doorbell" : "donnerkeule-hostsync";
     }
     bool supports_graph_capture() const noexcept override { return use_doorbell_; }
+    size_t graph_max_bytes() const noexcept override { return use_doorbell_ ? kSlotBytes : 0u; }
     bool wire_bf16() const noexcept override { return wire_bf16_; }
     const std::string& device_name() const noexcept override { return dev_name_; }
     int gid_index() const noexcept override { return gid_index_; }
     bool doorbell_enabled() const noexcept override { return use_doorbell_; }
+    uint32_t timeout_ms() const noexcept override { return timeout_ms_; }
     int control_fd() const noexcept override { return tcp_fd_; }
 
     SpuleStatus all_reduce_bf16(void* buf, size_t n_elems, void* stream) override {
         if (n_elems == 0) return SPULE_OK;
         if (buf == nullptr) return SPULE_ERR_INVALID_ARG;
+        if (failed_.load(std::memory_order_acquire)) return SPULE_ERR_RDMA;
         // Raw BF16 buffer path (host-sync): copy D2H into staging, exchange, accumulate on host, H2D.
         auto* hip_s = static_cast<hipStream_t>(stream);
         if (hipStreamSynchronize(hip_s) != hipSuccess) return SPULE_ERR_HIP;
@@ -673,7 +726,9 @@ public:
                 float sum = fa + fb;
                 uint32_t us = 0;
                 std::memcpy(&us, &sum, 4);
-                if ((us & 0x7F800000u) != 0x7F800000u) {
+                if ((us & 0x7F800000u) == 0x7F800000u) {
+                    if ((us & 0x007FFFFFu) != 0u) us |= 0x00400000u;
+                } else {
                     us += 0x00007FFFu + ((us >> 16) & 1u);
                 }
                 send_p[i] = static_cast<uint16_t>(us >> 16);
@@ -697,6 +752,7 @@ public:
         size_t n_b,
         bool use_bf16_wire,
         void* stream) override {
+        if (n_a > SIZE_MAX - n_b) return SPULE_ERR_INVALID_ARG;
         const size_t total = n_a + n_b;
         if (total == 0u) return SPULE_OK;
         if ((n_a > 0u && buf_a == nullptr) || (n_b > 0u && buf_b == nullptr)) {
@@ -708,6 +764,7 @@ public:
 
         auto* hip_s = static_cast<hipStream_t>(stream);
         const size_t elem_bytes = use_bf16_wire ? sizeof(uint16_t) : sizeof(float);
+        if (total > SIZE_MAX / elem_bytes) return SPULE_ERR_INVALID_ARG;
         const size_t total_bytes = total * elem_bytes;
 
         // Fast path (HIP-Graph-capturable): single-block coherent UMA GPU doorbell.
@@ -727,10 +784,19 @@ public:
             return ok ? SPULE_OK : SPULE_ERR_HIP;
         }
 
+        // Refuse non-capturable host-sync fallback while a HIP graph capture is active.
+        hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(hip_s, &cap_status) == hipSuccess &&
+            cap_status != hipStreamCaptureStatusNone) {
+            return SPULE_ERR_INVALID_ARG;
+        }
+
         // Host-Sync / large Prefill path (chunked up to kHostChunkBytes per RDMA transfer).
         const size_t max_elems = kHostChunkBytes / elem_bytes;
 
         size_t off = 0u;
+        size_t call_bytes = 0u;
+        uint64_t call_wait_ns = 0u;
         while (off < total) {
             const size_t chunk = std::min(max_elems, total - off);
             const uint32_t slot = next_host_slot();
@@ -763,9 +829,8 @@ public:
             const SpuleStatus st = exchange_host_qp(slot, xfer_bytes, xfer_bytes);
             const uint64_t t1 = now_ns();
             if (st != SPULE_OK) return st;
-            stat_ar_calls_.fetch_add(1u, std::memory_order_relaxed);
-            stat_ar_bytes_.fetch_add(xfer_bytes, std::memory_order_relaxed);
-            stat_ar_wait_ns_.fetch_add(t1 - t0, std::memory_order_relaxed);
+            call_bytes += xfer_bytes;
+            call_wait_ns += (t1 - t0);
 
             if (!kernels::launch_rdma_unpack_add_pair(
                     ca, cna, cb, cnb, dev_recv, use_bf16_wire, hip_s)) {
@@ -776,6 +841,9 @@ public:
         if (hipStreamSynchronize(hip_s) != hipSuccess) {
             return SPULE_ERR_HIP;
         }
+        stat_ar_calls_.fetch_add(1u, std::memory_order_relaxed);
+        stat_ar_bytes_.fetch_add(call_bytes, std::memory_order_relaxed);
+        stat_ar_wait_ns_.fetch_add(call_wait_ns, std::memory_order_relaxed);
         return SPULE_OK;
     }
 
@@ -786,6 +854,7 @@ public:
         void* stream) override {
         if (bytes_per_rank == 0u) return SPULE_OK;
         if (!send_buf || !recv_buf) return SPULE_ERR_INVALID_ARG;
+        if (failed_.load(std::memory_order_acquire)) return SPULE_ERR_RDMA;
         auto* hip_s = static_cast<hipStream_t>(stream);
         if (hipStreamSynchronize(hip_s) != hipSuccess) return SPULE_ERR_HIP;
         std::vector<uint8_t> h_send(bytes_per_rank);
@@ -822,7 +891,8 @@ public:
         while (off < bytes_per_rank) {
             const size_t chunk = std::min(kHostChunkBytes, bytes_per_rank - off);
             const uint32_t slot = next_host_slot();
-            std::memcpy(host_send_ptr(slot), static_cast<const uint8_t*>(send_buf) + off, chunk);
+            // Read from dst_self (already moved above) so multi-chunk in-place aliasing stays safe.
+            std::memcpy(host_send_ptr(slot), dst_self + off, chunk);
             const SpuleStatus st = exchange_host_qp(slot, chunk, chunk);
             if (st != SPULE_OK) return st;
             std::memcpy(dst_peer + off, host_recv_ptr(slot), chunk);
@@ -876,10 +946,6 @@ public:
         return SPULE_OK;
     }
 
-    void set_cancel_flag(uint8_t* cancel) noexcept override {
-        cancel_ptr_.store(cancel, std::memory_order_release);
-    }
-
     void reset_stats() noexcept override {
         stat_ar_calls_.store(0u, std::memory_order_relaxed);
         stat_ar_bytes_.store(0u, std::memory_order_relaxed);
@@ -925,15 +991,11 @@ private:
                static_cast<size_t>(slot) * kHostChunkBytes;
     }
 
-    bool is_cancelled() const noexcept {
-        uint8_t* p = cancel_ptr_.load(std::memory_order_acquire);
-        return p != nullptr && __atomic_load_n(p, __ATOMIC_RELAXED) != 0u;
-    }
-
     // Performs one symmetric RDMA_WRITE_WITH_IMM exchange on qp_host_.
     // Tracks send/recv completions monotonically so early peer seq+1 arrivals into the
     // alternate ping-pong slot are preserved cleanly without protocol failure.
     SpuleStatus exchange_host_qp(uint32_t slot, size_t send_bytes, size_t /*expect_recv_bytes*/) {
+        if (failed_.load(std::memory_order_acquire)) return SPULE_ERR_RDMA;
         const uint64_t seq = ++host_seq_;
         ibv_sge sge{};
         sge.addr = reinterpret_cast<uintptr_t>(host_send_ptr(slot));
@@ -955,21 +1017,17 @@ private:
         if (ibv_post_send(qp_host_, &wr, &bad) != 0) {
             std::fprintf(stderr, "spule rdma[rank=%u]: host ibv_post_send failed (errno=%d)\n",
                          rank_, errno);
-            failed_.store(true, std::memory_order_release);
+            abort_doorbell();
             return SPULE_ERR_RDMA;
         }
 
         const uint64_t deadline = now_ns() + static_cast<uint64_t>(timeout_ms_) * 1000000ull;
         while (host_send_hi_ < seq || host_recv_hi_ < seq) {
-            if (is_cancelled()) {
-                failed_.store(true, std::memory_order_release);
-                return SPULE_ERR_CANCELLED;
-            }
             ibv_wc wcs[4];
             const int n = ibv_poll_cq(cq_host_, 4, wcs);
             if (n < 0) {
                 std::fprintf(stderr, "spule rdma[rank=%u]: host ibv_poll_cq failed\n", rank_);
-                failed_.store(true, std::memory_order_release);
+                abort_doorbell();
                 return SPULE_ERR_RDMA;
             }
             for (int i = 0; i < n; ++i) {
@@ -978,7 +1036,7 @@ private:
                     std::fprintf(stderr, "spule rdma[rank=%u]: host wc error status=%d (%s) opcode=%d\n",
                                  rank_, static_cast<int>(wc.status), ibv_wc_status_str(wc.status),
                                  static_cast<int>(wc.opcode));
-                    failed_.store(true, std::memory_order_release);
+                    abort_doorbell();
                     return SPULE_ERR_RDMA;
                 }
                 if (wc.opcode == IBV_WC_RDMA_WRITE) {
@@ -986,7 +1044,7 @@ private:
                         std::fprintf(stderr, "spule rdma[rank=%u]: host send wr_id=%llu expected=%llu\n",
                                      rank_, static_cast<unsigned long long>(wc.wr_id),
                                      static_cast<unsigned long long>(host_send_hi_ + 1ull));
-                        failed_.store(true, std::memory_order_release);
+                        abort_doorbell();
                         return SPULE_ERR_RDMA;
                     }
                     host_send_hi_ = wc.wr_id;
@@ -996,15 +1054,20 @@ private:
                     if (!(wc.wc_flags & IBV_WC_WITH_IMM) || got_imm != exp_imm) {
                         std::fprintf(stderr, "spule rdma[rank=%u]: host recv imm=%u expected=%u\n",
                                      rank_, got_imm, exp_imm);
-                        failed_.store(true, std::memory_order_release);
+                        abort_doorbell();
                         return SPULE_ERR_RDMA;
                     }
                     ++host_recv_hi_;
                     if (!post_empty_recv(qp_host_, host_recv_hi_)) {
                         std::fprintf(stderr, "spule rdma[rank=%u]: host repost recv failed\n", rank_);
-                        failed_.store(true, std::memory_order_release);
+                        abort_doorbell();
                         return SPULE_ERR_RDMA;
                     }
+                } else {
+                    std::fprintf(stderr, "spule rdma[rank=%u]: host unexpected wc opcode=%d\n",
+                                 rank_, static_cast<int>(wc.opcode));
+                    abort_doorbell();
+                    return SPULE_ERR_RDMA;
                 }
             }
             if (host_send_hi_ < seq || host_recv_hi_ < seq) {
@@ -1014,7 +1077,7 @@ private:
                                  rank_, static_cast<unsigned long long>(seq),
                                  static_cast<unsigned long long>(host_send_hi_),
                                  static_cast<unsigned long long>(host_recv_hi_));
-                    failed_.store(true, std::memory_order_release);
+                    abort_doorbell();
                     return SPULE_ERR_RDMA;
                 }
             }
@@ -1032,7 +1095,8 @@ private:
         uint64_t last_active_ns = now_ns();
         constexpr uint64_t kSpinWindowNs = 50ull * 1000000ull;  // stay hot 50 ms after last op
 
-        while (!stop_proxy_.load(std::memory_order_acquire)) {
+        while (!stop_proxy_.load(std::memory_order_acquire) &&
+               !failed_.load(std::memory_order_acquire)) {
             const uint64_t req = __atomic_load_n(&doorbell_host_->req_seq, __ATOMIC_ACQUIRE);
             if (req <= last_seq) {
                 if (now_ns() - last_active_ns > kSpinWindowNs) {
@@ -1046,16 +1110,16 @@ private:
             }
 
             const uint64_t t0 = now_ns();
-            const uint32_t op_kind = doorbell_host_->op_kind;
-            const uint32_t n_elems = doorbell_host_->n_elems;
+            const uint32_t op_kind = __atomic_load_n(&doorbell_host_->op_kind, __ATOMIC_RELAXED);
+            const uint32_t n_elems = __atomic_load_n(&doorbell_host_->n_elems, __ATOMIC_RELAXED);
             const size_t bytes = static_cast<size_t>(n_elems) * ((op_kind == 0u) ? 2u : 4u);
             const uint32_t slot = static_cast<uint32_t>(req) & kRingMask;
 
-            if (bytes > kSlotBytes || req != last_seq + 1ull) {
+            if (op_kind > 1u || bytes == 0u || bytes > kSlotBytes || req != last_seq + 1ull) {
                 std::fprintf(stderr,
-                             "spule rdma[rank=%u]: invalid doorbell req=%llu last=%llu bytes=%zu\n",
+                             "spule rdma[rank=%u]: invalid doorbell req=%llu last=%llu op=%u bytes=%zu\n",
                              rank_, static_cast<unsigned long long>(req),
-                             static_cast<unsigned long long>(last_seq), bytes);
+                             static_cast<unsigned long long>(last_seq), op_kind, bytes);
                 abort_doorbell();
                 break;
             }
@@ -1088,7 +1152,8 @@ private:
             const uint64_t deadline = t0 + static_cast<uint64_t>(timeout_ms_) * 1000000ull;
             bool ok = true;
             while (send_hi < req || recv_hi < req) {
-                if (stop_proxy_.load(std::memory_order_acquire) || is_cancelled()) {
+                if (stop_proxy_.load(std::memory_order_acquire) ||
+                    failed_.load(std::memory_order_acquire)) {
                     ok = false;
                     break;
                 }
@@ -1138,6 +1203,11 @@ private:
                             ok = false;
                             break;
                         }
+                    } else {
+                        std::fprintf(stderr, "spule rdma[rank=%u]: doorbell unexpected wc opcode=%d\n",
+                                     rank_, static_cast<int>(wc.opcode));
+                        ok = false;
+                        break;
                     }
                 }
                 if (!ok) break;
@@ -1184,6 +1254,11 @@ private:
         }
         if (proxy_thread_.joinable()) {
             proxy_thread_.join();
+        }
+        if (use_doorbell_ && uma_host_) {
+            // Ensure any in-flight GPU doorbell kernel has observed abort_flag and exited
+            // before deregistering the MR or freeing coherent UMA memory.
+            (void)hipDeviceSynchronize();
         }
         if (qp_doorbell_) {
             (void)ibv_destroy_qp(qp_doorbell_);
@@ -1254,7 +1329,6 @@ private:
     uint64_t host_recv_hi_ = 0;
     std::atomic<bool> stop_proxy_{false};
     std::atomic<bool> failed_{false};
-    std::atomic<uint8_t*> cancel_ptr_{nullptr};
     std::thread proxy_thread_;
 
     std::atomic<uint64_t> stat_ar_calls_{0};
