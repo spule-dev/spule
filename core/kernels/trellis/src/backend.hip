@@ -1,4 +1,5 @@
-// Modified by spule-dev (2026): widened fused_both and fused_input completion eligibility to rows=1..4.
+// Modified by spule-dev (2026): widened fused_both and fused_input completion eligibility to rows=1..4,
+// added the fused-input completion prologue entry point.
 #include "backend.hpp"
 #include "gemv_fused_both.hpp"
 #include "fused_both_policy.hpp"
@@ -65,9 +66,7 @@ size_t linear_workspace_bytes(const DeviceWeights& w,int rows) {
 static bool fused_both_eligible(const DeviceWeights& w,int rows) {
     if(rows<1 || rows>4 || !fused_both_shape_ok(w.input,w.output,w.bits,w.codebook,w.fused_both_capable))
         return false;
-    const size_t dynamic_bytes=size_t(rows)*4u*((size_t(w.input)/128u+3u)/4u)*128u*2u;
-    const size_t static_bytes=size_t(rows)*2048u;
-    return dynamic_bytes+static_bytes<=49152u;
+    return fused_both_lds_fits(w.input,rows);
 }
 static bool measured_fusion_rows(const DeviceWeights& w,int rows) {
     if(rows<1 || rows>4) return false;
@@ -110,6 +109,31 @@ hipError_t launch_linear_completed(const DeviceWeights& w,const float* input,flo
     (void)counters;
 #endif
     return launch_linear(w,input,output,rows,workspace,stream,alpha,beta,prefer_wmma);
+}
+bool linear_prologue_eligible(const DeviceWeights& w,int rows) {
+#ifdef STRIX_TRELLIS_PLAN_FUSED_COMPLETION
+    return w.codebook==2 && w.bits>=2 && w.bits<=8 && w.svh && measured_fusion_rows(w,rows) &&
+        !fused_both_eligible(w,rows);
+#else
+    (void)w;(void)rows;
+    return false;
+#endif
+}
+hipError_t launch_linear_completed_prologue(const DeviceWeights& w,const float* input,float* output,int rows,
+    void* workspace,uint32_t* counters,hipStream_t stream,float alpha,float beta,const FusedInputPrologue& pro) {
+#ifdef STRIX_TRELLIS_PLAN_FUSED_COMPLETION
+    if(!counters || !workspace || !linear_prologue_eligible(w,rows) ||
+       !fused_input_eligible(w,rows,false,input,output)) return hipErrorNotSupported;
+    const size_t bytes=linear_workspace_bytes(w,rows);
+    if(bytes==SIZE_MAX) return hipErrorInvalidValue;
+    auto* partial=reinterpret_cast<float*>(reinterpret_cast<char*>(workspace)+align256(size_t(rows)*w.input*2));
+    return launch_gemv_fused_complete_prologue(w,input,partial,output,counters,rows,linear_split_count(w,rows),
+        stream,alpha,beta,pro);
+#else
+    (void)w;(void)input;(void)output;(void)rows;(void)workspace;(void)counters;(void)stream;
+    (void)alpha;(void)beta;(void)pro;
+    return hipErrorNotSupported;
+#endif
 }
 hipError_t launch_linear(const DeviceWeights& w,const float* input,float* output,int rows,
     void* workspace,hipStream_t stream,float alpha,float beta,bool prefer_wmma) {

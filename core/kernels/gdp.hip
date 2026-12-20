@@ -903,6 +903,8 @@ __launch_bounds__(128, 4) __global__
 }
 
 // ---------------- GDP Output Gate (SiLU) + Per-Head RMSNorm * ssm_norm ----------------
+// Mirrored by the gated-rmsnorm input prologue in kernels/trellis/src/gemv_fused.hip (64-column heads):
+// keep both bit-identical.
 __global__ void gdp_gate_rmsnorm_kernel(float* __restrict__ out,
                                         const float* __restrict__ gate,
                                         const float* __restrict__ ssm_norm,

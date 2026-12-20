@@ -9,8 +9,12 @@
 #include <cstring>
 #include <vector>
 
+#include "fused_both_policy.hpp"
+#include "gemv_fused_both.hpp"
 #include "host_reference.hpp"
+#include "kernels/common_ops.hpp"
 #include "kernels/exl3_q1s_head.hpp"
+#include "kernels/gdp.hpp"
 #include "strix_trellis.h"
 
 namespace {
@@ -941,6 +945,482 @@ bool run_q1s_edge_cases(strix_context ctx) {
     return ok;
 }
 
+// ---- Grouped fused_both launch and fused-input completion prologues ----
+
+struct SynthWeights {
+    strix_weights handle = nullptr;
+    strix_trellis::DeviceWeights dw{};
+};
+
+void destroy_synth(SynthWeights& s) {
+    if (s.handle) (void)strix_weights_destroy(s.handle);
+    s.handle = nullptr;
+}
+
+bool make_synth_weights(strix_context ctx, int I, int N, int K, uint64_t seed, bool with_bias,
+                        SynthWeights& out) {
+    uint64_t rng = seed;
+    const size_t total_words = static_cast<size_t>(I / 16) * static_cast<size_t>(N / 16) *
+                               static_cast<size_t>(K) * 8;
+    std::vector<uint32_t> trellis_words(total_words);
+    for (auto& w : trellis_words) w = static_cast<uint32_t>(splitmix64(rng));
+    std::vector<uint16_t> suh(I), svh(N);
+    for (int i = 0; i < I; ++i) {
+        const float s = (splitmix64(rng) & 1u) ? 1.0f : -1.0f;
+        const float mag = 0.75f + 0.5f * static_cast<float>(splitmix64(rng) & 255u) / 255.0f;
+        suh[i] = float_to_half_bits(s * mag * 0.25f);
+    }
+    for (int n = 0; n < N; ++n) {
+        const float s = (splitmix64(rng) & 1u) ? 1.0f : -1.0f;
+        const float mag = 0.75f + 0.5f * static_cast<float>(splitmix64(rng) & 255u) / 255.0f;
+        svh[n] = float_to_half_bits(s * mag * 0.25f);
+    }
+    std::vector<float> bias;
+    if (with_bias) {
+        bias.resize(N);
+        for (int n = 0; n < N; ++n) {
+            const int32_t u = static_cast<int32_t>(splitmix64(rng) & 0xFFFFu) - 32768;
+            bias[n] = static_cast<float>(u) / 32768.0f;
+        }
+    }
+
+    strix_exl3_parts_desc parts{};
+    parts.struct_size = sizeof(parts);
+    parts.abi_version = STRIX_TRELLIS_ABI_VERSION;
+    parts.transport_version = STRIX_TRELLIS_TRANSPORT_VERSION;
+    parts.bits_x2 = static_cast<uint32_t>(K) * 2u;
+    parts.rows = static_cast<uint64_t>(N);
+    parts.columns = static_cast<uint64_t>(I);
+    parts.codebook = STRIX_CODEBOOK_MUL1;
+    parts.marker = STRIX_EXL3_MARKER_MUL1;
+    parts.trellis = {trellis_words.data(), trellis_words.size() * sizeof(uint32_t)};
+    parts.suh = {suh.data(), suh.size() * sizeof(uint16_t)};
+    parts.svh = {svh.data(), svh.size() * sizeof(uint16_t)};
+    if (with_bias) parts.bias = {bias.data(), bias.size() * sizeof(float)};
+
+    strix_stream stream{};
+    stream.struct_size = sizeof(stream);
+    stream.abi_version = STRIX_TRELLIS_ABI_VERSION;
+    stream.hip_stream = nullptr;
+    const bool ok = strix_weights_prepare_parts(ctx, &parts, &stream, &out.handle) == STRIX_SUCCESS &&
+                    hipDeviceSynchronize() == hipSuccess &&
+                    strix_trellis::get_device_weights(out.handle, out.dw);
+    if (!ok) destroy_synth(out);
+    return ok;
+}
+
+std::vector<float> random_floats(uint64_t& rng, size_t n, float scale) {
+    std::vector<float> v(n);
+    for (auto& x : v) {
+        const int32_t u = static_cast<int32_t>(splitmix64(rng) & 0xFFFFu) - 32768;
+        x = scale * static_cast<float>(u) / 32768.0f;
+    }
+    return v;
+}
+
+struct DevBuf {
+    void* p = nullptr;
+    DevBuf() = default;
+    DevBuf(const DevBuf&) = delete;
+    DevBuf& operator=(const DevBuf&) = delete;
+    ~DevBuf() {
+        if (p) (void)hipFree(p);
+    }
+    bool alloc(size_t bytes) { return hipMalloc(&p, bytes == 0 ? 256 : bytes) == hipSuccess; }
+    float* f() const { return static_cast<float*>(p); }
+};
+
+// Output buffers carry a guard band and are filled with an all-ones pattern (a NaN) before
+// every launch: unwritten outputs fail the finiteness checks, stray writes break the guard.
+constexpr size_t kGuardFloats = 64;
+
+bool fill_marker(float* d, size_t n) {
+    return hipMemset(d, 0xFF, n * sizeof(float)) == hipSuccess;
+}
+
+// True when the n_marker floats after d[n] still hold the fill_marker pattern.
+bool marker_intact(const float* d, size_t n, size_t n_marker) {
+    std::vector<uint32_t> h(n_marker, 0u);
+    if (hipMemcpy(h.data(), d + n, n_marker * sizeof(uint32_t), hipMemcpyDeviceToHost) != hipSuccess) {
+        return false;
+    }
+    for (uint32_t v : h) {
+        if (v != 0xFFFFFFFFu) return false;
+    }
+    return true;
+}
+
+bool to_host(const float* d, size_t n, std::vector<float>& h) {
+    h.assign(n, 0.0f);
+    return hipMemcpy(h.data(), d, n * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess;
+}
+
+bool to_device(float* d, const std::vector<float>& h) {
+    return hipMemcpy(d, h.data(), h.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess;
+}
+
+double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b, bool& finite) {
+    double m = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) finite = false;
+        const double d = std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
+        if (d > m) m = d;
+    }
+    return m;
+}
+
+// Public strix_gemv (the production path, validated against the host reference by run_case).
+bool public_gemv(strix_context ctx, strix_weights w, float* d_x, float* d_y, int B, int I, int N) {
+    strix_matmul_desc md{};
+    strix_matmul_desc_init(&md);
+    md.weights = w;
+    md.input.data = d_x;
+    md.input.buffer_bytes = static_cast<size_t>(B) * I * sizeof(float);
+    md.input.rank = 2;
+    md.input.shape[0] = static_cast<uint64_t>(B);
+    md.input.shape[1] = static_cast<uint64_t>(I);
+    md.input.strides[0] = static_cast<uint64_t>(I);
+    md.input.strides[1] = 1;
+    md.output.data = d_y;
+    md.output.buffer_bytes = static_cast<size_t>(B) * N * sizeof(float);
+    md.output.rank = 2;
+    md.output.shape[0] = static_cast<uint64_t>(B);
+    md.output.shape[1] = static_cast<uint64_t>(N);
+    md.output.strides[0] = static_cast<uint64_t>(N);
+    md.output.strides[1] = 1;
+    md.alpha = 1.0f;
+    md.beta = 0.0f;
+    uint64_t ws_bytes = 0;
+    if (strix_matmul_workspace_bytes(ctx, &md, &ws_bytes) != STRIX_SUCCESS) return false;
+    DevBuf ws;
+    if (ws_bytes > 0 && !ws.alloc(static_cast<size_t>(ws_bytes))) return false;
+    md.workspace = ws_bytes > 0 ? ws.p : nullptr;
+    md.workspace_bytes = ws_bytes;
+    strix_stream stream{};
+    stream.struct_size = sizeof(stream);
+    stream.abi_version = STRIX_TRELLIS_ABI_VERSION;
+    stream.hip_stream = nullptr;
+    return strix_gemv(ctx, &md, &stream) == STRIX_SUCCESS && hipDeviceSynchronize() == hipSuccess;
+}
+
+// One grouped launch must reproduce, bit for bit, the same matrix launched alone (block
+// offsets) and the single-matrix fused_both kernel (shared body), and match the production
+// path within the run_case tolerance for outputs fused_both does not serve on its own.
+bool run_group_case(strix_context ctx, int I, const std::vector<int>& outs, int K, int rows,
+                    int bias_index = -1) {
+    constexpr int kMax = strix_trellis::kFusedBothGroupMax;
+    const int count = static_cast<int>(outs.size());
+    if (count < 1 || count > kMax) return false;
+    uint64_t rng = 0xC0FFEE00ull ^ (static_cast<uint64_t>(I) << 20) ^
+                   (static_cast<uint64_t>(K) << 8) ^ (static_cast<uint64_t>(count) << 4) ^
+                   static_cast<uint64_t>(rows);
+    SynthWeights sw[kMax];
+    DevBuf d_x, y_group[kMax], y_other[kMax];
+    size_t n_out[kMax] = {};
+    bool ok = true;
+    for (int i = 0; ok && i < count; ++i) {
+        n_out[i] = static_cast<size_t>(rows) * outs[i];
+        const size_t y_bytes = (n_out[i] + kGuardFloats) * sizeof(float);
+        ok = make_synth_weights(ctx, I, outs[i], K, rng ^ (0x10000ull * (i + 1)), i == bias_index, sw[i]) &&
+             y_group[i].alloc(y_bytes) && y_other[i].alloc(y_bytes) &&
+             fill_marker(y_group[i].f(), n_out[i] + kGuardFloats);
+    }
+    const std::vector<float> h_x = random_floats(rng, static_cast<size_t>(rows) * I, 1.0f);
+    ok = ok && d_x.alloc(h_x.size() * sizeof(float)) && to_device(d_x.f(), h_x);
+
+    const strix_trellis::DeviceWeights* wp[kMax] = {};
+    float* ys[kMax] = {};
+    for (int i = 0; i < count; ++i) {
+        wp[i] = &sw[i].dw;
+        ys[i] = y_group[i].f();
+    }
+    if (ok && !strix_trellis::fused_both_group_eligible(wp, ys, count, d_x.f(), rows)) {
+        std::fprintf(stderr, "FAIL fused_both_group not eligible I=%d K=%d rows=%d\n", I, K, rows);
+        ok = false;
+    }
+    ok = ok && strix_trellis::launch_fused_both_group(wp, ys, count, d_x.f(), rows, nullptr) == hipSuccess &&
+         hipDeviceSynchronize() == hipSuccess;
+    for (int i = 0; ok && i < count; ++i) {
+        if (!marker_intact(y_group[i].f(), n_out[i], kGuardFloats)) {
+            std::fprintf(stderr, "FAIL fused_both_group wrote past output %d\n", i);
+            ok = false;
+        }
+    }
+
+    double max_alone = 0.0, max_single = 0.0, max_public = 0.0, min_cos = 1.0;
+    for (int i = 0; ok && i < count; ++i) {
+        const size_t n = n_out[i];
+        std::vector<float> h_group, h_other;
+        const strix_trellis::DeviceWeights* alone_w[1] = {wp[i]};
+        float* alone_y[1] = {y_other[i].f()};
+        ok = to_host(y_group[i].f(), n, h_group) && fill_marker(y_other[i].f(), n + kGuardFloats) &&
+             strix_trellis::launch_fused_both_group(alone_w, alone_y, 1, d_x.f(), rows, nullptr) == hipSuccess &&
+             hipDeviceSynchronize() == hipSuccess && to_host(y_other[i].f(), n, h_other) &&
+             marker_intact(y_other[i].f(), n, kGuardFloats);
+        if (!ok) break;
+        bool finite = true;
+        const double d_alone = max_abs_diff(h_group, h_other, finite);
+        if (d_alone > max_alone) max_alone = d_alone;
+        if (!finite || d_alone > 0.0) ok = false;
+
+        if (outs[i] >= 4608) {
+            ok = ok && fill_marker(y_other[i].f(), n + kGuardFloats) &&
+                 strix_trellis::launch_fused_both_trusted(*wp[i], d_x.f(), y_other[i].f(), rows, false,
+                                                          nullptr, 1.0f, 0.0f) == hipSuccess &&
+                 hipDeviceSynchronize() == hipSuccess && to_host(y_other[i].f(), n, h_other);
+            if (!ok) break;
+            const double d_single = max_abs_diff(h_group, h_other, finite);
+            if (d_single > max_single) max_single = d_single;
+            if (!finite || d_single > 0.0) ok = false;
+        }
+
+        ok = ok && public_gemv(ctx, sw[i].handle, d_x.f(), y_other[i].f(), rows, I, outs[i]) &&
+             to_host(y_other[i].f(), n, h_other);
+        if (!ok) break;
+        double dot = 0.0, n1 = 0.0, n2 = 0.0;
+        for (size_t j = 0; j < n; ++j) {
+            dot += static_cast<double>(h_group[j]) * h_other[j];
+            n1 += static_cast<double>(h_group[j]) * h_group[j];
+            n2 += static_cast<double>(h_other[j]) * h_other[j];
+        }
+        const double cos = dot / (std::sqrt(n1) * std::sqrt(n2) + 1e-30);
+        const double d_public = max_abs_diff(h_group, h_other, finite);
+        if (d_public > max_public) max_public = d_public;
+        if (cos < min_cos) min_cos = cos;
+        if (!finite || d_public >= 1e-2 || cos <= 0.9999) ok = false;
+    }
+    for (int i = 0; i < count; ++i) destroy_synth(sw[i]);
+    std::printf("%s fused_both_group I=%4d count=%d K=%d B=%d bias=%d alone=%.1e single=%.1e "
+                "public=%.3e cos=%.8f\n",
+                ok ? "PASS" : "FAIL", I, count, K, rows, bias_index, max_alone, max_single,
+                max_public, min_cos);
+    return ok;
+}
+
+// The prologue variants must equal "standalone op kernel, then launch_linear_completed" bit for bit,
+// eagerly and under HIP graph replay, and leave the completion counters at zero after every launch.
+bool run_prologue_case(strix_context ctx, int I, int N, int K, int rows, int kind, float clamp,
+                       float alpha = 1.0f, float beta = 0.0f, bool test_graph = false) {
+    uint64_t rng = 0xBEEF0000ull ^ (static_cast<uint64_t>(I) << 24) ^ (static_cast<uint64_t>(N) << 8) ^
+                   (static_cast<uint64_t>(K) << 4) ^ static_cast<uint64_t>(rows) ^
+                   (static_cast<uint64_t>(kind) << 40);
+    SynthWeights sw;
+    bool ok = make_synth_weights(ctx, I, N, K, rng ^ 0xA0761D6478BD642Full, false, sw);
+    const size_t x_n = static_cast<size_t>(rows) * I;
+    const size_t y_n = static_cast<size_t>(rows) * N;
+    size_t ws_bytes = 0, counter_words = 0;
+    if (ok) {
+        ws_bytes = strix_trellis::linear_workspace_bytes(sw.dw, rows);
+        counter_words = strix_trellis::linear_completion_counters(sw.dw, rows, false);
+        if (!strix_trellis::linear_prologue_eligible(sw.dw, rows) || ws_bytes == SIZE_MAX ||
+            counter_words == 0) {
+            std::fprintf(stderr, "FAIL linear_prologue not eligible I=%d N=%d K=%d rows=%d\n", I, N, K, rows);
+            ok = false;
+        }
+    }
+    DevBuf d_x, d_act, d_gate, d_norm, y_ref, y_got, ws_ref, ws_got, c_ref, c_got;
+    ok = ok && d_x.alloc(x_n * sizeof(float)) && d_act.alloc(x_n * sizeof(float)) &&
+         d_gate.alloc(x_n * sizeof(float)) && d_norm.alloc(static_cast<size_t>(I) * sizeof(float)) &&
+         y_ref.alloc((y_n + kGuardFloats) * sizeof(float)) && y_got.alloc((y_n + kGuardFloats) * sizeof(float)) &&
+         ws_ref.alloc(ws_bytes) && ws_got.alloc(ws_bytes) &&
+         c_ref.alloc(counter_words * sizeof(uint32_t)) && c_got.alloc(counter_words * sizeof(uint32_t)) &&
+         hipMemset(c_ref.p, 0, counter_words * sizeof(uint32_t)) == hipSuccess &&
+         hipMemset(c_got.p, 0, counter_words * sizeof(uint32_t)) == hipSuccess;
+    std::vector<float> h_norm(static_cast<size_t>(I));
+    for (auto& v : h_norm) v = 0.5f + static_cast<float>(splitmix64(rng) & 1023u) / 1023.0f;
+    ok = ok && to_device(d_norm.f(), h_norm);
+
+    const float eps = 1e-5f;
+    strix_trellis::FusedInputPrologue pro{};
+    pro.kind = kind;
+    pro.clamp = clamp;
+    pro.gate = kind == strix_trellis::FusedInputPrologue::kGateRmsNorm64 ? d_gate.f() : nullptr;
+    pro.norm = kind == strix_trellis::FusedInputPrologue::kGateRmsNorm64 ? d_norm.f() : nullptr;
+    pro.eps = eps;
+    uint32_t* const cnt_ref = static_cast<uint32_t*>(c_ref.p);
+    uint32_t* const cnt_got = static_cast<uint32_t*>(c_got.p);
+    double max_abs = 0.0;
+
+    // Inputs span negative values and the tanh clamp region.
+    auto new_inputs = [&]() -> bool {
+        const std::vector<float> h_x =
+            random_floats(rng, x_n, kind == strix_trellis::FusedInputPrologue::kReluSqr ? 4.0f : 2.0f);
+        const std::vector<float> h_gate = random_floats(rng, x_n, 6.0f);
+        return to_device(d_x.f(), h_x) && to_device(d_gate.f(), h_gate);
+    };
+    // beta == 0: unwritten outputs stay NaN. beta != 0: both outputs start from the same values.
+    auto reset_outputs = [&]() -> bool {
+        if (!fill_marker(y_ref.f(), y_n + kGuardFloats) || !fill_marker(y_got.f(), y_n + kGuardFloats)) {
+            return false;
+        }
+        if (beta == 0.0f) return true;
+        const std::vector<float> h_y0 = random_floats(rng, y_n, 1.0f);
+        return to_device(y_ref.f(), h_y0) && to_device(y_got.f(), h_y0);
+    };
+    auto run_reference = [&](hipStream_t s) -> bool {
+        if (kind == strix_trellis::FusedInputPrologue::kReluSqr) {
+            if (!spule::kernels::launch_clamped_relu_sqr(d_x.f(), d_act.f(), x_n, clamp, s)) return false;
+        } else if (hipMemcpyAsync(d_act.p, d_x.p, x_n * sizeof(float), hipMemcpyDeviceToDevice, s) != hipSuccess ||
+                   !spule::kernels::launch_gdp_gate_rmsnorm(d_act.f(), d_gate.f(), d_norm.f(), rows, I / 64, 64,
+                                                            eps, s)) {
+            return false;
+        }
+        return strix_trellis::launch_linear_completed(sw.dw, d_act.f(), y_ref.f(), rows, ws_ref.p, cnt_ref, s,
+                                                      alpha, beta, false) == hipSuccess;
+    };
+    auto compare = [&]() -> bool {
+        std::vector<float> h_ref, h_got;
+        if (!to_host(y_ref.f(), y_n, h_ref) || !to_host(y_got.f(), y_n, h_got) ||
+            !marker_intact(y_ref.f(), y_n, kGuardFloats) || !marker_intact(y_got.f(), y_n, kGuardFloats)) {
+            return false;
+        }
+        bool finite = true;
+        const double d = max_abs_diff(h_ref, h_got, finite);
+        if (d > max_abs) max_abs = d;
+        return finite && d == 0.0;
+    };
+
+    for (int iter = 0; ok && iter < 3; ++iter) {
+        ok = new_inputs() && reset_outputs() && run_reference(nullptr) &&
+             strix_trellis::launch_linear_completed_prologue(sw.dw, d_x.f(), y_got.f(), rows, ws_got.p, cnt_got,
+                                                             nullptr, alpha, beta, pro) == hipSuccess &&
+             hipDeviceSynchronize() == hipSuccess && compare();
+    }
+    if (ok && test_graph) {
+        hipStream_t s = nullptr;
+        hipGraph_t graph = nullptr;
+        hipGraphExec_t exec = nullptr;
+        ok = hipStreamCreate(&s) == hipSuccess &&
+             hipStreamBeginCapture(s, hipStreamCaptureModeGlobal) == hipSuccess;
+        if (ok) {
+            const hipError_t launch_rc = strix_trellis::launch_linear_completed_prologue(
+                sw.dw, d_x.f(), y_got.f(), rows, ws_got.p, cnt_got, s, alpha, beta, pro);
+            const hipError_t capture_rc = hipStreamEndCapture(s, &graph);
+            ok = launch_rc == hipSuccess && capture_rc == hipSuccess &&
+                 hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess;
+        }
+        for (int iter = 0; ok && iter < 3; ++iter) {
+            ok = new_inputs() && reset_outputs() && run_reference(s) && hipGraphLaunch(exec, s) == hipSuccess &&
+                 hipStreamSynchronize(s) == hipSuccess && compare();
+        }
+        if (exec) (void)hipGraphExecDestroy(exec);
+        if (graph) (void)hipGraphDestroy(graph);
+        if (s) (void)hipStreamDestroy(s);
+    }
+    if (ok) {
+        std::vector<uint32_t> h_c(counter_words);
+        ok = hipMemcpy(h_c.data(), c_got.p, counter_words * sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess;
+        for (uint32_t c : h_c) {
+            if (c != 0) ok = false;
+        }
+    }
+    destroy_synth(sw);
+    std::printf("%s linear_prologue kind=%d I=%4d N=%4d K=%d B=%d clamp=%.2f a=%.2f b=%.2f graph=%d "
+                "max_abs=%.3e\n",
+                ok ? "PASS" : "FAIL", kind, I, N, K, rows, clamp, alpha, beta, test_graph ? 1 : 0, max_abs);
+    return ok;
+}
+
+// Shapes and requests outside the grouped / prologue envelopes must be refused before anything
+// is launched: no output written, completion counters untouched.
+bool run_group_prologue_rejects(strix_context ctx) {
+    using strix_trellis::DeviceWeights;
+    using strix_trellis::FusedInputPrologue;
+    SynthWeights a, b, c, e, g, h;
+    bool ok = make_synth_weights(ctx, 8192, 256, 4, 0x5151ull, false, a) &&
+              make_synth_weights(ctx, 8192, 4608, 6, 0x5252ull, false, b) &&
+              make_synth_weights(ctx, 2048, 4608, 4, 0x5353ull, false, c) &&
+              make_synth_weights(ctx, 1536, 3072, 8, 0x5454ull, false, e) &&
+              make_synth_weights(ctx, 2048, 256, 4, 0x5555ull, false, g) &&
+              make_synth_weights(ctx, 512, 256, 4, 0x5656ull, false, h);
+    const size_t x_floats = 4u * 8192u;
+    const size_t y_floats = 4u * 4608u;
+    // Sized for the largest output here, so even a wrongly accepted launch stays in bounds.
+    const size_t cnt_words = static_cast<size_t>(4608 / 128) * 32;
+    DevBuf d_x, d_y, d_ws, d_cnt;
+    ok = ok && d_x.alloc(x_floats * sizeof(float)) && d_y.alloc(y_floats * sizeof(float)) &&
+         d_ws.alloc(8u << 20) && d_cnt.alloc(cnt_words * sizeof(uint32_t)) &&
+         hipMemset(d_x.p, 0, x_floats * sizeof(float)) == hipSuccess &&
+         hipMemset(d_cnt.p, 0, cnt_words * sizeof(uint32_t)) == hipSuccess && fill_marker(d_y.f(), y_floats);
+    bool rejects = ok;
+    if (ok) {
+        const DeviceWeights* one[1] = {&a.dw};
+        const DeviceWeights* mixed_bits[2] = {&a.dw, &b.dw};
+        const DeviceWeights* mixed_input[2] = {&g.dw, &a.dw};
+        const DeviceWeights* with_null[2] = {&a.dw, nullptr};
+        const DeviceWeights* small_input[1] = {&h.dw};
+        const DeviceWeights* five[5] = {&a.dw, &a.dw, &a.dw, &a.dw, &a.dw};
+        float* ys[5] = {d_y.f(), d_y.f(), d_y.f(), d_y.f(), d_y.f()};
+        float* misaligned_y[1] = {reinterpret_cast<float*>(static_cast<char*>(d_y.p) + 2)};
+        const float* misaligned_x = reinterpret_cast<const float*>(static_cast<char*>(d_x.p) + 2);
+        // rows=4 at input 8192 exceeds the 48 KiB LDS budget; rows=2 fits.
+        rejects &= !strix_trellis::fused_both_group_eligible(one, ys, 1, d_x.f(), 4);
+        rejects &= strix_trellis::fused_both_group_eligible(one, ys, 1, d_x.f(), 2);
+        rejects &= !strix_trellis::fused_both_group_eligible(mixed_bits, ys, 2, d_x.f(), 1);
+        rejects &= !strix_trellis::fused_both_group_eligible(mixed_input, ys, 2, d_x.f(), 1);
+        rejects &= !strix_trellis::fused_both_group_eligible(with_null, ys, 2, d_x.f(), 1);
+        rejects &= !strix_trellis::fused_both_group_eligible(small_input, ys, 1, d_x.f(), 1);
+        rejects &= !strix_trellis::fused_both_group_eligible(five, ys, 5, d_x.f(), 1);
+        rejects &= !strix_trellis::fused_both_group_eligible(one, ys, 0, d_x.f(), 1);
+        rejects &= !strix_trellis::fused_both_group_eligible(one, ys, 1, d_x.f(), 5);
+        rejects &= !strix_trellis::fused_both_group_eligible(one, misaligned_y, 1, d_x.f(), 1);
+        rejects &= !strix_trellis::fused_both_group_eligible(one, ys, 1, misaligned_x, 1);
+        rejects &= strix_trellis::launch_fused_both_group(one, ys, 1, d_x.f(), 4, nullptr) == hipErrorInvalidValue;
+        rejects &= strix_trellis::launch_fused_both_group(mixed_bits, ys, 2, d_x.f(), 1, nullptr) ==
+                   hipErrorInvalidValue;
+
+        // c qualifies for the single-matrix fused_both path, so it gets no prologue variant.
+        strix_trellis::FusedBothLayout layout{};
+        rejects &= strix_trellis::fused_both_layout(c.dw.input, c.dw.output, c.dw.bits, c.dw.codebook, 1, false,
+                                                    c.dw.fused_both_capable, c.dw.trellis, d_x.f(), c.dw.suh,
+                                                    c.dw.svh, c.dw.bias, d_y.f(), layout);
+        uint32_t* cnt = static_cast<uint32_t*>(d_cnt.p);
+        FusedInputPrologue relu{};
+        relu.kind = FusedInputPrologue::kReluSqr;
+        rejects &= !strix_trellis::linear_prologue_eligible(c.dw, 1);
+        rejects &= strix_trellis::launch_linear_completed_prologue(c.dw, d_x.f(), d_y.f(), 1, d_ws.p, cnt, nullptr,
+                                                                   1.0f, 0.0f, relu) == hipErrorNotSupported;
+
+        // e is eligible; malformed requests for it must still be refused.
+        rejects &= strix_trellis::linear_prologue_eligible(e.dw, 1);
+        auto refuse = [&](const FusedInputPrologue& pro, void* ws, uint32_t* counters, int rows,
+                          hipError_t expected) {
+            return strix_trellis::launch_linear_completed_prologue(e.dw, d_x.f(), d_y.f(), rows, ws, counters,
+                                                                   nullptr, 1.0f, 0.0f, pro) == expected;
+        };
+        FusedInputPrologue bad_kind = relu;
+        bad_kind.kind = 0;
+        rejects &= refuse(bad_kind, d_ws.p, cnt, 1, hipErrorInvalidValue);
+        bad_kind.kind = 3;
+        rejects &= refuse(bad_kind, d_ws.p, cnt, 1, hipErrorInvalidValue);
+        FusedInputPrologue gate{};
+        gate.kind = FusedInputPrologue::kGateRmsNorm64;
+        gate.norm = d_x.f();
+        rejects &= refuse(gate, d_ws.p, cnt, 1, hipErrorInvalidValue);  // no gate
+        gate.gate = d_x.f();
+        gate.norm = nullptr;
+        rejects &= refuse(gate, d_ws.p, cnt, 1, hipErrorInvalidValue);  // no norm
+        rejects &= refuse(relu, d_ws.p, nullptr, 1, hipErrorNotSupported);
+        rejects &= refuse(relu, nullptr, cnt, 1, hipErrorNotSupported);
+        rejects &= refuse(relu, d_ws.p, cnt, 5, hipErrorNotSupported);
+        rejects &= hipDeviceSynchronize() == hipSuccess;
+
+        rejects &= marker_intact(d_y.f(), 0, y_floats);
+        std::vector<uint32_t> h_cnt(cnt_words, 1u);
+        rejects &= hipMemcpy(h_cnt.data(), d_cnt.p, cnt_words * sizeof(uint32_t), hipMemcpyDeviceToHost) ==
+                   hipSuccess;
+        for (uint32_t v : h_cnt) rejects &= (v == 0u);
+    }
+    destroy_synth(a);
+    destroy_synth(b);
+    destroy_synth(c);
+    destroy_synth(e);
+    destroy_synth(g);
+    destroy_synth(h);
+    std::printf("%s fused_both_group / linear_prologue rejects\n", rejects ? "PASS" : "FAIL");
+    return rejects;
+}
+
 }  // namespace
 
 int main() {
@@ -1077,6 +1557,25 @@ int main() {
     all_ok &= run_case(ctx, 1152, 3072, 7, 4, false);
     all_ok &= run_plan_case(ctx, 1152, 3072, 7, 4, false, 1.0f, 0.0f, true);
     all_ok &= run_plan_case(ctx, 4096, 512, 2, 4, false, 1.0f, 0.0f, true);
+    // Decode fusion: grouped q/k/v/o_gate fused_both launch (GDP shapes, edge outputs, bias)
+    all_ok &= run_group_case(ctx, 3072, {3072, 9216, 4608, 1536}, 8, 1);
+    all_ok &= run_group_case(ctx, 3072, {3072, 9216, 4608, 1536}, 8, 2);
+    all_ok &= run_group_case(ctx, 3072, {3072, 9216, 4608, 1536}, 8, 3);
+    all_ok &= run_group_case(ctx, 3072, {3072, 9216, 4608, 1536}, 8, 4);
+    all_ok &= run_group_case(ctx, 2048, {128, 4608, 640, 16384}, 4, 4, 1);
+    all_ok &= run_group_case(ctx, 1024, {4608, 1024}, 2, 3);
+    all_ok &= run_group_case(ctx, 8192, {256, 4608, 512}, 6, 2, 0);
+    all_ok &= run_group_case(ctx, 1152, {1152}, 7, 1);
+    // Decode fusion: relu^2 (kind 1) and gated rmsnorm (kind 2) fused-input prologues
+    all_ok &= run_prologue_case(ctx, 4096, 3072, 6, 1, 1, 3.0f);
+    all_ok &= run_prologue_case(ctx, 4096, 3072, 6, 4, 1, 3.0f, 1.0f, 0.0f, true);
+    all_ok &= run_prologue_case(ctx, 4096, 3072, 6, 2, 1, 0.0f);
+    all_ok &= run_prologue_case(ctx, 1536, 3072, 8, 1, 2, 0.0f);
+    all_ok &= run_prologue_case(ctx, 1536, 3072, 8, 3, 2, 0.0f, 1.0f, 0.0f, true);
+    all_ok &= run_prologue_case(ctx, 1536, 3072, 8, 4, 2, 0.0f);
+    all_ok &= run_prologue_case(ctx, 4096, 512, 2, 3, 1, 1.5f, 0.75f, 0.25f);
+    all_ok &= run_prologue_case(ctx, 4096, 1024, 4, 2, 2, 0.0f, 0.5f, 0.25f);
+    all_ok &= run_group_prologue_rejects(ctx);
 
     (void)strix_context_destroy(ctx);
     std::printf("test_trellis_parity: %s\n", all_ok ? "PASS" : "FAIL");

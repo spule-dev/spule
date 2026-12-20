@@ -1,6 +1,6 @@
 // Independent optional original-F32 input fusion; no backend policy changes.
 // Modified by spule-dev (2026): added SaddrLane 2-phase prefetch, scalarized tile_n, Rows=1..4 support,
-// and parallel multi-row completion epilogue.
+// parallel multi-row completion epilogue, and relu^2 / gated-rmsnorm input prologues.
 #include "gemv_fused.hpp"
 #include "hadamard.hpp"
 #include "packed_decoder.hpp"
@@ -16,11 +16,26 @@ struct FusedCompletion {
     const uint16_t* svh=nullptr;const float* bias=nullptr;float* output=nullptr;uint32_t* counters=nullptr;
     float alpha=1,beta=0;
 };
-template<int Bits, bool Mul1, bool Debug, bool Complete=false, int Rows=1>
+// Input prologue helpers: the same expressions as clamped_relu_sqr_kernel (core/kernels/common_ops.hip)
+// and gdp_gate_rmsnorm_kernel (core/kernels/gdp.hip), whose originals were ported from
+// nemochonk-gufo-extension (MIT). Keep both sides bit-identical (tests/gpu/test_trellis_parity.hip).
+__device__ __forceinline__ float prologue_relu_sqr(float a,float clamp_limit) {
+    if(a<=0.0f) return 0.0f;
+    const float t=(clamp_limit>0.0f)?(clamp_limit*tanhf(a/clamp_limit)):a;
+    return t*t;
+}
+__device__ __forceinline__ float prologue_silu(float x) { return x/(1.0f+__expf(-x)); }
+__device__ __forceinline__ float prologue_wave32_sum(float v) {
+    #pragma unroll
+    for(int off=16;off>0;off>>=1) v+=__shfl_xor(v,off,32);
+    return v;
+}
+template<int Bits, bool Mul1, bool Debug, bool Complete=false, int Rows=1, int Pro=0>
 __global__ void fused_input_kernel(const uint32_t* __restrict__ packed,
     const float* __restrict__ original,const uint16_t* __restrict__ suh,
     float* __restrict__ partial,int input,int output,int total_rows,int splits,
-    int codebook,_Float16* debug_a,float* debug_h,FusedCompletion done={}) {
+    int codebook,_Float16* debug_a,float* debug_h,FusedCompletion done={},
+    FusedInputPrologue pro={}) {
     extern __shared__ __attribute__((aligned(16))) _Float16 cache[];
     const int wave=threadIdx.x/32,lane=threadIdx.x&31;
     const int beginH=(input/128)*blockIdx.y/splits;
@@ -32,11 +47,42 @@ __global__ void fused_input_kernel(const uint32_t* __restrict__ packed,
         _Float16* crow=cache+size_t(r)*h_stride;
         for(int h=beginH+wave;h<endH;h+=4) {
             float values[4];
-            #pragma unroll
-            for(int j=0;j<4;++j) {
-                int channel=h*128+lane+32*j;
-                float scaled=materialize_fp32(xrow[channel]*__half2float(__ushort_as_half(suh[channel])));
-                values[j]=float(_Float16(scaled));
+            if constexpr(Pro==0) {
+                #pragma unroll
+                for(int j=0;j<4;++j) {
+                    int channel=h*128+lane+32*j;
+                    float scaled=materialize_fp32(xrow[channel]*__half2float(__ushort_as_half(suh[channel])));
+                    values[j]=float(_Float16(scaled));
+                }
+            } else {
+                float xin[4];
+                #pragma unroll
+                for(int j=0;j<4;++j) xin[j]=xrow[h*128+lane+32*j];
+                if constexpr(Pro==FusedInputPrologue::kReluSqr) {
+                    #pragma unroll
+                    for(int j=0;j<4;++j) xin[j]=prologue_relu_sqr(xin[j],pro.clamp);
+                } else {
+                    // One 128-column chunk holds two 64-column heads: j=0,1 and j=2,3. Each
+                    // head sum adds the two 32-lane partials in the standalone kernel's order.
+                    const float* grow=pro.gate+size_t(r)*size_t(input);
+                    #pragma unroll
+                    for(int j=0;j<4;++j) xin[j]=xin[j]*prologue_silu(grow[h*128+lane+32*j]);
+                    const float s0=prologue_wave32_sum(xin[0]*xin[0]);
+                    const float s1=prologue_wave32_sum(xin[1]*xin[1]);
+                    const float s2=prologue_wave32_sum(xin[2]*xin[2]);
+                    const float s3=prologue_wave32_sum(xin[3]*xin[3]);
+                    const float inv_lo=rsqrtf((s0+s1)/64.0f+pro.eps);
+                    const float inv_hi=rsqrtf((s2+s3)/64.0f+pro.eps);
+                    #pragma unroll
+                    for(int j=0;j<4;++j)
+                        xin[j]=xin[j]*(j<2?inv_lo:inv_hi)*pro.norm[h*128+lane+32*j];
+                }
+                #pragma unroll
+                for(int j=0;j<4;++j) {
+                    int channel=h*128+lane+32*j;
+                    float scaled=materialize_fp32(xin[j]*__half2float(__ushort_as_half(suh[channel])));
+                    values[j]=float(_Float16(scaled));
+                }
             }
             hadamard128(values);
             #pragma unroll
@@ -257,6 +303,36 @@ hipError_t launch_gemv_fused_complete(const DeviceWeights& w,const float* x,floa
     switch(rows) {DISPATCH_RC(2);DISPATCH_RC(3);DISPATCH_RC(4);default:return hipErrorInvalidValue;}
     #undef DISPATCH_RC
     #undef CASE_RC
+}
+template<int Bits,int Rows,int Pro>
+static hipError_t run_complete_prologue(const DeviceWeights& w,const float* x,float* partial,int splits,
+    hipStream_t stream,const FusedCompletion& done,const FusedInputPrologue& pro) {
+    size_t lds=size_t(Rows)*size_t((w.input/128+splits-1)/splits)*128*2;
+    const size_t fold_lds=size_t(Rows)*128u*sizeof(float);
+    if(lds<fold_lds) lds=fold_lds;
+    if(lds>32768u) return hipErrorInvalidValue;
+    fused_input_kernel<Bits,true,false,true,Rows,Pro><<<dim3(w.output/64,splits),128,lds,stream>>>(
+        w.trellis,x,w.suh,partial,w.input,w.output,Rows,splits,w.codebook,nullptr,nullptr,done,pro);
+    return hipGetLastError();
+}
+hipError_t launch_gemv_fused_complete_prologue(const DeviceWeights& w,const float* x,float* partial,float* y,
+    uint32_t* counters,int rows,int splits,hipStream_t stream,float alpha,float beta,
+    const FusedInputPrologue& pro) {
+    if(!w.trellis||!w.suh||!w.svh||!x||!partial||!y||!counters||rows<1||rows>4||splits<1||splits>65535||
+        w.input<=0||w.input>8192||w.output<=0||w.input%128||w.output%128||
+        w.codebook!=2||w.bits<2||w.bits>8) return hipErrorInvalidValue;
+    constexpr int kRelu=FusedInputPrologue::kReluSqr, kGate=FusedInputPrologue::kGateRmsNorm64;
+    if(pro.kind==kGate && (!pro.gate || !pro.norm)) return hipErrorInvalidValue;
+    if(pro.kind!=kRelu && pro.kind!=kGate) return hipErrorInvalidValue;
+    FusedCompletion done;
+    done.svh=w.svh;done.bias=w.bias;done.output=y;done.counters=counters;done.alpha=alpha;done.beta=beta;
+    #define CASE_PRO(B, R) case B: return pro.kind==kRelu \
+        ? run_complete_prologue<B,R,kRelu>(w,x,partial,splits,stream,done,pro) \
+        : run_complete_prologue<B,R,kGate>(w,x,partial,splits,stream,done,pro)
+    #define DISPATCH_PRO(R) case R: switch(w.bits) {CASE_PRO(2,R);CASE_PRO(3,R);CASE_PRO(4,R);CASE_PRO(5,R);CASE_PRO(6,R);CASE_PRO(7,R);CASE_PRO(8,R);default:return hipErrorInvalidValue;}
+    switch(rows) {DISPATCH_PRO(1);DISPATCH_PRO(2);DISPATCH_PRO(3);DISPATCH_PRO(4);default:return hipErrorInvalidValue;}
+    #undef DISPATCH_PRO
+    #undef CASE_PRO
 }
 #endif
 }

@@ -949,6 +949,7 @@ __global__ void layernorm_kernel(const float* x,
     }
 }
 
+// Mirrored by the relu^2 input prologue in kernels/trellis/src/gemv_fused.hip: keep both bit-identical.
 __global__ void clamped_relu_sqr_vec4_kernel(const float4* x,
                                              float4* y,
                                              std::size_t n4,

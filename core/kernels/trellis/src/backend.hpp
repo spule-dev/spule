@@ -1,5 +1,7 @@
 #pragma once
-// Modified by spule-dev (2026): added get_device_weights() internal accessor.
+// Modified by spule-dev (2026): added get_device_weights() internal accessor, the grouped
+// fused_both launch and fused-input completion prologues.
+// Also included by host-compiler translation units (core/models): keep this header plain C++.
 #include <cstddef>
 #include <cstdint>
 #include <hip/hip_runtime.h>
@@ -37,4 +39,34 @@ size_t linear_completion_counters(const DeviceWeights& weights, int rows, bool p
 hipError_t launch_linear_completed(const DeviceWeights& weights, const float* input,
     float* output, int rows, void* workspace, uint32_t* counters, hipStream_t stream,
     float alpha, float beta, bool prefer_wmma);
+
+// Grouped fused_both: up to kFusedBothGroupMax matrices sharing the input vector, input width,
+// K and codebook mul1 run as one launch (alpha 1, beta 0). Each matrix computes exactly what the
+// single-matrix fused_both kernel computes for it; for outputs below the fused_both dispatch
+// threshold (4608) that differs in the last bits from the fused-input path launch_linear uses.
+// y[i] is [rows, w[i]->output].
+constexpr int kFusedBothGroupMax = 4;
+bool fused_both_group_eligible(const DeviceWeights* const* w, float* const* y, int count,
+    const float* x, int rows);
+hipError_t launch_fused_both_group(const DeviceWeights* const* w, float* const* y, int count,
+    const float* x, int rows, hipStream_t stream);
+// Elementwise or per-64-column input operation folded into the fused-input completion core.
+// kind 1: x -> (x <= 0 ? 0 : (clamp > 0 ? clamp*tanh(x/clamp) : x)^2).
+// kind 2: x -> rmsnorm64(x * silu(gate)) * norm (per 64-column head, eps added to the mean).
+// Bit-identical to running the standalone activation/normalization kernel first.
+struct FusedInputPrologue {
+    static constexpr int kReluSqr = 1;
+    static constexpr int kGateRmsNorm64 = 2;
+    int kind = 0;
+    float clamp = 0.0f;
+    const float* gate = nullptr;  // kind 2: [rows, input]
+    const float* norm = nullptr;  // kind 2: [input]
+    float eps = 0.0f;
+};
+// True when launch_linear_completed() would use the fused-input completion core for this
+// shape, which is what launch_linear_completed_prologue() requires.
+bool linear_prologue_eligible(const DeviceWeights& weights, int rows);
+hipError_t launch_linear_completed_prologue(const DeviceWeights& weights, const float* input,
+    float* output, int rows, void* workspace, uint32_t* counters, hipStream_t stream,
+    float alpha, float beta, const FusedInputPrologue& prologue);
 }

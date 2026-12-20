@@ -4,6 +4,7 @@
 #ifndef SPULE_MODELS_NEMOCHONK_MODEL_HPP
 #define SPULE_MODELS_NEMOCHONK_MODEL_HPP
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -208,6 +209,28 @@ private:
     bool alloc_scratch(std::string& err);
     bool ensure_strix_ws(size_t need_bytes, std::string& err);
     bool ensure_idx_scores_cap(size_t need_floats, std::string& err);
+
+    // Elementwise / per-head input operation folded into a fused-input GEMV (see
+    // strix_trellis::FusedInputPrologue): kind 1 clamped relu^2, kind 2 GDP gate+rmsnorm.
+    struct DensePrologue {
+        int kind = 0;
+        float clamp = 0.0f;
+        const float* gate = nullptr;
+        const float* norm = nullptr;
+        float eps = 0.0f;
+    };
+    // True when run_dense_prologue() will take the fused path for w [in_dim -> out_dim].
+    bool prologue_ready(strix_weights w, int rows, int in_dim, int out_dim, bool on_aux) const;
+    // Launches w with the prologue when prepared and eligible. Always overwrites d_out
+    // (alpha 1, beta 0), so it only replaces beta=0 launches. launched=false means the caller
+    // must run the standalone prologue kernel plus run_dense_exl3 instead.
+    bool run_dense_prologue(strix_weights w, const float* d_in, float* d_out, int rows,
+                            int in_dim, int out_dim, const DensePrologue& pro, bool on_aux,
+                            bool& launched, std::string& err);
+    bool ensure_prologue_counters(strix_weights w, int rows, std::string& err);
+    // One fused_both launch for GDP q/k/v/o_gate (shared input d_cur_); launched=false falls back.
+    bool launch_gdp_group(const TrunkLayer& L, int n_tokens, int d_model, int q_dim, int k_dim,
+                          int v_dim, int g_dim, bool& launched, std::string& err);
 
     struct LinearPlanKey {
         strix_weights w = nullptr;
@@ -451,6 +474,10 @@ private:
     bool use_graphs_ = true;
     bool use_aux_stream_ = true;
     bool use_q1s_draft_ = true;
+    bool use_gdp_group_ = true;
+    bool use_prologue_fusion_ = true;
+    // Completion counters for prologue launches, per weights, indexed by rows (1..4).
+    std::unordered_map<strix_weights, std::array<uint32_t*, 5>> prologue_counters_;
     bool capturing_graph_ = false;
     bool engine_poisoned_ = false;
     std::vector<size_t> mqa_layer_indices_;

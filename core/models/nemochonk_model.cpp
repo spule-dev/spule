@@ -18,6 +18,7 @@
 #include <unordered_map>
 
 #include "kernels/exl3_moe.hpp"
+#include "backend.hpp"
 #include "loader/exl3_loader.hpp"
 #include "loader/safetensors_mmap.hpp"
 
@@ -235,6 +236,12 @@ NemoChonkEngine::~NemoChonkEngine() {
         if (kv.second) (void)strix_linear_plan_destroy(kv.second);
     }
     linear_plans_.clear();
+    for (auto& kv : prologue_counters_) {
+        for (uint32_t* p : kv.second) {
+            if (p) (void)hipFree(p);
+        }
+    }
+    prologue_counters_.clear();
     for (void* p : owned_scratch_allocs_) {
         if (p) (void)hipFree(p);
     }
@@ -620,6 +627,18 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
     if (const char* env_na = std::getenv("SPULE_NO_AUX_STREAM")) {
         if (env_na[0] != '\0' && std::strcmp(env_na, "0") != 0) {
             use_aux_stream_ = false;
+        }
+    }
+    use_gdp_group_ = true;
+    if (const char* env_gg = std::getenv("SPULE_NO_GDP_GROUP")) {
+        if (env_gg[0] != '\0' && std::strcmp(env_gg, "0") != 0) {
+            use_gdp_group_ = false;
+        }
+    }
+    use_prologue_fusion_ = true;
+    if (const char* env_fp = std::getenv("SPULE_NO_PROLOGUE_FUSION")) {
+        if (env_fp[0] != '\0' && std::strcmp(env_fp, "0") != 0) {
+            use_prologue_fusion_ = false;
         }
     }
     use_q1s_draft_ = true;
@@ -1718,6 +1737,118 @@ bool NemoChonkEngine::run_dense_exl3(
     return true;
 }
 
+bool NemoChonkEngine::ensure_prologue_counters(strix_weights w, int rows, std::string& err) {
+    if (!w || rows < 1 || rows > 4) return true;
+    strix_trellis::DeviceWeights dw{};
+    if (!strix_trellis::get_device_weights(w, dw) ||
+        !strix_trellis::linear_prologue_eligible(dw, rows)) {
+        return true;
+    }
+    auto& slots = prologue_counters_[w];
+    if (slots[static_cast<size_t>(rows)]) return true;
+    if (capturing_graph_) {
+        err = "prologue counters must be created before HIP graph capture";
+        return false;
+    }
+    const size_t words = strix_trellis::linear_completion_counters(dw, rows, false);
+    if (words == 0) return true;
+    void* p = nullptr;
+    hipError_t rc = hipMalloc(&p, words * sizeof(uint32_t));
+    if (rc == hipSuccess) rc = hipMemsetAsync(p, 0, words * sizeof(uint32_t), stream_);
+    if (rc == hipSuccess) rc = hipStreamSynchronize(stream_);
+    if (rc != hipSuccess) {
+        if (p) (void)hipFree(p);
+        err = std::string("prologue counter allocation failed: ") + hipGetErrorString(rc);
+        return false;
+    }
+    slots[static_cast<size_t>(rows)] = static_cast<uint32_t*>(p);
+    pool_bytes_ += words * sizeof(uint32_t);
+    return true;
+}
+
+bool NemoChonkEngine::prologue_ready(strix_weights w, int rows, int in_dim, int out_dim,
+                                     bool on_aux) const {
+    if (!use_prologue_fusion_ || !w || rows < 1 || rows > 4) return false;
+    const auto it = prologue_counters_.find(w);
+    if (it == prologue_counters_.end() || !it->second[static_cast<size_t>(rows)]) return false;
+    strix_trellis::DeviceWeights dw{};
+    if (!strix_trellis::get_device_weights(w, dw) || dw.input != in_dim || dw.output != out_dim) {
+        return false;
+    }
+    const bool use_aux = on_aux && aux_stream_enabled();
+    const void* ws = use_aux ? d_strix_ws_aux_ : d_strix_ws_;
+    const size_t ws_bytes = use_aux ? strix_ws_aux_bytes_ : strix_ws_bytes_;
+    const size_t need = strix_trellis::linear_workspace_bytes(dw, rows);
+    return ws && need != SIZE_MAX && need <= ws_bytes;
+}
+
+bool NemoChonkEngine::run_dense_prologue(strix_weights w,
+                                         const float* d_in,
+                                         float* d_out,
+                                         int rows,
+                                         int in_dim,
+                                         int out_dim,
+                                         const DensePrologue& pro,
+                                         bool on_aux,
+                                         bool& launched,
+                                         std::string& err) {
+    launched = false;
+    if (!prologue_ready(w, rows, in_dim, out_dim, on_aux)) return true;
+    strix_trellis::DeviceWeights dw{};
+    if (!strix_trellis::get_device_weights(w, dw)) return true;
+    const bool use_aux = on_aux && aux_stream_enabled();
+    void* ws = use_aux ? d_strix_ws_aux_ : d_strix_ws_;
+    uint32_t* counters = prologue_counters_.find(w)->second[static_cast<size_t>(rows)];
+    strix_trellis::FusedInputPrologue p{};
+    p.kind = pro.kind;
+    p.clamp = pro.clamp;
+    p.gate = pro.gate;
+    p.norm = pro.norm;
+    p.eps = pro.eps;
+    const hipError_t rc = strix_trellis::launch_linear_completed_prologue(
+        dw, d_in, d_out, rows, ws, counters, use_aux ? aux_stream_ : stream_, 1.0f, 0.0f, p);
+    if (rc == hipErrorNotSupported) return true;
+    if (rc != hipSuccess) {
+        err = std::string("fused prologue GEMV failed: ") + hipGetErrorString(rc);
+        return false;
+    }
+    launched = true;
+    return true;
+}
+
+bool NemoChonkEngine::launch_gdp_group(const TrunkLayer& L, int n_tokens, int d_model, int q_dim,
+                                       int k_dim, int v_dim, int g_dim, bool& launched,
+                                       std::string& err) {
+    launched = false;
+    if (!use_gdp_group_ || n_tokens < 1 || n_tokens > 4) return true;
+    strix_trellis::DeviceWeights dw[4]{};
+    if (!strix_trellis::get_device_weights(L.gdp.q_proj, dw[0]) ||
+        !strix_trellis::get_device_weights(L.gdp.k_proj, dw[1]) ||
+        !strix_trellis::get_device_weights(L.gdp.v_proj, dw[2]) ||
+        !strix_trellis::get_device_weights(L.gdp.o_gate_proj, dw[3])) {
+        return true;
+    }
+    const strix_trellis::DeviceWeights* wp[4] = {&dw[0], &dw[1], &dw[2], &dw[3]};
+    float* ys[4] = {d_q_, d_k_, d_v_, d_gate_};
+    // The grouped kernel trusts its operands: the shapes must match the scratch buffers they
+    // write, and the outputs must not alias.
+    const int outs[4] = {q_dim, k_dim, v_dim, g_dim};
+    for (int i = 0; i < 4; ++i) {
+        if (dw[i].input != d_model || dw[i].output != outs[i] || !ys[i]) return true;
+        for (int j = 0; j < i; ++j) {
+            if (ys[j] == ys[i]) return true;
+        }
+    }
+    if (!strix_trellis::fused_both_group_eligible(wp, ys, 4, d_cur_, n_tokens)) return true;
+    const hipError_t rc = strix_trellis::launch_fused_both_group(wp, ys, 4, d_cur_, n_tokens, stream_);
+    if (rc != hipSuccess) {
+        err = std::string("grouped GDP projection failed: ") + hipGetErrorString(rc);
+        return false;
+    }
+    launched = true;
+    return true;
+}
+
 bool NemoChonkEngine::run_trunk_layer_post_mixer(size_t il, int n_tokens, std::string& err,
                                                  bool routed_on_aux, bool* aux_joined) {
     const TrunkLayer& L = layers_[il];
@@ -1796,10 +1927,17 @@ bool NemoChonkEngine::run_trunk_layer_post_mixer(size_t il, int n_tokens, std::s
         const int latent = static_cast<int>(cfg_.moe_expert_latent_dim);
         const int moe_h = static_cast<int>(cfg_.moe_expert_hidden_dim);
         prof_begin(PROF_MOE_ROUTER_SHARED);
+        DensePrologue relu_pro{};
+        relu_pro.kind = strix_trellis::FusedInputPrologue::kReluSqr;
+        relu_pro.clamp = clamp_scale;
+        bool w2_fused = false;
         if (!run_dense_exl3(L.moe.shared_w1, d_cur_, d_ffn_mid_, n_tokens, D, moe_h, err) ||
-            !kernels::launch_clamped_relu_sqr(
-                d_ffn_mid_, d_ffn_mid_, static_cast<size_t>(n_tokens) * moe_h, clamp_scale, stream_) ||
-            !run_dense_exl3(L.moe.shared_w2, d_ffn_mid_, d_upd_, n_tokens, moe_h, D, err)) {
+            !run_dense_prologue(L.moe.shared_w2, d_ffn_mid_, d_upd_, n_tokens, moe_h, D, relu_pro,
+                                false, w2_fused, err) ||
+            (!w2_fused &&
+             (!kernels::launch_clamped_relu_sqr(
+                  d_ffn_mid_, d_ffn_mid_, static_cast<size_t>(n_tokens) * moe_h, clamp_scale, stream_) ||
+              !run_dense_exl3(L.moe.shared_w2, d_ffn_mid_, d_upd_, n_tokens, moe_h, D, err)))) {
             prof_end();
             if (err.empty()) err = "MoE shared expert failed";
             return false;
@@ -1935,7 +2073,20 @@ bool NemoChonkEngine::run_trunk_segment(
         }
 
         prof_begin(PROF_GDP_DENSE);
-        if (gdp_aux) {
+        bool gdp_grouped = false;
+        if (!launch_gdp_group(L, n_tokens, D, q_dim, k_dim, v_dim, g_dim, gdp_grouped, err)) {
+            prof_end();
+            return false;
+        }
+        if (gdp_grouped) {
+            // q/k/v/o_gate already ran as one grouped launch on stream_.
+            if (!kernels::launch_f16_linear_dual(L.gdp.decay_beta_f16, d_cur_, d_alpha_, d_beta_,
+                                                 n_tokens, D, H_gdp, H_gdp * P, stream_)) {
+                prof_end();
+                err = "GDP decay/beta projections failed";
+                return false;
+            }
+        } else if (gdp_aux) {
             if (hipEventRecord(ev_fork_, stream_) != hipSuccess ||
                 hipStreamWaitEvent(aux_stream_, ev_fork_, 0) != hipSuccess) {
                 prof_end();
@@ -2023,7 +2174,7 @@ bool NemoChonkEngine::run_trunk_segment(
             err = "GDP conv/recurrence failed at layer " + std::to_string(il);
             return false;
         }
-        if (gdp_aux) {
+        if (gdp_aux && !gdp_grouped) {
             if (hipStreamWaitEvent(stream_, ev_join_, 0) != hipSuccess) {
                 prof_end();
                 err = "GDP aux-stream o_gate join failed";
@@ -2031,9 +2182,13 @@ bool NemoChonkEngine::run_trunk_segment(
             }
             aux_guard.disarm();
         }
-        if (!kernels::launch_gdp_gate_rmsnorm(
-                d_gdp_out_, d_gate_, L.gdp.o_norm,
-                n_tokens, H_gdp, v_hd, rms_eps, stream_)) {
+        // gate_rmsnorm is folded into the o_proj input stage when that path is ready
+        // (bit-identical); otherwise it runs here, as before.
+        const bool o_try_fused = v_hd == 64 && H_gdp * v_hd == g_dim &&
+                                 prologue_ready(L.gdp.o_proj, n_tokens, g_dim, D, false);
+        if (!o_try_fused && !kernels::launch_gdp_gate_rmsnorm(
+                                d_gdp_out_, d_gate_, L.gdp.o_norm,
+                                n_tokens, H_gdp, v_hd, rms_eps, stream_)) {
             prof_end();
             err = "GDP gate_rmsnorm failed at layer " + std::to_string(il);
             return false;
@@ -2041,9 +2196,31 @@ bool NemoChonkEngine::run_trunk_segment(
         prof_end();
 
         prof_begin(PROF_GDP_DENSE);
-        const bool o_ok = run_dense_exl3(L.gdp.o_proj, d_gdp_out_, d_upd_, n_tokens, g_dim, D, err);
+        bool o_fused = false;
+        if (o_try_fused) {
+            DensePrologue gate_pro{};
+            gate_pro.kind = strix_trellis::FusedInputPrologue::kGateRmsNorm64;
+            gate_pro.gate = d_gate_;
+            gate_pro.norm = L.gdp.o_norm;
+            gate_pro.eps = rms_eps;
+            if (!run_dense_prologue(L.gdp.o_proj, d_gdp_out_, d_upd_, n_tokens, g_dim, D, gate_pro,
+                                    false, o_fused, err)) {
+                prof_end();
+                return false;
+            }
+            if (!o_fused && !kernels::launch_gdp_gate_rmsnorm(
+                                d_gdp_out_, d_gate_, L.gdp.o_norm,
+                                n_tokens, H_gdp, v_hd, rms_eps, stream_)) {
+                prof_end();
+                err = "GDP gate_rmsnorm failed at layer " + std::to_string(il);
+                return false;
+            }
+        }
+        if (!o_fused && !run_dense_exl3(L.gdp.o_proj, d_gdp_out_, d_upd_, n_tokens, g_dim, D, err)) {
+            prof_end();
+            return false;
+        }
         prof_end();
-        if (!o_ok) return false;
 
         bool aux_joined = false;
         const bool post_ok =
@@ -2195,6 +2372,19 @@ bool NemoChonkEngine::ensure_decode_plans(int n_tokens, bool all_logits, std::st
                 !ensure_plan(L.moe.routed_up, d_latent_out_, d_upd_, n_tokens, latent, D, aux_ok ? 1.0f : 0.0f) ||
                 !ensure_plan(L.moe.shared_w1, d_cur_, d_ffn_mid_, n_tokens, D, moe_h, 0.0f, shared_on_aux) ||
                 !ensure_plan(L.moe.shared_w2, d_ffn_mid_, d_upd_, n_tokens, moe_h, D, aux_ok ? 0.0f : 1.0f, shared_on_aux)) {
+                return false;
+            }
+        }
+    }
+    if (use_prologue_fusion_ && n_tokens <= 4) {
+        const bool gate_fusable = v_hd == 64 && H_gdp * v_hd == g_dim;
+        for (const auto& L : layers_) {
+            if (gate_fusable && L.spec.mixer == loader::MixerType::Gdp &&
+                !ensure_prologue_counters(L.gdp.o_proj, n_tokens, err)) {
+                return false;
+            }
+            if (L.spec.ffn == loader::FfnType::Moe &&
+                !ensure_prologue_counters(L.moe.shared_w2, n_tokens, err)) {
                 return false;
             }
         }
@@ -2857,10 +3047,17 @@ bool NemoChonkEngine::run_moe_block(
             return false;
         }
         aux_guard.active = true;
+        DensePrologue relu_pro{};
+        relu_pro.kind = strix_trellis::FusedInputPrologue::kReluSqr;
+        relu_pro.clamp = clamp_scale;
+        bool w2_fused = false;
         if (!run_dense_exl3(w.shared_w1, d_shared_in, d_ffn_mid_, n_tokens, D, moe_h, err, true, 0.0f, true) ||
-            !kernels::launch_clamped_relu_sqr(
-                d_ffn_mid_, d_ffn_mid_, static_cast<size_t>(n_tokens) * moe_h, clamp_scale, aux_stream_) ||
-            !run_dense_exl3(w.shared_w2, d_ffn_mid_, d_out, n_tokens, moe_h, D, err, true, 0.0f, true)) {
+            !run_dense_prologue(w.shared_w2, d_ffn_mid_, d_out, n_tokens, moe_h, D, relu_pro, true,
+                                w2_fused, err) ||
+            (!w2_fused &&
+             (!kernels::launch_clamped_relu_sqr(
+                  d_ffn_mid_, d_ffn_mid_, static_cast<size_t>(n_tokens) * moe_h, clamp_scale, aux_stream_) ||
+              !run_dense_exl3(w.shared_w2, d_ffn_mid_, d_out, n_tokens, moe_h, D, err, true, 0.0f, true)))) {
             if (err.empty()) err = "MoE aux shared expert failed";
             return false;
         }

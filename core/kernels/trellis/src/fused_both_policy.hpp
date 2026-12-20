@@ -1,5 +1,6 @@
 #pragma once
-// Modified by spule-dev (2026): widened fused_both_layout() to NemoChonk K=2..8 mul1 shapes and rows=1..4.
+// Modified by spule-dev (2026): widened fused_both_layout() to NemoChonk K=2..8 mul1 shapes and rows=1..4,
+// and shared the LDS budget helpers with the grouped launch.
 #include <cstddef>
 #include <cstdint>
 namespace strix_trellis {
@@ -36,6 +37,16 @@ inline bool fused_both_shape_ok(int input,int output,int bits,int codebook,bool 
         input>=1024 && input<=8192 && (input%128)==0 &&
         output>=4608 && output<=16384 && (output%128)==0;
 }
+// LDS budget shared by the single-matrix and grouped fused_both kernels: the FP16 input cache
+// (dynamic) plus Rows*2048 B of static LDS must fit the 48 KiB the resource probe validates.
+// Callers bound input (<= 8192) and rows (1..4) first.
+inline size_t fused_both_dynamic_bytes(int input,int rows) {
+    return size_t(rows)*4u*((size_t(input)/128u+3u)/4u)*128u*2u;
+}
+inline size_t fused_both_static_bytes(int rows) { return size_t(rows)*2048u; }
+inline bool fused_both_lds_fits(int input,int rows) {
+    return fused_both_dynamic_bytes(input,rows)+fused_both_static_bytes(rows)<=49152u;
+}
 // Whole-operation R1..R4. Bounded before all size_t layout arithmetic.
 // Allocation extents, aliasing, finite scalars and workspace remain C API duties.
 inline bool fused_both_layout(int input,int output,int bits,int codebook,int rows,
@@ -47,12 +58,10 @@ inline bool fused_both_layout(int input,int output,int bits,int codebook,int row
        !fused_both_aligned(x,4) || !fused_both_aligned(y,4) ||
        !fused_both_aligned(suh,2) || !fused_both_aligned(svh,2) ||
        (bias && !fused_both_aligned(bias,4))) return false;
-    const size_t dynamic_bytes=size_t(rows)*4u*((size_t(input)/128u+3u)/4u)*128u*2u;
-    const size_t static_bytes=size_t(rows)*2048u;
-    if(dynamic_bytes+static_bytes>49152u) return false;
+    if(!fused_both_lds_fits(input,rows)) return false;
     out.blocks=size_t(output)/128;
-    out.dynamic_bytes=dynamic_bytes;
-    out.static_bytes=static_bytes;
+    out.dynamic_bytes=fused_both_dynamic_bytes(input,rows);
+    out.static_bytes=fused_both_static_bytes(rows);
     return true;
 }
 }
