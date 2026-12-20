@@ -24,6 +24,10 @@ struct GdpChunkScratch {
     int max_chunks{0};
 };
 
+// Sets *dst = val asynchronously on stream (1-thread GPU write, zero host-stack hazard).
+// Used to rebind shared engine-owned HIP graphs to a session's contiguous GDP state blob.
+bool launch_set_ptr(float** dst, float* val, hipStream_t stream);
+
 // Concatenates q [N, q_dim], k [N, k_dim], v [N, v_dim] -> channels = q_dim+k_dim+v_dim,
 // runs depthwise causal Conv1d (conv_k == 4) with conv_state [3, channels], updates
 // conv_state in-place when update_state == true, and applies SiLU -> mixed_out [N, channels].
@@ -46,7 +50,9 @@ bool launch_gdp_conv1d_silu(const float* q_in,
                             bool update_state,
                             hipStream_t stream,
                             float* step_conv_out = nullptr,
-                            float* step_mixed_out = nullptr);
+                            float* step_mixed_out = nullptr,
+                            float* const* conv_state_base = nullptr,
+                            std::size_t conv_state_offset = 0);
 
 // Prefill BF16-input variant of launch_gdp_conv1d_silu (q/k/v stored as uint16_t BF16).
 bool launch_gdp_conv1d_silu_bf16(const std::uint16_t* q_in,
@@ -101,7 +107,9 @@ bool launch_gdp_recurrence(const float* mixed_qkv,
                            const GdpChunkScratch* chunk_scratch = nullptr,
                            bool snapshot_first_only = false,
                            float* step_alpha_out = nullptr,
-                           float* step_beta_out = nullptr);
+                           float* step_beta_out = nullptr,
+                           float* const* ssm_state_base = nullptr,
+                           std::size_t ssm_state_offset = 0);
 
 // Fused: out = out * silu(gate), then per-head RMSNorm(v_head_dim, eps) * ssm_norm[H, V].
 bool launch_gdp_gate_rmsnorm(float* out,

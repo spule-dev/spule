@@ -132,17 +132,14 @@ struct MtpCostState {
 };
 
 struct NemoChonkSession {
-    std::vector<float*> gdp_conv_state;  // [n_gdp][3 * channels]
-    std::vector<float*> gdp_ssm_state;   // [n_gdp][n_heads * d_state * v_head_dim]
+    float* d_gdp_blob = nullptr;         // single contiguous allocation for all GDP conv+ssm states
+    std::vector<float*> gdp_conv_state;  // non-owning views into d_gdp_blob: [n_gdp][3 * channels]
+    std::vector<float*> gdp_ssm_state;   // non-owning views into d_gdp_blob: [n_gdp][H * D * V]
     std::vector<MqaCacheBuf> mqa_cache;  // [n_mqa]
     MqaCacheBuf mtp_cache;
 
     float* d_last_hidden = nullptr;  // [D]
     float* d_last_logits = nullptr;  // [vocab_size]
-
-    SessionGraphSet trunk_graphs[8];
-    hipGraphExec_t mtp_front_graph[3] = {nullptr, nullptr, nullptr};
-    hipGraphExec_t mtp_tail_graph[2] = {nullptr, nullptr};
 
     uint32_t max_context = 0;
     uint32_t pos = 0;
@@ -289,7 +286,7 @@ private:
                                     bool* aux_joined = nullptr,
                                     bool routed_ready = false);
 
-    bool run_trunk_segment(NemoChonkSession& session,
+    bool run_trunk_segment(NemoChonkSession* session,
                            size_t seg_idx,
                            int n_tokens,
                            bool compute_logits,
@@ -301,11 +298,17 @@ private:
 
     bool ensure_decode_plans(int n_tokens, bool all_logits, std::string& err);
 
-    bool ensure_trunk_graphs(NemoChonkSession& session,
-                             int n_tokens,
+    bool ensure_trunk_graphs(int n_tokens,
                              bool all_logits,
                              bool record_gdp_steps,
                              std::string& err);
+
+    bool bind_graph_session(const NemoChonkSession& session, std::string& err);
+    bool warmup_graphs_if_needed(std::string& err);
+
+    SpuleStatus alloc_session_buffers(std::unique_ptr<NemoChonkSession>& out,
+                                      bool zero_gdp,
+                                      std::string& err);
 
     bool forward_trunk_decode(NemoChonkSession& session,
                               const uint32_t* host_tokens,
@@ -317,9 +320,9 @@ private:
                               std::string& err);
 
     bool run_mtp_front(const float* d_h_in, std::string& err);
-    bool ensure_mtp_front_graph(NemoChonkSession& session, int front_slot, std::string& err);
+    bool ensure_mtp_front_graph(int front_slot, std::string& err);
     bool run_mtp_tail(int slot, std::string& err);
-    bool ensure_mtp_tail_graph(NemoChonkSession& session, int slot, std::string& err);
+    bool ensure_mtp_tail_graph(int slot, std::string& err);
 
     bool run_mqa_block(const MqaLayerWeights& w,
                        const float* d_x,
@@ -614,6 +617,18 @@ private:
     float* d_logits_ = nullptr;
     kernels::ArgmaxScratch argmax_scratch_{};
     kernels::Exl3Q1sHead q1s_head_;
+
+    // Shared engine-owned decode & MTP HIP graphs + session indirection
+    SessionGraphSet trunk_graphs_[8];
+    hipGraphExec_t mtp_front_graph_[3] = {nullptr, nullptr, nullptr};
+    hipGraphExec_t mtp_tail_graph_[2] = {nullptr, nullptr};
+    float** d_active_gdp_blob_ = nullptr;
+    float* d_active_last_hidden_ = nullptr;
+    const float* active_gdp_blob_ptr_ = nullptr;
+    size_t gdp_conv_stride_floats_ = 0;
+    size_t gdp_ssm_stride_floats_ = 0;
+    size_t gdp_ssm_base_floats_ = 0;
+    size_t gdp_blob_bytes_ = 0;
 
     // MTP scratch
     float* d_mtp_concat_ = nullptr;

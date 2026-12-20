@@ -92,6 +92,12 @@ __device__ __forceinline__ float load_gdp_in(const InT* p) {
     }
 }
 
+__launch_bounds__(32) __global__ void set_ptr_kernel(float** __restrict__ dst, float* val) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        *dst = val;
+    }
+}
+
 // ---------------- GDP Conv1d (kernel=4) + SiLU ----------------
 template <typename InT>
 __global__ void gdp_conv1d_silu_kernel(const InT* __restrict__ q_in,
@@ -107,10 +113,14 @@ __global__ void gdp_conv1d_silu_kernel(const InT* __restrict__ q_in,
                                        int conv_k,
                                        bool update_state,
                                        float* __restrict__ step_conv_out,
-                                       float* __restrict__ step_mixed_out) {
+                                       float* __restrict__ step_mixed_out,
+                                       float* const* __restrict__ conv_state_base,
+                                       std::size_t conv_state_offset) {
     const int channels = q_dim + k_dim + v_dim;
     const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= channels) return;
+
+    float* st_ptr = (conv_state_base != nullptr) ? (*conv_state_base + conv_state_offset) : conv_state;
 
     const InT* src_base = nullptr;
     int src_stride = 0;
@@ -135,9 +145,9 @@ __global__ void gdp_conv1d_silu_kernel(const InT* __restrict__ q_in,
     const float w2 = cw[2];
     const float w3 = cw[3];
 
-    float h0 = conv_state[0 * static_cast<std::size_t>(channels) + c];
-    float h1 = conv_state[1 * static_cast<std::size_t>(channels) + c];
-    float h2 = conv_state[2 * static_cast<std::size_t>(channels) + c];
+    float h0 = st_ptr[0 * static_cast<std::size_t>(channels) + c];
+    float h1 = st_ptr[1 * static_cast<std::size_t>(channels) + c];
+    float h2 = st_ptr[2 * static_cast<std::size_t>(channels) + c];
 
     for (int t = 0; t < n_tokens; ++t) {
         const float x = load_gdp_in(src_base + static_cast<std::size_t>(t) * src_stride + src_col);
@@ -159,9 +169,9 @@ __global__ void gdp_conv1d_silu_kernel(const InT* __restrict__ q_in,
     }
 
     if (update_state) {
-        conv_state[0 * static_cast<std::size_t>(channels) + c] = h0;
-        conv_state[1 * static_cast<std::size_t>(channels) + c] = h1;
-        conv_state[2 * static_cast<std::size_t>(channels) + c] = h2;
+        st_ptr[0 * static_cast<std::size_t>(channels) + c] = h0;
+        st_ptr[1 * static_cast<std::size_t>(channels) + c] = h1;
+        st_ptr[2 * static_cast<std::size_t>(channels) + c] = h2;
     }
 }
 
@@ -294,7 +304,9 @@ __launch_bounds__(128, 4) __global__
                                float* __restrict__ step_ssm_out,
                                bool snapshot_first_only,
                                float* __restrict__ step_alpha_out,
-                               float* __restrict__ step_beta_out) {
+                               float* __restrict__ step_beta_out,
+                               float* const* __restrict__ ssm_state_base,
+                               std::size_t ssm_state_offset) {
     const int hi = static_cast<int>(blockIdx.x);
     const int col_base = static_cast<int>(blockIdx.y) * kGdpColChunk;
     if (hi >= n_heads || col_base >= v_head_dim) return;
@@ -310,8 +322,9 @@ __launch_bounds__(128, 4) __global__
     const int channels = q_dim + k_dim + v_dim;
 
     float s_row[kGdpColChunk];
+    float* st_ptr = (ssm_state_base != nullptr) ? (*ssm_state_base + ssm_state_offset) : ssm_state;
     float* state_head =
-        ssm_state + static_cast<std::size_t>(hi) * kGdpD * static_cast<std::size_t>(v_head_dim);
+        st_ptr + static_cast<std::size_t>(hi) * kGdpD * static_cast<std::size_t>(v_head_dim);
     const float* state_row_ptr =
         state_head + static_cast<std::size_t>(tid) * v_head_dim + col_base;
     if constexpr (Vec4) {
@@ -1292,12 +1305,15 @@ bool launch_gdp_conv1d_silu_impl(const InT* q_in,
                                  bool update_state,
                                  hipStream_t stream,
                                  float* step_conv_out,
-                                 float* step_mixed_out) {
+                                 float* step_mixed_out,
+                                 float* const* conv_state_base,
+                                 std::size_t conv_state_offset) {
     if (n_tokens <= 0) return true;
     if (conv_k != 4) return false;
     const int channels = q_dim + k_dim + v_dim;
     const int blocks = (channels + 255) / 256;
-    if (n_tokens >= kConvPrefillTileT && step_conv_out == nullptr && step_mixed_out == nullptr) {
+    if (n_tokens >= kConvPrefillTileT && conv_state_base == nullptr &&
+        step_conv_out == nullptr && step_mixed_out == nullptr) {
         const int blocks_y = (n_tokens + kConvPrefillTileT - 1) / kConvPrefillTileT;
         hipLaunchKernelGGL((gdp_conv1d_silu_prefill_kernel<InT>),
                            dim3(blocks, blocks_y),
@@ -1351,11 +1367,19 @@ bool launch_gdp_conv1d_silu_impl(const InT* q_in,
                        conv_k,
                        update_state,
                        step_conv_out,
-                       step_mixed_out);
+                       step_mixed_out,
+                       conv_state_base,
+                       conv_state_offset);
     return hipGetLastError() == hipSuccess;
 }
 
 }  // namespace
+
+bool launch_set_ptr(float** dst, float* val, hipStream_t stream) {
+    if (!dst) return false;
+    hipLaunchKernelGGL(set_ptr_kernel, dim3(1), dim3(32), 0, stream, dst, val);
+    return hipGetLastError() == hipSuccess;
+}
 
 bool launch_gdp_conv1d_silu(const float* q_in,
                             const float* k_in,
@@ -1371,10 +1395,13 @@ bool launch_gdp_conv1d_silu(const float* q_in,
                             bool update_state,
                             hipStream_t stream,
                             float* step_conv_out,
-                            float* step_mixed_out) {
+                            float* step_mixed_out,
+                            float* const* conv_state_base,
+                            std::size_t conv_state_offset) {
     return launch_gdp_conv1d_silu_impl<float>(q_in, k_in, v_in, conv_w, conv_state, mixed_out,
                                               n_tokens, q_dim, k_dim, v_dim, conv_k, update_state,
-                                              stream, step_conv_out, step_mixed_out);
+                                              stream, step_conv_out, step_mixed_out,
+                                              conv_state_base, conv_state_offset);
 }
 
 bool launch_gdp_conv1d_silu_bf16(const std::uint16_t* q_in,
@@ -1393,7 +1420,7 @@ bool launch_gdp_conv1d_silu_bf16(const std::uint16_t* q_in,
     return launch_gdp_conv1d_silu_impl<std::uint16_t>(q_in, k_in, v_in, conv_w, conv_state,
                                                       mixed_out, n_tokens, q_dim, k_dim, v_dim,
                                                       conv_k, update_state, stream, nullptr,
-                                                      nullptr);
+                                                      nullptr, nullptr, 0);
 }
 
 bool launch_gdp_recurrence(const float* mixed_qkv,
@@ -1415,11 +1442,13 @@ bool launch_gdp_recurrence(const float* mixed_qkv,
                            const GdpChunkScratch* chunk_scratch,
                            bool snapshot_first_only,
                            float* step_alpha_out,
-                           float* step_beta_out) {
+                           float* step_beta_out,
+                           float* const* ssm_state_base,
+                           std::size_t ssm_state_offset) {
     if (n_tokens <= 0) return true;
     if (d_state != kGdpD || (v_head_dim % kGdpColChunk) != 0) return false;
     const bool qkv_aligned = (reinterpret_cast<std::uintptr_t>(mixed_qkv) & 15u) == 0u;
-    if (chunk_scratch != nullptr && chunk_scratch->u != nullptr &&
+    if (ssm_state_base == nullptr && chunk_scratch != nullptr && chunk_scratch->u != nullptr &&
         n_tokens >= GdpChunkScratch::kChunkTokens && step_ssm_out == nullptr &&
         step_alpha_out == nullptr && step_beta_out == nullptr &&
         n_householder == 3 && v_head_dim == 64 && qkv_aligned && is_rdna3_gdp_device()) {
@@ -1458,8 +1487,11 @@ bool launch_gdp_recurrence(const float* mixed_qkv,
         }
     }
     const dim3 grid(n_heads, v_head_dim / kGdpColChunk);
+    const bool state_aligned = (ssm_state_base != nullptr)
+        ? ((ssm_state_offset & 3u) == 0u)
+        : ((reinterpret_cast<std::uintptr_t>(ssm_state) & 15u) == 0u);
     const bool vec4_ok =
-        ((reinterpret_cast<std::uintptr_t>(ssm_state) & 15u) == 0u) &&
+        state_aligned &&
         (step_ssm_out == nullptr ||
          (reinterpret_cast<std::uintptr_t>(step_ssm_out) & 15u) == 0u);
     auto dispatch_rec = [&](auto vec4_tag) {
@@ -1470,21 +1502,24 @@ bool launch_gdp_recurrence(const float* mixed_qkv,
                                mixed_qkv, alpha_proj, beta_proj, ssm_a, ssm_dt_b,
                                ssm_state, out, n_tokens, n_heads, v_head_dim,
                                n_householder, decay_min, update_state, step_ssm_out,
-                               snapshot_first_only, step_alpha_out, step_beta_out);
+                               snapshot_first_only, step_alpha_out, step_beta_out,
+                               ssm_state_base, ssm_state_offset);
         } else if (n_householder == 2) {
             hipLaunchKernelGGL((gdp_recurrence_kernel<kVec4, 2>),
                                grid, dim3(128), 0, stream,
                                mixed_qkv, alpha_proj, beta_proj, ssm_a, ssm_dt_b,
                                ssm_state, out, n_tokens, n_heads, v_head_dim,
                                n_householder, decay_min, update_state, step_ssm_out,
-                               snapshot_first_only, step_alpha_out, step_beta_out);
+                               snapshot_first_only, step_alpha_out, step_beta_out,
+                               ssm_state_base, ssm_state_offset);
         } else {
             hipLaunchKernelGGL((gdp_recurrence_kernel<kVec4, 0>),
                                grid, dim3(128), 0, stream,
                                mixed_qkv, alpha_proj, beta_proj, ssm_a, ssm_dt_b,
                                ssm_state, out, n_tokens, n_heads, v_head_dim,
                                n_householder, decay_min, update_state, step_ssm_out,
-                               snapshot_first_only, step_alpha_out, step_beta_out);
+                               snapshot_first_only, step_alpha_out, step_beta_out,
+                               ssm_state_base, ssm_state_offset);
         }
     };
     if (vec4_ok) {

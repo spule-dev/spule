@@ -2045,6 +2045,109 @@ bool test_review_regressions() {
             }
             std::printf("  m52_f16_linear_bk64_wmma (N=257, K=3072, single+dual): ok\n");
         }
+
+        // (d) M5.3: launch_set_ptr + indirect GDP conv1d/recurrence shared HIP graph across 2 sessions
+        {
+            const int N = 3, H = 4, D = 128, V = 64, P = 3;
+            const int qd = H * D, kd = H * P * D, vd = H * P * V;
+            const int ch = qd + kd + vd;
+            const size_t conv_elems = 3u * ch;
+            const size_t conv_stride = (conv_elems + 63u) & ~size_t(63u);
+            const size_t ssm_elems = static_cast<size_t>(H) * D * V;
+            const size_t ssm_stride = (ssm_elems + 63u) & ~size_t(63u);
+            const size_t blob_floats = conv_stride + ssm_stride;
+
+            std::vector<float> q(static_cast<size_t>(N) * qd), k(static_cast<size_t>(N) * kd),
+                v(static_cast<size_t>(N) * vd), cw(static_cast<size_t>(ch) * 4u),
+                alpha(static_cast<size_t>(N) * H), beta(static_cast<size_t>(N) * H * P),
+                sa(H), dt(H);
+            std::vector<float> blob_a(blob_floats, 0.0f), blob_b(blob_floats, 0.0f);
+            for (auto& x : q) x = rand_f32(rng, -0.5f, 0.5f);
+            for (auto& x : k) x = rand_f32(rng, -0.5f, 0.5f);
+            for (auto& x : v) x = rand_f32(rng, -0.5f, 0.5f);
+            for (auto& x : cw) x = rand_f32(rng, -0.3f, 0.3f);
+            for (auto& x : alpha) x = rand_f32(rng, -1.0f, 1.0f);
+            for (auto& x : beta) x = rand_f32(rng, -1.0f, 1.0f);
+            for (auto& x : sa) x = -std::exp(rand_f32(rng, -2.0f, 0.0f));
+            for (auto& x : dt) x = rand_f32(rng, -1.0f, 1.0f);
+            for (size_t i = 0; i < conv_elems; ++i) {
+                blob_a[i] = rand_f32(rng, -0.5f, 0.5f);
+                blob_b[i] = rand_f32(rng, -0.5f, 0.5f);
+            }
+            for (size_t i = 0; i < ssm_elems; ++i) {
+                blob_a[conv_stride + i] = rand_f32(rng, -0.2f, 0.2f);
+                blob_b[conv_stride + i] = rand_f32(rng, -0.2f, 0.2f);
+            }
+
+            DevBuf<float> dq, dk, dv, dcw, dalpha, dbeta, dsa, ddt, dmix, dout_a, dout_b, dout_ref;
+            DevBuf<float> dblob_a, dblob_b, dblob_a_ref, dblob_b_ref;
+            DevBuf<float*> dptr;
+            CHECK(dq.upload(q) && dk.upload(k) && dv.upload(v) && dcw.upload(cw) &&
+                  dalpha.upload(alpha) && dbeta.upload(beta) && dsa.upload(sa) && ddt.upload(dt) &&
+                  dmix.alloc(static_cast<size_t>(N) * ch) &&
+                  dout_a.alloc(static_cast<size_t>(N) * H * V) &&
+                  dout_b.alloc(static_cast<size_t>(N) * H * V) &&
+                  dout_ref.alloc(static_cast<size_t>(N) * H * V) &&
+                  dblob_a.upload(blob_a) && dblob_b.upload(blob_b) &&
+                  dblob_a_ref.upload(blob_a) && dblob_b_ref.upload(blob_b) && dptr.alloc(1));
+
+            hipStream_t s = nullptr;
+            hipGraph_t g = nullptr;
+            hipGraphExec_t ex = nullptr;
+            HIP_OK(hipStreamCreate(&s));
+            HIP_OK(hipStreamBeginCapture(s, hipStreamCaptureModeThreadLocal));
+            CHECK(launch_gdp_conv1d_silu(dq.ptr, dk.ptr, dv.ptr, dcw.ptr, nullptr, dmix.ptr,
+                                         N, qd, kd, vd, 4, true, s, nullptr, nullptr, dptr.ptr, 0u));
+            CHECK(launch_gdp_recurrence(dmix.ptr, dalpha.ptr, dbeta.ptr, dsa.ptr, ddt.ptr,
+                                        nullptr, dout_a.ptr, N, H, D, V, P, -8.0f, true, s,
+                                        nullptr, nullptr, false, nullptr, nullptr,
+                                        dptr.ptr, conv_stride));
+            HIP_OK(hipStreamEndCapture(s, &g));
+            HIP_OK(hipGraphInstantiate(&ex, g, nullptr, nullptr, 0));
+            HIP_OK(hipGraphDestroy(g));
+
+            // Interleaved replay: A -> B -> A using ONE shared graph!
+            CHECK(launch_set_ptr(dptr.ptr, dblob_a.ptr, s));
+            HIP_OK(hipGraphLaunch(ex, s));
+            CHECK(launch_set_ptr(dptr.ptr, dblob_b.ptr, s));
+            HIP_OK(hipGraphLaunch(ex, s));
+            HIP_OK(hipMemcpyAsync(dout_b.ptr, dout_a.ptr,
+                                  static_cast<size_t>(N) * H * V * sizeof(float),
+                                  hipMemcpyDeviceToDevice, s));
+            CHECK(launch_set_ptr(dptr.ptr, dblob_a.ptr, s));
+            HIP_OK(hipGraphLaunch(ex, s));
+            HIP_OK(hipStreamSynchronize(s));
+            HIP_OK(hipGraphExecDestroy(ex));
+            HIP_OK(hipStreamDestroy(s));
+
+            // Direct reference: A (twice) and B (once)
+            CHECK(launch_gdp_conv1d_silu(dq.ptr, dk.ptr, dv.ptr, dcw.ptr, dblob_a_ref.ptr, dmix.ptr,
+                                         N, qd, kd, vd, 4, true, nullptr));
+            CHECK(launch_gdp_recurrence(dmix.ptr, dalpha.ptr, dbeta.ptr, dsa.ptr, ddt.ptr,
+                                        dblob_a_ref.ptr + conv_stride, dout_ref.ptr, N, H, D, V, P,
+                                        -8.0f, true, nullptr));
+            CHECK(launch_gdp_conv1d_silu(dq.ptr, dk.ptr, dv.ptr, dcw.ptr, dblob_a_ref.ptr, dmix.ptr,
+                                         N, qd, kd, vd, 4, true, nullptr));
+            CHECK(launch_gdp_recurrence(dmix.ptr, dalpha.ptr, dbeta.ptr, dsa.ptr, ddt.ptr,
+                                        dblob_a_ref.ptr + conv_stride, dout_ref.ptr, N, H, D, V, P,
+                                        -8.0f, true, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> ga, ra, ba_g, ba_r, gb, rb, bb_g, bb_r;
+            CHECK(dout_a.download(ga) && dout_ref.download(ra) &&
+                  dblob_a.download(ba_g) && dblob_a_ref.download(ba_r));
+            CHECK(compare_vec(ga, ra).max_abs == 0.0 && compare_vec(ba_g, ba_r).max_abs == 0.0);
+
+            CHECK(launch_gdp_conv1d_silu(dq.ptr, dk.ptr, dv.ptr, dcw.ptr, dblob_b_ref.ptr, dmix.ptr,
+                                         N, qd, kd, vd, 4, true, nullptr));
+            CHECK(launch_gdp_recurrence(dmix.ptr, dalpha.ptr, dbeta.ptr, dsa.ptr, ddt.ptr,
+                                        dblob_b_ref.ptr + conv_stride, dout_ref.ptr, N, H, D, V, P,
+                                        -8.0f, true, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            CHECK(dout_b.download(gb) && dout_ref.download(rb) &&
+                  dblob_b.download(bb_g) && dblob_b_ref.download(bb_r));
+            CHECK(compare_vec(gb, rb).max_abs == 0.0 && compare_vec(bb_g, bb_r).max_abs == 0.0);
+            std::printf("  m53_shared_graph_indirect_gdp_blob (A->B->A interleaved): exact\n");
+        }
     }
 
     return true;
