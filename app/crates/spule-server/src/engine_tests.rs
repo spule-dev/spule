@@ -1,0 +1,714 @@
+// Copyright 2026 spule-dev
+// SPDX-License-Identifier: Apache-2.0
+
+//! Engine-thread tests against the mock backend and the toy tokenizer.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::backend::{BackendError, SamplingParams};
+use crate::engine::{
+    EngineConfig, EngineEvent, EngineHandle, EngineState, FailureKind, FinishReason,
+    GenerationRequest, JobHandle, SubmitError,
+};
+use crate::mock::{MockBackend, MockFaults, MockStats, Script};
+use crate::parse::OutputEvent;
+use crate::tokenizer::test_support::toy_tokenizer;
+use crate::tokenizer::TextTokenizer;
+
+/// Engine settings for tests: snapshots for any prompt length.
+fn cfg() -> EngineConfig {
+    EngineConfig {
+        snapshot_min_tokens: 1,
+        ..EngineConfig::default()
+    }
+}
+
+struct Rig {
+    tok: Arc<TextTokenizer>,
+    engine: EngineHandle,
+    stats: Arc<std::sync::Mutex<MockStats>>,
+    faults: Arc<std::sync::Mutex<MockFaults>>,
+}
+
+/// Engine over a mock whose reply is `reply(prompt_text)` followed by `</s>`.
+fn rig(
+    config: EngineConfig,
+    tweak: impl FnOnce(&mut MockBackend),
+    reply: impl Fn(&str) -> String + Send + Sync + 'static,
+) -> Rig {
+    let tok = Arc::new(toy_tokenizer());
+    let script_tok = Arc::clone(&tok);
+    let eos = tok.specials().id("</s>").unwrap();
+    let script: Script = Arc::new(move |history: &[u32]| {
+        let prompt = script_tok.decode(history).unwrap();
+        let mut out = script_tok.encode(&reply(&prompt)).unwrap();
+        out.push(eos);
+        out
+    });
+    let mut backend = MockBackend::new(script);
+    tweak(&mut backend);
+    let stats = Arc::clone(&backend.stats);
+    let faults = Arc::clone(&backend.faults);
+    let engine = EngineHandle::start(move || Ok(backend), Arc::clone(&tok), config);
+    wait_loaded(&engine);
+    // Also wait for the spare session made after loading.
+    wait_idle(&engine);
+    Rig { tok, engine, stats, faults }
+}
+
+fn wait_loaded(engine: &EngineHandle) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine.status().state == EngineState::Loading {
+        assert!(Instant::now() < deadline, "engine did not load");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+impl Rig {
+    fn request(&self, prompt: &str) -> GenerationRequest {
+        GenerationRequest {
+            id: "test".into(),
+            prompt: self.tok.encode(prompt).unwrap(),
+            max_tokens: 1000,
+            sampling: SamplingParams::greedy(),
+            stop: Vec::new(),
+            eos: vec![self.tok.specials().id("</s>").unwrap()],
+        }
+    }
+
+    /// Runs a request to its end, including the bookkeeping after the last event.
+    fn run(&self, req: GenerationRequest) -> Vec<EngineEvent> {
+        let events = collect(self.engine.submit(req).expect("submit"));
+        wait_idle(&self.engine);
+        events
+    }
+
+    /// The prompt the last generation started from, as the mock saw it.
+    fn last_generation_input(&self) -> Vec<u32> {
+        self.stats.lock().unwrap().generation_inputs.last().cloned().expect("a generation")
+    }
+
+    fn stale_uses(&self) -> usize {
+        self.stats.lock().unwrap().stale_uses
+    }
+}
+
+/// Waits until the engine thread is idle (after a cancel, nothing signals the end).
+fn wait_idle(engine: &EngineHandle) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine.status().busy || engine.status().queued > 0 {
+        assert!(Instant::now() < deadline, "engine stayed busy");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn text_of(events: &[EngineEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::Output(OutputEvent::Content(s)) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn collect(mut job: JobHandle) -> Vec<EngineEvent> {
+    let mut events = Vec::new();
+    while let Some(ev) = job.events.blocking_recv() {
+        let done = matches!(ev, EngineEvent::Finished { .. } | EngineEvent::Failed { .. });
+        events.push(ev);
+        if done {
+            job.cancel.disarm();
+            break;
+        }
+    }
+    events
+}
+
+fn content(events: &[EngineEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::Output(OutputEvent::Content(s)) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn finished(events: &[EngineEvent]) -> (FinishReason, crate::engine::Usage) {
+    match events.last() {
+        Some(EngineEvent::Finished { reason, usage }) => (*reason, usage.clone()),
+        other => panic!("expected Finished, got {other:?}"),
+    }
+}
+
+fn cached_tokens(events: &[EngineEvent]) -> usize {
+    events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::Prefilled { cached_tokens, .. } => Some(*cached_tokens),
+            _ => None,
+        })
+        .expect("Prefilled event")
+}
+
+#[test]
+fn generates_text_and_reports_usage() {
+    let r = rig(cfg(), |_| {}, |p| {
+        assert!(p.ends_with("Wie geht's?"), "{p}");
+        "Gut, danke! 😀".into()
+    });
+    let req = r.request("<s>[INST]Wie geht's?[/INST]");
+    let prompt_len = req.prompt.len();
+    let ev = r.run(req);
+    assert!(matches!(ev[0], EngineEvent::Prefilled { cached_tokens: 0, .. }));
+    assert_eq!(content(&ev), "Gut, danke! 😀");
+    let (reason, usage) = finished(&ev);
+    assert_eq!(reason, FinishReason::Stop);
+    assert_eq!(usage.prompt_tokens, prompt_len);
+    assert_eq!(usage.completion_tokens, "Gut, danke! 😀".len() + 1);
+}
+
+#[test]
+fn reasoning_and_tool_calls_flow_through() {
+    let r = rig(cfg(), |_| {}, |_| {
+        "[THINK]Ich brauche das Wetter.[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Köln\"}".into()
+    });
+    let ev = r.run(r.request("<s>[INST]Wetter?[/INST]"));
+    let reasoning: String = ev
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::Output(OutputEvent::Reasoning(s)) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasoning, "Ich brauche das Wetter.");
+    assert!(ev.iter().any(|e| matches!(e, EngineEvent::Output(OutputEvent::ToolCallStart { index: 0, name, .. }) if name == "get_weather")));
+    let args: String = ev
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::Output(OutputEvent::ToolCallArgs { delta, .. }) => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(args, "{\"city\": \"Köln\"}");
+    assert_eq!(content(&ev), "");
+    assert_eq!(finished(&ev).0, FinishReason::ToolCalls);
+}
+
+#[test]
+fn max_tokens_and_stop_sequences_end_generation() {
+    let r = rig(cfg(), |_| {}, |_| "eins zwei drei vier".into());
+    let mut req = r.request("<s>[INST]Zähle[/INST]");
+    req.max_tokens = 5;
+    let ev = r.run(req);
+    assert_eq!(content(&ev), "eins ");
+    assert_eq!(finished(&ev).0, FinishReason::Length);
+    assert_eq!(finished(&ev).1.completion_tokens, 5);
+
+    let mut req = r.request("<s>[INST]Zähle[/INST]");
+    req.stop = vec!["drei".into()];
+    let ev = r.run(req);
+    assert_eq!(content(&ev), "eins zwei ");
+    assert_eq!(finished(&ev).0, FinishReason::Stop);
+}
+
+#[test]
+fn speculative_steps_produce_the_same_text() {
+    let r = rig(cfg(), |b| b.tokens_per_step = 4, |_| "abcdefghij".into());
+    let ev = r.run(r.request("<s>[INST]x[/INST]"));
+    assert_eq!(content(&ev), "abcdefghij");
+    assert_eq!(finished(&ev).1.completion_tokens, 11);
+    // 1 sampled token, then 10 more in steps of up to 4: 1 + 3 steps.
+    assert_eq!(r.stats.lock().unwrap().decode_steps, 4);
+}
+
+#[test]
+fn next_chat_turn_reuses_the_generated_state() {
+    let r = rig(cfg(), |_| {}, |p| {
+        if p.ends_with("Noch was?") { "Ja.".into() } else { "Antwort eins".into() }
+    });
+    let first = "<s>[INST]Frage eins[/INST]";
+    let ev = r.run(r.request(first));
+    assert_eq!(content(&ev), "Antwort eins");
+    let prefilled_before = r.stats.lock().unwrap().prefilled_tokens();
+
+    // The client sends the history back, rendered by the template.
+    let second = format!("{first}Antwort eins</s>[INST]Noch was?[/INST]");
+    let req = r.request(&second);
+    let ev = r.run(req.clone());
+    assert_eq!(content(&ev), "Ja.");
+    let cached = cached_tokens(&ev);
+    let history_len = r.tok.encode(&format!("{first}Antwort eins</s>")).unwrap().len();
+    assert_eq!(cached, history_len);
+    let prefilled = r.stats.lock().unwrap().prefilled_tokens() - prefilled_before;
+    // The pending </s> is fed by the core itself, so only the new turn is prefilled.
+    assert_eq!(prefilled, req.prompt.len() - history_len);
+    // The first turn's end state was taken over, not copied: two prompt snapshots
+    // and the second turn's end state remain.
+    assert_eq!(r.engine.status().cache_entries, 3);
+}
+
+#[test]
+fn same_prompt_again_skips_prefill() {
+    let r = rig(cfg(), |_| {}, |_| "ok".into());
+    let req = r.request("<s>[INST]Wiederholen[/INST]");
+    r.run(req.clone());
+    let prefills = r.stats.lock().unwrap().prefills.len();
+    let ev = r.run(req.clone());
+    assert_eq!(cached_tokens(&ev), req.prompt.len());
+    assert_eq!(content(&ev), "ok");
+    assert_eq!(r.stats.lock().unwrap().prefills.len(), prefills);
+}
+
+#[test]
+fn long_documents_reuse_block_snapshots() {
+    let config = EngineConfig { snapshot_block: 64, ..cfg() };
+    let r = rig(config, |_| {}, |_| "a".into());
+    let doc: String = "Ein langes Dokument mit vielen Zeilen. ".repeat(8);
+    let p1 = format!("<s>[INST]{doc}Frage A?[/INST]");
+    let p2 = format!("<s>[INST]{doc}Ganz andere Frage B?[/INST]");
+    r.run(r.request(&p1));
+    let ev = r.run(r.request(&p2));
+    let shared = r
+        .request(&p1)
+        .prompt
+        .iter()
+        .zip(&r.request(&p2).prompt)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let cached = cached_tokens(&ev);
+    assert_eq!(cached, shared / 64 * 64, "shared prefix {shared}");
+    assert!(cached >= 256);
+}
+
+#[test]
+fn cache_slots_bound_live_sessions() {
+    let config = EngineConfig { prefix_cache_slots: 2, ..cfg() };
+    let r = rig(config, |_| {}, |_| "x".into());
+    for i in 0..6 {
+        r.run(r.request(&format!("<s>[INST]Frage {i}[/INST]")));
+    }
+    // Two cached states plus at most one spare session.
+    let live = r.stats.lock().unwrap().live_sessions;
+    assert!(live <= 3, "live sessions: {live}");
+    assert_eq!(r.engine.status().cache_entries, 2);
+}
+
+#[test]
+fn cancel_stops_generation_and_engine_keeps_serving() {
+    let r = rig(
+        cfg(),
+        |b| b.step_delay = Duration::from_millis(2),
+        |p| if p.contains("kurz") { "fertig".into() } else { "x".repeat(2000) },
+    );
+    let mut job = r.engine.submit(r.request("<s>[INST]lang[/INST]")).unwrap();
+    let mut seen = 0;
+    while let Some(ev) = job.events.blocking_recv() {
+        if matches!(ev, EngineEvent::Output(_)) {
+            seen += 1;
+            if seen == 5 {
+                break;
+            }
+        }
+    }
+    drop(job);
+    let req = r.request("<s>[INST]kurz[/INST]");
+    let ev = r.run(req.clone());
+    assert_eq!(content(&ev), "fertig");
+    assert!(r.stats.lock().unwrap().decode_steps < 500);
+    // The new request started from its own prompt, not from leftovers.
+    assert_eq!(r.last_generation_input(), req.prompt);
+    assert_eq!(r.stale_uses(), 0);
+}
+
+#[test]
+fn full_queue_reports_busy() {
+    let config = EngineConfig { queue_capacity: 1, ..cfg() };
+    let r = rig(config, |b| b.step_delay = Duration::from_millis(5), |_| "y".repeat(50));
+    let mut handles = Vec::new();
+    let mut busy = 0;
+    for _ in 0..5 {
+        match r.engine.submit(r.request("<s>[INST]q[/INST]")) {
+            Ok(h) => handles.push(h),
+            Err(SubmitError::Busy) => busy += 1,
+            Err(e) => panic!("unexpected {e:?}"),
+        }
+    }
+    assert!(busy >= 1);
+    for h in handles {
+        let ev = collect(h);
+        assert!(matches!(ev.last(), Some(EngineEvent::Finished { .. })));
+    }
+}
+
+#[test]
+fn fatal_errors_poison_the_engine() {
+    let r = rig(cfg(), |_| {}, |_| "z".into());
+    r.faults.lock().unwrap().decode = Some(BackendError::Fatal("HIP fault".into()));
+    let ev = r.run(r.request("<s>[INST]boom[/INST]"));
+    assert!(matches!(ev.last(), Some(EngineEvent::Failed { kind: FailureKind::Fatal, .. })));
+    assert!(matches!(r.engine.status().state, EngineState::Failed(_)));
+    assert!(matches!(r.engine.submit(r.request("<s>[INST]x[/INST]")), Err(SubmitError::Failed(_))));
+}
+
+#[test]
+fn oversized_prompts_are_rejected() {
+    let r = rig(cfg(), |b| b.max_context = 32, |_| "z".repeat(100));
+    let ev = r.run(r.request(&format!("<s>[INST]{}[/INST]", "y".repeat(40))));
+    assert!(matches!(ev.last(), Some(EngineEvent::Failed { kind: FailureKind::BadRequest, .. })));
+    // Generation stops at the context limit with finish reason "length".
+    let req = r.request("<s>[INST]ab[/INST]");
+    let prompt_len = req.prompt.len();
+    let ev = r.run(req);
+    let (reason, usage) = finished(&ev);
+    assert_eq!(reason, FinishReason::Length);
+    // The last sampled token needs no KV slot, so one more than the context fits.
+    assert_eq!(prompt_len + usage.completion_tokens, 33);
+}
+
+fn sampled(seed: u64) -> SamplingParams {
+    SamplingParams {
+        temperature: 0.8,
+        seed,
+        ..SamplingParams::greedy()
+    }
+}
+
+#[test]
+fn sampling_requests_never_reuse_consumed_randomness() {
+    let r = rig(cfg(), |_| {}, |p| {
+        if p.ends_with("Weiter?") { "Ja.".into() } else { "Eins.".into() }
+    });
+    let first = "<s>[INST]Hallo[/INST]";
+    let mut req = r.request(first);
+    req.sampling = sampled(11);
+    let prompt_len = req.prompt.len();
+    r.run(req.clone());
+
+    // "Regenerate": the same prompt reuses the prompt-end state, which never sampled.
+    req.sampling = sampled(12);
+    let ev = r.run(req);
+    assert_eq!(cached_tokens(&ev), prompt_len);
+
+    // A sampled next turn cannot start from the state after sampling ...
+    let second = format!("{first}Eins.</s>[INST]Weiter?[/INST]");
+    let mut req = r.request(&second);
+    req.sampling = sampled(13);
+    let ev = r.run(req);
+    assert_eq!(content(&ev), "Ja.");
+    assert_eq!(cached_tokens(&ev), prompt_len);
+    // Its end state consumed randomness, so it is not kept at all: a greedy next
+    // turn also starts from the prompt snapshot.
+    let second_len = r.tok.encode(&second).unwrap().len();
+    let third = format!("{second}Ja.</s>[INST]Und?[/INST]");
+    let ev = r.run(r.request(&third));
+    assert_eq!(cached_tokens(&ev), second_len);
+    // That greedy turn started from an unsampled snapshot, so its own snapshot
+    // serves a sampled regenerate.
+    let mut req = r.request(&third);
+    req.sampling = sampled(14);
+    let ev = r.run(req);
+    assert_eq!(cached_tokens(&ev), r.tok.encode(&third).unwrap().len());
+    assert_eq!(r.stats.lock().unwrap().ignored_seeds, 0);
+}
+
+#[test]
+fn draft_statistics_are_reported() {
+    let r = rig(cfg(), |b| b.tokens_per_step = 4, |_| "abcdefghij".into());
+    let ev = r.run(r.request("<s>[INST]x[/INST]"));
+    let usage = finished(&ev).1;
+    assert_eq!(usage.drafts_proposed, 9);
+    assert_eq!(usage.drafts_accepted, 9);
+}
+
+#[test]
+fn expensive_forks_raise_the_thresholds() {
+    // A fork takes 40 ms and the "GPU" prefills 50 tokens/ms, so a fork is worth
+    // about 2000 prompt tokens: snapshots need 4000 new tokens.
+    let config = EngineConfig { snapshot_block: 0, ..cfg() };
+    let r = rig(
+        config,
+        |b| {
+            b.max_context = 16_384;
+            b.session_delay = Duration::from_millis(40);
+            b.prefill_per_token = Duration::from_micros(20);
+        },
+        |_| "ok".into(),
+    );
+    let short = format!("<s>[INST]{}[/INST]", "x".repeat(600));
+    let short_len = r.tok.encode(&short).unwrap().len();
+    // Costs are unknown at first, so the first prompt gets a snapshot. The engine
+    // cannot replace the spare it used (memory is "full" once).
+    r.faults.lock().unwrap().create = Some(BackendError::OutOfMemory("full".into()));
+    let ev = r.run(r.request(&short));
+    let status = r.engine.status();
+    assert!(status.fork_ms.unwrap() >= 40.0, "{status:?}");
+    // Fork time is not prefill time.
+    let usage = finished(&ev).1;
+    assert!(usage.fork_ms >= 40.0 && usage.prefill_ms < 40.0, "{usage:?}");
+
+    // Without a spare session, a cold start would create one (as costly as a
+    // fork) and prefill on top, so even a short snapshot is worth forking.
+    let forks = r.stats.lock().unwrap().forks;
+    let ev = r.run(r.request(&short));
+    assert_eq!(cached_tokens(&ev), short_len);
+    assert_eq!(r.stats.lock().unwrap().forks, forks + 1);
+    // With the spare the idle engine made since, the 603-token snapshot is not
+    // worth a fork.
+    let other = format!("{short}Neue Frage");
+    let ev = r.run(r.request(&other));
+    assert_eq!(cached_tokens(&ev), 0);
+    assert_eq!(r.stats.lock().unwrap().forks, forks + 1);
+
+    // A generation end state costs nothing to take, however short.
+    let turn = format!("{short}ok</s>[INST]Weiter[/INST]");
+    let ev = r.run(r.request(&turn));
+    assert_eq!(cached_tokens(&ev), short_len + 3);
+
+    // A long prompt is worth a snapshot ...
+    let forks = r.stats.lock().unwrap().forks;
+    let long = format!("<s>[INST]{}[/INST]", "y".repeat(5000));
+    r.run(r.request(&long));
+    assert_eq!(r.stats.lock().unwrap().forks, forks + 1);
+    // ... and its reuse is worth a fork.
+    let ev = r.run(r.request(&long));
+    assert_eq!(cached_tokens(&ev), r.tok.encode(&long).unwrap().len());
+}
+
+#[test]
+fn spare_sessions_start_clean() {
+    let r = rig(cfg(), |_| {}, |_| "Antwort".into());
+    // A sampled end state is not cached; the session becomes the spare.
+    let mut first = r.request("<s>[INST]Erste Frage[/INST]");
+    first.sampling = sampled(5);
+    r.run(first);
+    let req = r.request("<s>[INST]Etwas ganz anderes[/INST]");
+    r.run(req.clone());
+    // Both requests ran on the session made at startup, reset each time. The
+    // second end state was saved, so the engine made a new spare after it.
+    let stats = r.stats.lock().unwrap().clone();
+    assert_eq!(stats.resets, 2, "{stats:?}");
+    assert_eq!(stats.sessions_created, 2, "{stats:?}");
+    assert_eq!(stats.generation_inputs.last(), Some(&req.prompt));
+    assert_eq!(stats.stale_uses, 0);
+}
+
+#[test]
+fn idle_engine_prepares_a_spare_session() {
+    let r = rig(cfg(), |_| {}, |_| "ok".into());
+    // Made right after loading.
+    assert_eq!(r.stats.lock().unwrap().sessions_created, 1);
+    for i in 0..3 {
+        r.run(r.request(&format!("<s>[INST]Neues Gespräch {i}[/INST]")));
+        let stats = r.stats.lock().unwrap().clone();
+        // The cold prompt ran on the prepared spare instead of a new session ...
+        assert_eq!(stats.resets, i + 1, "{stats:?}");
+        // ... and the engine prepared the next spare afterwards.
+        assert_eq!(stats.sessions_created, i + 2, "{stats:?}");
+    }
+}
+
+#[test]
+fn preparing_a_spare_never_frees_saved_states() {
+    let config = EngineConfig {
+        snapshot_block: 0,
+        snapshot_min_tokens: 1 << 20,
+        ..cfg()
+    };
+    let r = rig(config, |_| {}, |_| "ok".into());
+    r.run(r.request("<s>[INST]Eins[/INST]"));
+    // Saved: the first end state, plus the spare made after it. No more room.
+    assert_eq!(r.engine.status().cache_entries, 1);
+    r.faults.lock().unwrap().max_live_sessions = Some(2);
+    r.run(r.request("<s>[INST]Zwei[/INST]"));
+    // The second request used the spare; replacing it failed without evicting.
+    assert_eq!(r.engine.status().cache_entries, 2);
+    assert_eq!(r.stats.lock().unwrap().sessions_created, 2);
+    // A cold prompt still works: it frees the oldest saved state for itself.
+    let ev = r.run(r.request("<s>[INST]Drei[/INST]"));
+    assert_eq!(content(&ev), "ok");
+    assert_eq!(r.engine.status().cache_entries, 2);
+}
+
+#[test]
+fn cancelled_turn_keeps_its_state_for_the_next_turn() {
+    let r = rig(
+        cfg(),
+        |b| b.step_delay = Duration::from_millis(2),
+        |p| if p.ends_with("Weiter?") { "Gern.".into() } else { "Eine lange Antwort ".repeat(50) },
+    );
+    let first = "<s>[INST]Erzähl was[/INST]";
+    let mut job = r.engine.submit(r.request(first)).unwrap();
+    let mut events = Vec::new();
+    while let Some(ev) = job.events.blocking_recv() {
+        let output = matches!(ev, EngineEvent::Output(_));
+        events.push(ev);
+        if output && text_of(&events).len() >= 10 {
+            // Like "stop" in a chat UI, but keep reading what was produced.
+            job.cancel.cancel();
+        }
+    }
+    let partial = text_of(&events);
+    assert!(!events.iter().any(|e| matches!(e, EngineEvent::Finished { .. })));
+    assert!(partial.len() < 200, "{partial}");
+    wait_idle(&r.engine);
+
+    // The client keeps the partial answer: the next turn continues the saved state.
+    let history = format!("{first}{partial}");
+    let next = format!("{history}</s>[INST]Weiter?[/INST]");
+    let ev = r.run(r.request(&next));
+    assert_eq!(content(&ev), "Gern.");
+    assert_eq!(cached_tokens(&ev), r.tok.encode(&history).unwrap().len());
+    assert_eq!(r.stale_uses(), 0);
+}
+
+#[test]
+fn cancel_during_prefill_discards_the_session() {
+    let r = rig(cfg(), |b| b.prefill_per_token = Duration::from_micros(50), |_| "ok".into());
+    let prompt = format!("<s>[INST]{}[/INST]", "Lang. ".repeat(400));
+    let job = r.engine.submit(r.request(&prompt)).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    job.cancel.cancel();
+    drop(job);
+    wait_idle(&r.engine);
+    // Whatever the cancel hit, the next run starts from a consistent state.
+    let req = r.request(&prompt);
+    let ev = r.run(req.clone());
+    assert_eq!(content(&ev), "ok");
+    assert_eq!(r.last_generation_input(), req.prompt);
+    assert_eq!(r.stale_uses(), 0);
+}
+
+#[test]
+fn running_out_of_memory_frees_saved_states() {
+    // Room for two sessions only: the working one and one copy.
+    let r = rig(cfg(), |_| {}, |_| "Antwort".into());
+    r.faults.lock().unwrap().max_live_sessions = Some(2);
+    for i in 0..5 {
+        let req = r.request(&format!("<s>[INST]Frage Nummer {i}[/INST]"));
+        let ev = r.run(req.clone());
+        assert_eq!(content(&ev), "Antwort", "{ev:?}");
+        assert_eq!(r.last_generation_input(), req.prompt);
+    }
+    assert!(r.engine.status().cache_entries <= 2);
+    assert!(matches!(r.engine.status().state, EngineState::Ready));
+}
+
+#[test]
+fn failed_copies_cost_only_the_cache() {
+    let r = rig(cfg(), |_| {}, |_| "Antwort".into());
+    // A snapshot that cannot be copied is skipped.
+    r.faults.lock().unwrap().fork = Some(BackendError::OutOfMemory("full".into()));
+    let req = r.request("<s>[INST]Eins[/INST]");
+    let ev = r.run(req.clone());
+    assert_eq!(content(&ev), "Antwort");
+    assert_eq!(r.stats.lock().unwrap().forks, 0);
+    // A saved state that cannot be copied is recomputed.
+    let req = r.request("<s>[INST]Zwei[/INST]");
+    r.run(req.clone());
+    r.faults.lock().unwrap().fork = Some(BackendError::InvalidArgument("odd".into()));
+    let ev = r.run(req.clone());
+    assert_eq!(content(&ev), "Antwort");
+    assert_eq!(cached_tokens(&ev), 0);
+    assert_eq!(r.last_generation_input(), req.prompt);
+    // A fatal error while copying poisons the engine.
+    r.faults.lock().unwrap().fork = Some(BackendError::Fatal("HIP fault".into()));
+    let ev = r.run(r.request("<s>[INST]Fünf[/INST]"));
+    assert!(matches!(ev.last(), Some(EngineEvent::Failed { kind: FailureKind::Fatal, .. })), "{ev:?}");
+    assert!(matches!(r.engine.status().state, EngineState::Failed(_)));
+}
+
+#[test]
+fn no_memory_for_any_session_fails_the_request_only() {
+    // Not even the spare after loading fits.
+    let r = rig(cfg(), |b| b.faults.lock().unwrap().max_live_sessions = Some(0), |_| "Antwort".into());
+    assert!(matches!(r.engine.status().state, EngineState::Ready));
+    let ev = r.run(r.request("<s>[INST]Drei[/INST]"));
+    assert!(matches!(ev.last(), Some(EngineEvent::Failed { kind: FailureKind::Unavailable, .. })), "{ev:?}");
+    r.faults.lock().unwrap().max_live_sessions = None;
+    let ev = r.run(r.request("<s>[INST]Vier[/INST]"));
+    assert_eq!(content(&ev), "Antwort");
+}
+
+#[test]
+fn panics_mark_the_engine_failed() {
+    let r = rig(cfg(), |_| {}, |_| "z".into());
+    r.faults.lock().unwrap().panic_decode = true;
+    let ev = r.run(r.request("<s>[INST]boom[/INST]"));
+    match ev.last() {
+        Some(EngineEvent::Failed { kind: FailureKind::Fatal, message }) => {
+            assert!(message.contains("panicked"), "{message}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(matches!(r.engine.status().state, EngineState::Failed(_)));
+    assert!(!r.engine.status().busy);
+    assert!(matches!(r.engine.submit(r.request("<s>[INST]x[/INST]")), Err(SubmitError::Failed(_))));
+}
+
+#[test]
+fn load_failures_are_reported() {
+    let tok = Arc::new(toy_tokenizer());
+    let failing = EngineHandle::start(|| Err::<MockBackend, _>("no weights".into()), Arc::clone(&tok), cfg());
+    wait_loaded(&failing);
+    assert_eq!(failing.status().state, EngineState::Failed("model load failed: no weights".into()));
+    assert_eq!(failing.failure().as_deref(), Some("model load failed: no weights"));
+
+    let panicking = EngineHandle::start(|| -> Result<MockBackend, String> { panic!("boom") }, tok, cfg());
+    wait_loaded(&panicking);
+    match panicking.status().state {
+        EngineState::Failed(m) => assert!(m.contains("model load panicked: boom"), "{m}"),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn invalid_sampling_fails_before_any_work() {
+    let r = rig(cfg(), |_| {}, |_| "z".into());
+    let mut req = r.request("<s>[INST]x[/INST]");
+    req.sampling = SamplingParams {
+        repeat_penalty: 0.0,
+        ..SamplingParams::greedy()
+    };
+    let before = r.stats.lock().unwrap().clone();
+    let ev = r.run(req);
+    assert!(matches!(ev.last(), Some(EngineEvent::Failed { kind: FailureKind::BadRequest, .. })), "{ev:?}");
+    let stats = r.stats.lock().unwrap().clone();
+    assert!(stats.prefills.is_empty(), "{stats:?}");
+    assert_eq!((stats.sessions_created, stats.resets), (before.sessions_created, before.resets));
+}
+
+#[test]
+fn dangling_tool_calls_finish_as_tool_calls() {
+    let r = rig(cfg(), |_| {}, |_| "[TOOL_CALLS]lookup".into());
+    let ev = r.run(r.request("<s>[INST]Suche[/INST]"));
+    assert_eq!(finished(&ev).0, FinishReason::ToolCalls);
+    assert!(ev.iter().any(|e| matches!(e, EngineEvent::Output(OutputEvent::ToolCallArgs { delta, .. }) if delta == "{}")));
+}
+
+#[test]
+fn shutdown_cancels_refuses_and_joins() {
+    let r = rig(cfg(), |b| b.step_delay = Duration::from_millis(2), |_| "x".repeat(5000));
+    let mut running = r.engine.submit(r.request("<s>[INST]lang[/INST]")).unwrap();
+    let queued = r.engine.submit(r.request("<s>[INST]auch lang[/INST]")).unwrap();
+    // Wait until the first one produces output.
+    while let Some(ev) = running.events.blocking_recv() {
+        if matches!(ev, EngineEvent::Output(_)) {
+            break;
+        }
+    }
+    let t = Instant::now();
+    assert!(r.engine.shutdown(Duration::from_secs(5)));
+    assert!(t.elapsed() < Duration::from_secs(2));
+    // The running job just ends; the queued one is refused.
+    while let Some(ev) = running.events.blocking_recv() {
+        assert!(matches!(ev, EngineEvent::Output(_)), "{ev:?}");
+    }
+    let ev = collect(queued);
+    assert!(matches!(ev.last(), Some(EngineEvent::Failed { kind: FailureKind::Stopping, .. })), "{ev:?}");
+    // Every session is gone with the engine.
+    assert_eq!(r.stats.lock().unwrap().live_sessions, 0);
+    assert!(matches!(r.engine.submit(r.request("<s>[INST]x[/INST]")), Err(SubmitError::Stopping)));
+}

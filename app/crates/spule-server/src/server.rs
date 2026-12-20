@@ -1,0 +1,547 @@
+// Copyright 2026 spule-dev
+// SPDX-License-Identifier: Apache-2.0
+
+//! HTTP routes: OpenAI-compatible chat completions (streamed or not), the model
+//! list and a health check.
+//!
+//! A streamed response owns its job handle. When the client disconnects, the
+//! response body is dropped, the handle's guard raises the cancel flag and the
+//! engine stops within one decode step (or one prefill chunk).
+//!
+//! The API has no accounts. Unless an API key is set, anything that can reach
+//! the port can use it, so the server refuses what a browser sends on behalf of
+//! another web site (an `Origin` that is not local) and, on a loopback address,
+//! requests for other host names (DNS rebinding).
+
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::body::Bytes;
+use axum::extract::{Path, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::Stream;
+use http_body_util::LengthLimitError;
+use serde_json::{json, Map, Value};
+use tokio::sync::Semaphore;
+
+use crate::backend::SamplingParams;
+use crate::engine::{
+    EngineEvent, EngineHandle, EngineState, FailureKind, GenerationRequest, JobHandle, SubmitError,
+};
+use crate::ids::{random_id, random_u64};
+use crate::openai::{self, ApiError, MessageAssembler, ResponseMeta};
+use crate::parse::OutputEvent;
+use crate::prompt::PromptBuilder;
+
+/// Interval of SSE comment lines that keep idle streams (long prefills) open.
+const KEEP_ALIVE: Duration = Duration::from_secs(10);
+/// Prompt builds that may run at once. Rendering and tokenizing is CPU work that
+/// grows with the request, so a burst of large requests must not take every core
+/// and gigabytes of memory.
+const PROMPT_BUILDS: usize = 4;
+/// How long a request may wait for a build slot.
+const BUILD_WAIT: Duration = Duration::from_secs(10);
+/// How long reading a request body may take.
+const BODY_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub model_name: String,
+    /// Sampling for fields a request leaves out (from `generation_config.json`).
+    pub defaults: SamplingParams,
+    /// Token ids that end generation.
+    pub eos: Vec<u32>,
+    /// Template variables used when a request does not set them, e.g. a default
+    /// `reasoning_effort`.
+    pub default_kwargs: Map<String, Value>,
+    pub max_body_bytes: usize,
+    /// Bearer token every request but the health check must present.
+    pub api_key: Option<String>,
+    /// Browser origins accepted besides local ones (`*` accepts any).
+    pub allowed_origins: Vec<String>,
+    /// The server listens on a loopback address only, so requests must name a
+    /// loopback host.
+    pub loopback_only: bool,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            model_name: String::new(),
+            defaults: SamplingParams::greedy(),
+            eos: Vec::new(),
+            default_kwargs: Map::new(),
+            max_body_bytes: 8 << 20,
+            api_key: None,
+            allowed_origins: Vec::new(),
+            loopback_only: true,
+        }
+    }
+}
+
+pub struct AppState {
+    engine: EngineHandle,
+    prompts: Arc<PromptBuilder>,
+    config: ServerConfig,
+    started: u64,
+    builds: Arc<Semaphore>,
+}
+
+impl AppState {
+    pub fn new(engine: EngineHandle, prompts: PromptBuilder, config: ServerConfig) -> Arc<Self> {
+        Arc::new(Self {
+            engine,
+            prompts: Arc::new(prompts),
+            config,
+            started: unix_now(),
+            builds: Arc::new(Semaphore::new(PROMPT_BUILDS)),
+        })
+    }
+
+    pub fn engine(&self) -> &EngineHandle {
+        &self.engine
+    }
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/health", get(health))
+        .route("/v1/models", get(list_models))
+        .route("/v1/models/{*model}", get(get_model))
+        .route("/v1/chat/completions", post(chat_completions))
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(middleware::from_fn_with_state(Arc::clone(&state), guard))
+        .with_state(state)
+}
+
+async fn guard(State(app): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    match check_request(&app.config, req.uri().path(), req.headers()) {
+        Ok(()) => next.run(req).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Refuses requests a browser sent for another web site, requests for a foreign
+/// host name on a loopback-only server, and requests without the API key.
+fn check_request(config: &ServerConfig, path: &str, headers: &HeaderMap) -> Result<(), ApiError> {
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let origin = origin.to_str().unwrap_or("");
+        if !origin_allowed(origin, &config.allowed_origins) {
+            return Err(ApiError::forbidden(format!(
+                "requests from the web origin '{origin}' are not allowed (see --allow-origin)"
+            )));
+        }
+    }
+    if config.loopback_only {
+        if let Some(host) = headers.get(header::HOST) {
+            let host = host.to_str().unwrap_or("");
+            if !is_loopback_host(&host_of(host)) {
+                return Err(ApiError::forbidden(format!("this server does not serve the host '{host}'")));
+            }
+        }
+    }
+    if let Some(key) = &config.api_key {
+        let open = matches!(path, "/health" | "/v1/health");
+        let presented = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim);
+        if !open && !presented.is_some_and(|p| constant_time_eq(p.as_bytes(), key.as_bytes())) {
+            return Err(ApiError::unauthorized("missing or wrong API key"));
+        }
+    }
+    Ok(())
+}
+
+/// The host of an authority (`host[:port]`, IPv6 in brackets), lowercase.
+fn host_of(authority: &str) -> String {
+    let a = authority.trim();
+    let host = if a.starts_with('[') {
+        a.find(']').map_or(a, |end| &a[..=end])
+    } else {
+        match a.rsplit_once(':') {
+            Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
+            _ => a,
+        }
+    };
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "[::1]"
+        || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Local pages (any port) and the configured origins. `null` (sandboxed frames,
+/// local files) is refused.
+fn origin_allowed(origin: &str, allowed: &[String]) -> bool {
+    if allowed.iter().any(|a| a == "*" || a.eq_ignore_ascii_case(origin)) {
+        return true;
+    }
+    match origin.split_once("://") {
+        Some((_, authority)) => is_loopback_host(&host_of(authority)),
+        None => false,
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let mut resp = (status, Json(self.body())).into_response();
+        if let Some(secs) = self.retry_after {
+            resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(secs));
+        }
+        resp
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+async fn not_found() -> ApiError {
+    ApiError::not_found("no such endpoint")
+}
+
+async fn method_not_allowed() -> ApiError {
+    ApiError::method_not_allowed("this endpoint does not support the request method")
+}
+
+async fn health(State(app): State<Arc<AppState>>) -> Response {
+    let st = app.engine.status();
+    match st.state {
+        EngineState::Ready => Json(json!({
+            "status": "ok",
+            "model": app.config.model_name,
+            "max_context": app.engine.info().map(|i| i.max_context),
+            "busy": st.busy,
+            "queued": st.queued,
+            "completed": st.completed,
+            "cache_entries": st.cache_entries,
+            "fork_ms": st.fork_ms,
+            "prefill_tokens_per_s": st.prefill_tokens_per_s,
+        }))
+        .into_response(),
+        EngineState::Loading => {
+            (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "status": "loading" }))).into_response()
+        }
+        EngineState::Failed(message) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "status": "error", "message": message })),
+        )
+            .into_response(),
+    }
+}
+
+fn model_object(app: &AppState) -> Value {
+    let mut m = json!({
+        "id": app.config.model_name,
+        "object": "model",
+        "created": app.started,
+        "owned_by": "spule",
+    });
+    if let Some(info) = app.engine.info() {
+        m["max_model_len"] = json!(info.max_context);
+    }
+    m
+}
+
+async fn list_models(State(app): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({ "object": "list", "data": [model_object(&app)] }))
+}
+
+async fn get_model(State(app): State<Arc<AppState>>, Path(model): Path<String>) -> Response {
+    if model == app.config.model_name {
+        Json(model_object(&app)).into_response()
+    } else {
+        ApiError::model_not_found(format!("model '{model}' does not exist")).into_response()
+    }
+}
+
+fn submit_error(e: SubmitError) -> ApiError {
+    match e {
+        SubmitError::Loading => ApiError::unavailable("the model is still loading", "model_loading", 5),
+        SubmitError::Busy => ApiError::unavailable("too many queued requests", "queue_full", 1),
+        SubmitError::Stopping => {
+            ApiError::unavailable("the server is shutting down", "server_shutting_down", 5)
+        }
+        SubmitError::Failed(m) => ApiError::internal(m),
+    }
+}
+
+fn failure_error(kind: FailureKind, message: String) -> ApiError {
+    match kind {
+        FailureKind::BadRequest => ApiError::invalid(message, None),
+        FailureKind::Unavailable => ApiError::unavailable(message, "out_of_memory", 5),
+        FailureKind::Stopping => ApiError::unavailable(message, "server_shutting_down", 5),
+        FailureKind::Fatal => ApiError::internal(message),
+    }
+}
+
+async fn chat_completions(State(app): State<Arc<AppState>>, req: Request) -> Response {
+    let limit = app.config.max_body_bytes;
+    let read = tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(req.into_body(), limit)).await;
+    let body = match read {
+        Ok(Ok(body)) => body,
+        Ok(Err(e)) => {
+            let e = e.into_inner();
+            return if e.downcast_ref::<LengthLimitError>().is_some() {
+                ApiError::too_large(format!("request body exceeds {limit} bytes"))
+            } else {
+                ApiError::invalid(format!("could not read the request body: {e}"), None)
+            }
+            .into_response();
+        }
+        Err(_) => return ApiError::timeout("reading the request body took too long").into_response(),
+    };
+    match chat(app, body).await {
+        Ok(resp) => resp,
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn chat(app: Arc<AppState>, body: Bytes) -> Result<Response, ApiError> {
+    let mut req = openai::parse_chat_request(&body)?;
+    drop(body);
+    for (key, value) in &app.config.default_kwargs {
+        req.prompt
+            .kwargs
+            .entry(key.clone())
+            .or_insert_with(|| value.clone());
+    }
+    let Some(max_context) = app.engine.info().map(|i| i.max_context) else {
+        return Err(match app.engine.failure() {
+            Some(message) => ApiError::internal(message),
+            None => submit_error(SubmitError::Loading),
+        });
+    };
+    // Turn requests away before the costly part when they could not run anyway.
+    if app.engine.queue_full() {
+        return Err(submit_error(SubmitError::Busy));
+    }
+    let text = crate::prompt::text_bytes(&req.messages);
+    let fits = max_context.saturating_mul(app.prompts.tokenizer().max_token_bytes());
+    if text > fits {
+        return Err(ApiError::context_length(format!(
+            "the messages hold {text} bytes of text, more than the model's context of {max_context} tokens can take"
+        )));
+    }
+
+    // Rendering and tokenizing takes CPU time and memory in proportion to the
+    // text, so only a few builds run at once.
+    let permit = match tokio::time::timeout(BUILD_WAIT, Arc::clone(&app.builds).acquire_owned()).await {
+        Ok(Ok(permit)) => permit,
+        _ => return Err(ApiError::unavailable("too many prompts are being prepared", "server_busy", 1)),
+    };
+    let prompts = Arc::clone(&app.prompts);
+    let messages = std::mem::take(&mut req.messages);
+    let options = std::mem::take(&mut req.prompt);
+    let built = tokio::task::spawn_blocking(move || {
+        // Held until the build ends, also if the client is gone by then.
+        let _permit = permit;
+        prompts.build(&messages, &options)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("prompt builder failed: {e}")))??;
+
+    let prompt_len = built.tokens.len();
+    if prompt_len >= max_context {
+        return Err(ApiError::context_length(format!(
+            "the model's context holds {max_context} tokens, but the messages take {prompt_len}"
+        )));
+    }
+    let room = max_context - prompt_len;
+    let meta = ResponseMeta {
+        id: random_id("chatcmpl-", 24),
+        created: unix_now(),
+        model: app.config.model_name.clone(),
+    };
+    let job = app
+        .engine
+        .submit(GenerationRequest {
+            id: meta.id.clone(),
+            prompt: built.tokens,
+            max_tokens: req.max_tokens.map_or(room, |m| m.min(room)),
+            sampling: req.sampling.resolve(&app.config.defaults, random_u64()),
+            stop: req.stop,
+            eos: app.config.eos.clone(),
+        })
+        .map_err(submit_error)?;
+
+    if req.stream {
+        let stream = event_stream(job, meta, req.include_usage);
+        let mut resp = Sse::new(stream)
+            .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
+            .into_response();
+        // Reverse proxies (nginx) would otherwise buffer the token stream.
+        resp.headers_mut()
+            .insert("x-accel-buffering", HeaderValue::from_static("no"));
+        Ok(resp)
+    } else {
+        collect(job, meta).await
+    }
+}
+
+async fn collect(mut job: JobHandle, meta: ResponseMeta) -> Result<Response, ApiError> {
+    let mut message = MessageAssembler::default();
+    while let Some(ev) = job.events.recv().await {
+        match ev {
+            EngineEvent::Prefilled { .. } => {}
+            EngineEvent::Output(o) => message.push(&o),
+            EngineEvent::Finished { reason, usage } => {
+                job.cancel.disarm();
+                let body = openai::completion(&meta, message.message(), reason, &usage);
+                return Ok(Json(body).into_response());
+            }
+            EngineEvent::Failed { kind, message } => {
+                job.cancel.disarm();
+                return Err(failure_error(kind, message));
+            }
+        }
+    }
+    Err(ApiError::internal("the engine stopped before the request finished"))
+}
+
+struct StreamState {
+    job: JobHandle,
+    meta: ResponseMeta,
+    include_usage: bool,
+    out: VecDeque<Event>,
+    done: bool,
+}
+
+fn data_event(value: &Value) -> Event {
+    Event::default().data(value.to_string())
+}
+
+fn done_event() -> Event {
+    Event::default().data("[DONE]")
+}
+
+impl StreamState {
+    fn push_delta(&mut self, event: &OutputEvent) {
+        let chunk = openai::chunk(&self.meta, openai::delta(event), None);
+        self.out.push_back(data_event(&chunk));
+    }
+
+    fn finish_with_error(&mut self, error: ApiError) {
+        self.out.push_back(data_event(&error.body()));
+        self.out.push_back(done_event());
+        self.done = true;
+        self.job.cancel.disarm();
+    }
+
+    /// Turns engine events into SSE events, merging adjacent text deltas.
+    fn handle(&mut self, batch: Vec<EngineEvent>) {
+        let mut pending: Option<OutputEvent> = None;
+        for ev in batch {
+            if self.done {
+                break;
+            }
+            match ev {
+                EngineEvent::Output(o) => {
+                    if let Some(acc) = pending.as_mut() {
+                        if openai::merge_events(acc, &o) {
+                            continue;
+                        }
+                    }
+                    if let Some(prev) = pending.replace(o) {
+                        self.push_delta(&prev);
+                    }
+                }
+                other => {
+                    if let Some(prev) = pending.take() {
+                        self.push_delta(&prev);
+                    }
+                    match other {
+                        EngineEvent::Finished { reason, usage } => {
+                            let mut last = openai::chunk(&self.meta, json!({}), Some(reason));
+                            if self.include_usage {
+                                self.out.push_back(data_event(&last));
+                                let usage_chunk = openai::usage_chunk(&self.meta, &usage);
+                                self.out.push_back(data_event(&usage_chunk));
+                            } else {
+                                last["timings"] = openai::timings_json(&usage);
+                                self.out.push_back(data_event(&last));
+                            }
+                            self.out.push_back(done_event());
+                            self.done = true;
+                            self.job.cancel.disarm();
+                        }
+                        EngineEvent::Failed { kind, message } => {
+                            self.finish_with_error(failure_error(kind, message));
+                        }
+                        EngineEvent::Prefilled { .. } | EngineEvent::Output(_) => {}
+                    }
+                }
+            }
+        }
+        if let Some(prev) = pending.take() {
+            self.push_delta(&prev);
+        }
+    }
+}
+
+/// Most engine events folded into one batch, so a slow client still sees steady chunks.
+const MAX_BATCH: usize = 256;
+
+fn event_stream(
+    job: JobHandle,
+    meta: ResponseMeta,
+    include_usage: bool,
+) -> impl Stream<Item = Result<Event, Infallible>> {
+    let mut out = VecDeque::new();
+    out.push_back(data_event(&openai::role_chunk(&meta)));
+    let state = StreamState {
+        job,
+        meta,
+        include_usage,
+        out,
+        done: false,
+    };
+    futures_util::stream::unfold(state, |mut st| async move {
+        loop {
+            if let Some(ev) = st.out.pop_front() {
+                return Some((Ok(ev), st));
+            }
+            if st.done {
+                return None;
+            }
+            match st.job.events.recv().await {
+                Some(first) => {
+                    let mut batch = vec![first];
+                    while batch.len() < MAX_BATCH {
+                        match st.job.events.try_recv() {
+                            Ok(ev) => batch.push(ev),
+                            Err(_) => break,
+                        }
+                    }
+                    st.handle(batch);
+                }
+                None => st.finish_with_error(ApiError::internal(
+                    "the engine stopped before the request finished",
+                )),
+            }
+        }
+    })
+}

@@ -1,0 +1,318 @@
+// Copyright 2026 spule-dev
+// SPDX-License-Identifier: Apache-2.0
+
+//! `spule serve`: the OpenAI-compatible HTTP server.
+
+use std::future::IntoFuture;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::serve::ListenerExt;
+use axum::Router;
+use clap::Args;
+use serde_json::{Map, Value};
+use spule_ffi::EngineConfig;
+use spule_server::backend::Backend;
+use spule_server::engine::{self, log_line, EngineHandle, EngineState};
+use spule_server::modeldir::{default_model_name, load_serving_files};
+use spule_server::server::{router, AppState, ServerConfig};
+
+use crate::backend::FfiBackend;
+
+/// How long open requests may continue after Ctrl-C or SIGTERM.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+/// How long to wait at exit for the engine thread to free the GPU.
+const ENGINE_STOP: Duration = Duration::from_secs(30);
+
+#[derive(Args, Debug, Clone)]
+pub struct EngineArgs {
+    /// Model directory (EXL3 weights, tokenizer.json, chat template)
+    #[arg(long)]
+    pub model: String,
+    /// Directory with tokenizer.json, tokenizer_config.json, the chat template and
+    /// generation_config.json, if not the model directory
+    #[arg(long)]
+    pub tokenizer: Option<PathBuf>,
+    /// Context length in tokens (every session, including each saved prefix-cache
+    /// state, reserves KV cache for all of it)
+    #[arg(long, default_value_t = 32768)]
+    pub max_context: u32,
+    /// MTP draft tokens per decode step for greedy requests (0 disables MTP)
+    #[arg(long, default_value_t = 3)]
+    pub mtp_drafts: u32,
+}
+
+impl EngineArgs {
+    pub fn files_dir(&self) -> PathBuf {
+        self.tokenizer
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&self.model))
+    }
+
+    /// The model id to report: from the model directory, else the one derived
+    /// from the files directory.
+    pub fn model_name(&self, files_name: &str) -> String {
+        let model = Path::new(&self.model);
+        if !self.model.contains("://") && model.is_dir() {
+            default_model_name(model)
+        } else {
+            files_name.to_string()
+        }
+    }
+
+    pub fn engine_config(&self) -> EngineConfig {
+        let mut cfg = EngineConfig::new(&self.model);
+        cfg.max_context = self.max_context;
+        cfg.enable_mtp = self.mtp_drafts > 0;
+        cfg.mtp_drafts = self.mtp_drafts;
+        cfg
+    }
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ServeArgs {
+    #[command(flatten)]
+    pub engine: EngineArgs,
+    /// Address to listen on (anything but a loopback address exposes the API to
+    /// the network)
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+    #[arg(long, default_value_t = 8102)]
+    pub port: u16,
+    /// Model id reported by /v1/models (default: from the model directory)
+    #[arg(long)]
+    pub served_model_name: Option<String>,
+    /// Saved session states for prompt-prefix reuse (0 disables the cache)
+    #[arg(long, default_value_t = 8)]
+    pub prefix_cache_slots: usize,
+    /// Snapshot interval inside long prompts, in tokens (0 disables snapshots)
+    #[arg(long, default_value_t = 4096)]
+    pub prefix_block: usize,
+    /// Fewest new prompt tokens worth a snapshot (raised automatically to twice
+    /// the measured cost of a session fork)
+    #[arg(long, default_value_t = 128)]
+    pub prefix_min_tokens: usize,
+    /// Requests that may wait while one is generating
+    #[arg(long, default_value_t = 16)]
+    pub queue: usize,
+    /// reasoning_effort for requests that do not set one ("null" leaves it out)
+    #[arg(long)]
+    pub reasoning_effort: Option<String>,
+    /// Largest accepted request body, in MiB
+    #[arg(long, default_value_t = 8)]
+    pub max_body_mib: usize,
+    /// Bearer token required on every request but /health (default: the
+    /// SPULE_API_KEY environment variable, if set)
+    #[arg(long)]
+    pub api_key: Option<String>,
+    /// Web origin whose pages may call the API, besides local pages (repeatable;
+    /// "*" allows any)
+    #[arg(long = "allow-origin")]
+    pub allow_origins: Vec<String>,
+    /// No per-request log lines
+    #[arg(long)]
+    pub quiet: bool,
+}
+
+/// Starts the engine thread; the model loads in the background.
+pub fn start_engine(
+    args: &EngineArgs,
+    name: String,
+    tokenizer: Arc<spule_server::tokenizer::TextTokenizer>,
+    config: engine::EngineConfig,
+) -> EngineHandle {
+    let cfg = args.engine_config();
+    EngineHandle::start(
+        move || {
+            let t0 = Instant::now();
+            let backend = FfiBackend::open(&cfg, name)?;
+            let info = backend.info();
+            // This runs on the engine thread: log_line never panics on a broken stderr.
+            log_line(&format!(
+                "model ready after {:.1}s: max_context={} mtp={} (up to {} tokens per step)",
+                t0.elapsed().as_secs_f64(),
+                info.max_context,
+                info.has_mtp,
+                info.max_tokens_per_step
+            ));
+            if let Ok(raw) = backend.engine().info() {
+                log_line(&format!(
+                    "  weights {:.1} GiB, pool {:.1} GiB, kv_fp8={}",
+                    raw.weight_bytes as f64 / f64::from(1u32 << 30),
+                    raw.pool_bytes as f64 / f64::from(1u32 << 30),
+                    raw.kv_fp8
+                ));
+            }
+            Ok(backend)
+        },
+        tokenizer,
+        config,
+    )
+}
+
+fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+pub fn run(args: ServeArgs) -> Result<(), String> {
+    let files = load_serving_files(&args.engine.files_dir())?;
+    for warning in &files.warnings {
+        log_line(&format!("warning: {warning}"));
+    }
+    let name = args
+        .served_model_name
+        .clone()
+        .unwrap_or_else(|| args.engine.model_name(&files.name));
+    let engine = start_engine(
+        &args.engine,
+        name.clone(),
+        Arc::clone(&files.tokenizer),
+        engine::EngineConfig {
+            prefix_cache_slots: args.prefix_cache_slots,
+            snapshot_block: args.prefix_block,
+            snapshot_min_tokens: args.prefix_min_tokens,
+            queue_capacity: args.queue.max(1),
+            log_requests: !args.quiet,
+        },
+    );
+
+    let mut default_kwargs = Map::new();
+    if let Some(effort) = &args.reasoning_effort {
+        let value = if effort == "null" {
+            Value::Null
+        } else {
+            Value::String(effort.clone())
+        };
+        default_kwargs.insert("reasoning_effort".into(), value);
+    }
+    let api_key = args
+        .api_key
+        .clone()
+        .or_else(|| std::env::var("SPULE_API_KEY").ok())
+        .filter(|k| !k.is_empty());
+    let loopback = is_loopback(&args.host);
+    if !loopback && api_key.is_none() {
+        log_line(&format!(
+            "warning: listening on {} without an API key: anyone who can reach the port can use the model",
+            args.host
+        ));
+    }
+    let state = AppState::new(
+        engine.clone(),
+        files.prompts,
+        ServerConfig {
+            model_name: name.clone(),
+            defaults: files.defaults,
+            eos: files.eos,
+            default_kwargs,
+            max_body_bytes: args.max_body_mib.saturating_mul(1 << 20),
+            api_key,
+            allowed_origins: args.allow_origins.clone(),
+            loopback_only: loopback,
+        },
+    );
+    let app = router(state);
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("spule-http")
+        .build()
+        .map_err(|e| format!("tokio runtime: {e}"))?;
+    let result = runtime.block_on(serve(&args.host, args.port, &name, app, engine));
+    // Prompt builds still running are not waited for.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+async fn serve(host: &str, port: u16, name: &str, app: Router, engine: EngineHandle) -> Result<(), String> {
+    let listener = tokio::net::TcpListener::bind((host, port))
+        .await
+        .map_err(|e| format!("bind {host}:{port}: {e}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("local address: {e}"))?;
+    // Token chunks are small: send them at once instead of waiting for Nagle.
+    let listener = listener.tap_io(|tcp| {
+        let _ = tcp.set_nodelay(true);
+    });
+    log_line(&format!("spule serve: http://{addr}/v1 (model \"{name}\" is loading)"));
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = stop_rx.await;
+        })
+        .into_future();
+    tokio::pin!(server);
+    let outcome = tokio::select! {
+        res = &mut server => {
+            stop_engine(engine).await;
+            return res.map_err(|e| format!("server: {e}"));
+        }
+        () = shutdown_signal() => {
+            log_line("shutting down");
+            Ok(())
+        }
+        // A failed engine cannot recover: exit, so a supervisor can restart.
+        failure = engine_failure(&engine) => Err(failure),
+    };
+    let _ = stop_tx.send(());
+    // Streams that do not finish in time are dropped, which cancels their jobs.
+    let _ = tokio::time::timeout(SHUTDOWN_GRACE, &mut server).await;
+    stop_engine(engine).await;
+    outcome
+}
+
+/// Resolves with the reason once the engine has failed (also a failed load).
+async fn engine_failure(engine: &EngineHandle) -> String {
+    loop {
+        if let EngineState::Failed(message) = engine.status().state {
+            return message;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Stops the engine thread, so the GPU engine is freed before the process exits.
+/// A second Ctrl-C exits at once.
+async fn stop_engine(engine: EngineHandle) {
+    let stopping = tokio::task::spawn_blocking(move || engine.shutdown(ENGINE_STOP));
+    tokio::select! {
+        res = stopping => {
+            if !matches!(res, Ok(true)) {
+                log_line("the engine did not stop in time (a model load cannot be interrupted)");
+            }
+        }
+        _ = tokio::signal::ctrl_c() => {
+            log_line("exiting without stopping the engine");
+            std::process::exit(130);
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}

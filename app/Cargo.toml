@@ -2,6 +2,7 @@
 members = [
     "crates/spule-ffi",
     "crates/spule-cli",
+    "crates/spule-server",
 ]
 resolver = "2"
 

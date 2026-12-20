@@ -1,6 +1,10 @@
 // Copyright 2026 spule-dev
 // SPDX-License-Identifier: Apache-2.0
 
+mod backend;
+mod bench;
+mod serve;
+
 use clap::{Parser, Subcommand};
 use spule_ffi::{api_version, hip_selftest, probe_device, Engine, EngineConfig, SPULE_HIP_SELFTEST_MAGIC};
 use std::process::ExitCode;
@@ -23,20 +27,10 @@ enum Commands {
         #[arg(long)]
         hip_selftest: bool,
     },
-    /// Run engine benchmarks (M0 stub)
-    Bench {
-        #[arg(long, default_value = "stub://m0")]
-        model: String,
-    },
-    /// Start OpenAI-compatible HTTP server (planned for M5)
-    Serve {
-        #[arg(long)]
-        model: String,
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-        #[arg(long, default_value_t = 8102)]
-        port: u16,
-    },
+    /// Measure prefill, decode and prefix-cache reuse through the serving path
+    Bench(bench::BenchArgs),
+    /// Start the OpenAI-compatible HTTP server (/v1/chat/completions, /v1/models)
+    Serve(serve::ServeArgs),
 }
 
 fn format_version(v: u32) -> String {
@@ -94,28 +88,6 @@ fn run_inspect(model: Option<String>, do_selftest: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn run_bench(model: String) -> Result<(), String> {
-    let engine =
-        Engine::open(&EngineConfig::new(&model)).map_err(|e| format!("open({model}) failed: {e}"))?;
-    let info = engine.info().map_err(|e| format!("info failed: {e}"))?;
-    let mut session = engine
-        .create_session()
-        .map_err(|e| format!("create_session failed: {e}"))?;
-    session.reset().map_err(|e| format!("reset failed: {e}"))?;
-    println!(
-        "bench (M0 stub): opened \"{}\" (type={}, vocab_size={}, max_context={}) — EXL3 benchmarks arrive in M1-M3",
-        info.model_name, info.model_type, info.vocab_size, info.max_context
-    );
-    Ok(())
-}
-
-fn run_serve(model: String, host: String, port: u16) -> Result<(), String> {
-    println!(
-        "serve (M0 stub): model=\"{model}\" bind={host}:{port} — HTTP/SSE server is planned for M5"
-    );
-    Err("not implemented in M0".to_string())
-}
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match cli.command {
@@ -123,8 +95,8 @@ fn main() -> ExitCode {
             model,
             hip_selftest,
         } => run_inspect(model, hip_selftest),
-        Commands::Bench { model } => run_bench(model),
-        Commands::Serve { model, host, port } => run_serve(model, host, port),
+        Commands::Bench(args) => bench::run(args),
+        Commands::Serve(args) => serve::run(args),
     };
 
     match res {

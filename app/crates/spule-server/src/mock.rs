@@ -1,0 +1,323 @@
+// Copyright 2026 spule-dev
+// SPDX-License-Identifier: Apache-2.0
+
+//! A scripted stand-in for the GPU engine, for tests and UI development.
+//!
+//! It follows the session contract of `spule_api.h`: pending logits and pending
+//! token, forks copy everything, cancellation is checked before a step changes
+//! anything, and a prefill cancelled between chunks leaves the session unusable
+//! until it is reset. It records what each call saw, so tests can check what the
+//! prefix cache saved and that no request ever ran on a stale state, and it can
+//! inject failures (including running out of memory).
+
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::backend::{Backend, BackendError, DecodeStep, ModelInfo, SamplingParams};
+
+/// Maps the prompt (all tokens prefilled before the first decode) to the tokens
+/// the "model" will produce. Output past the script repeats the last token.
+pub type Script = Arc<dyn Fn(&[u32]) -> Vec<u32> + Send + Sync>;
+
+/// Tokens per prefill chunk. Like the core, the mock checks for cancellation
+/// between chunks.
+pub const PREFILL_CHUNK: usize = 64;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MockStats {
+    pub sessions_created: usize,
+    pub forks: usize,
+    pub resets: usize,
+    /// Token count of every completed prefill call, in order.
+    pub prefills: Vec<usize>,
+    pub decode_steps: usize,
+    pub live_sessions: isize,
+    /// The session history each generation started from (seen by its first decode).
+    pub generation_inputs: Vec<Vec<u32>>,
+    /// Sampling steps whose non-zero seed was ignored because the session's random
+    /// state was already seeded (inherited through a fork). The real engine would
+    /// then replay the earlier random stream.
+    pub ignored_seeds: usize,
+    /// Calls on a session whose prefill was interrupted and that was not reset
+    /// since. The real engine would compute garbage.
+    pub stale_uses: usize,
+}
+
+impl MockStats {
+    pub fn prefilled_tokens(&self) -> usize {
+        self.prefills.iter().sum()
+    }
+}
+
+/// Failures to inject. Every `Option` fires once.
+#[derive(Debug, Default)]
+pub struct MockFaults {
+    pub create: Option<BackendError>,
+    pub fork: Option<BackendError>,
+    pub reset: Option<BackendError>,
+    pub decode: Option<BackendError>,
+    /// The next decode panics (a bug on the engine thread).
+    pub panic_decode: bool,
+    /// Creating or forking a session fails with `OutOfMemory` while this many
+    /// sessions are alive (a full GPU).
+    pub max_live_sessions: Option<isize>,
+}
+
+#[derive(Debug)]
+pub struct MockSession {
+    history: Vec<u32>,
+    pending_token: Option<u32>,
+    pending_logits: bool,
+    plan: Vec<u32>,
+    cursor: usize,
+    rng_seeded: bool,
+    rng_seed: u64,
+    /// A prefill was cancelled midway: part of it is in the session, without logits.
+    interrupted: bool,
+    stats: Arc<Mutex<MockStats>>,
+}
+
+impl Drop for MockSession {
+    fn drop(&mut self) {
+        self.stats.lock().unwrap().live_sessions -= 1;
+    }
+}
+
+pub struct MockBackend {
+    pub script: Script,
+    pub max_context: usize,
+    /// Tokens per greedy decode step after the first (models speculative
+    /// decoding, which the engine only uses for greedy sampling).
+    pub tokens_per_step: usize,
+    pub step_delay: Duration,
+    /// Time to create or fork a session (the real engine builds HIP graphs).
+    pub session_delay: Duration,
+    /// Prefill time per token.
+    pub prefill_per_token: Duration,
+    pub faults: Arc<Mutex<MockFaults>>,
+    pub stats: Arc<Mutex<MockStats>>,
+}
+
+impl MockBackend {
+    pub fn new(script: Script) -> Self {
+        Self {
+            script,
+            max_context: 4096,
+            tokens_per_step: 1,
+            step_delay: Duration::ZERO,
+            session_delay: Duration::ZERO,
+            prefill_per_token: Duration::ZERO,
+            faults: Arc::new(Mutex::new(MockFaults::default())),
+            stats: Arc::new(Mutex::new(MockStats::default())),
+        }
+    }
+
+    /// Fails with an injected error or when the session limit is reached.
+    fn allocate(&self, injected: Option<BackendError>) -> Result<MockSession, BackendError> {
+        if let Some(err) = injected {
+            return Err(err);
+        }
+        let limit = self.faults.lock().unwrap().max_live_sessions;
+        if limit.is_some_and(|max| self.stats.lock().unwrap().live_sessions >= max) {
+            return Err(BackendError::OutOfMemory("mock: no memory for another session".into()));
+        }
+        if !self.session_delay.is_zero() {
+            std::thread::sleep(self.session_delay);
+        }
+        self.stats.lock().unwrap().live_sessions += 1;
+        Ok(MockSession {
+            history: Vec::new(),
+            pending_token: None,
+            pending_logits: false,
+            plan: Vec::new(),
+            cursor: 0,
+            rng_seeded: false,
+            rng_seed: 0,
+            interrupted: false,
+            stats: Arc::clone(&self.stats),
+        })
+    }
+
+    fn note_stale_use(&self, s: &MockSession) {
+        if s.interrupted {
+            self.stats.lock().unwrap().stale_uses += 1;
+        }
+    }
+}
+
+fn check_cancel(cancel: &AtomicU8) -> Result<(), BackendError> {
+    if cancel.load(Ordering::Relaxed) != 0 {
+        Err(BackendError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+impl Backend for MockBackend {
+    type Session = MockSession;
+
+    fn info(&self) -> ModelInfo {
+        ModelInfo {
+            name: "mock-model".into(),
+            max_context: self.max_context,
+            has_mtp: self.tokens_per_step > 1,
+            max_tokens_per_step: self.tokens_per_step.max(1),
+        }
+    }
+
+    fn create_session(&mut self) -> Result<MockSession, BackendError> {
+        let injected = self.faults.lock().unwrap().create.take();
+        let s = self.allocate(injected)?;
+        self.stats.lock().unwrap().sessions_created += 1;
+        Ok(s)
+    }
+
+    fn fork_session(&mut self, src: &MockSession) -> Result<MockSession, BackendError> {
+        let injected = self.faults.lock().unwrap().fork.take();
+        let mut s = self.allocate(injected)?;
+        self.stats.lock().unwrap().forks += 1;
+        s.history = src.history.clone();
+        s.pending_token = src.pending_token;
+        s.pending_logits = src.pending_logits;
+        s.plan = src.plan.clone();
+        s.cursor = src.cursor;
+        s.rng_seeded = src.rng_seeded;
+        s.rng_seed = src.rng_seed;
+        s.interrupted = src.interrupted;
+        Ok(s)
+    }
+
+    fn reset_session(&mut self, s: &mut MockSession) -> Result<(), BackendError> {
+        if let Some(err) = self.faults.lock().unwrap().reset.take() {
+            return Err(err);
+        }
+        self.stats.lock().unwrap().resets += 1;
+        s.history.clear();
+        s.pending_token = None;
+        s.pending_logits = false;
+        s.plan.clear();
+        s.cursor = 0;
+        s.rng_seeded = false;
+        s.rng_seed = 0;
+        s.interrupted = false;
+        Ok(())
+    }
+
+    fn prefill(&mut self, s: &mut MockSession, tokens: &[u32], cancel: &AtomicU8) -> Result<(), BackendError> {
+        check_cancel(cancel)?;
+        self.note_stale_use(s);
+        if tokens.is_empty() {
+            // A no-op, like in the core.
+            return Ok(());
+        }
+        let extra = usize::from(s.pending_token.is_some());
+        if s.history.len() + extra + tokens.len() > self.max_context {
+            return Err(BackendError::ContextFull("prefill exceeds max_context".into()));
+        }
+        if let Some(t) = s.pending_token.take() {
+            s.history.push(t);
+        }
+        s.pending_logits = false;
+        for (i, chunk) in tokens.chunks(PREFILL_CHUNK).enumerate() {
+            if i > 0 && cancel.load(Ordering::Relaxed) != 0 {
+                // The chunks so far are in the session, but there are no logits.
+                s.interrupted = true;
+                return Err(BackendError::Cancelled);
+            }
+            s.history.extend_from_slice(chunk);
+            if !self.prefill_per_token.is_zero() {
+                std::thread::sleep(self.prefill_per_token * u32::try_from(chunk.len()).unwrap_or(u32::MAX));
+            }
+        }
+        s.pending_logits = true;
+        self.stats.lock().unwrap().prefills.push(tokens.len());
+        Ok(())
+    }
+
+    fn decode(
+        &mut self,
+        s: &mut MockSession,
+        params: &SamplingParams,
+        out: &mut [u32],
+        cancel: &AtomicU8,
+    ) -> Result<DecodeStep, BackendError> {
+        check_cancel(cancel)?;
+        self.note_stale_use(s);
+        {
+            let mut faults = self.faults.lock().unwrap();
+            if std::mem::take(&mut faults.panic_decode) {
+                drop(faults);
+                panic!("mock decode panicked");
+            }
+            if let Some(err) = faults.decode.take() {
+                return Err(err);
+            }
+        }
+        if !self.step_delay.is_zero() {
+            std::thread::sleep(self.step_delay);
+            // Still before the step changes anything, like the core's check.
+            check_cancel(cancel)?;
+        }
+        self.stats.lock().unwrap().decode_steps += 1;
+        if !params.is_greedy() && params.seed != 0 {
+            // Same rule as the engine: only the first seed of a session counts.
+            if !s.rng_seeded {
+                s.rng_seeded = true;
+                s.rng_seed = params.seed;
+            } else if s.rng_seed != params.seed {
+                self.stats.lock().unwrap().ignored_seeds += 1;
+                s.rng_seed = params.seed;
+            }
+        }
+        let next = |s: &mut MockSession| -> u32 {
+            let tok = s
+                .plan
+                .get(s.cursor)
+                .or(s.plan.last())
+                .copied()
+                .unwrap_or(0);
+            s.cursor += 1;
+            tok
+        };
+        if s.pending_logits {
+            // First token after a prefill: decide what the "model" says.
+            self.stats.lock().unwrap().generation_inputs.push(s.history.clone());
+            s.plan = (self.script)(&s.history);
+            s.cursor = 0;
+            s.pending_logits = false;
+            let tok = next(s);
+            s.pending_token = Some(tok);
+            out[0] = tok;
+            return Ok(DecodeStep {
+                tokens: 1,
+                ..DecodeStep::default()
+            });
+        }
+        let Some(pending) = s.pending_token.take() else {
+            return Err(BackendError::InvalidArgument("decode called before prefill".into()));
+        };
+        if s.history.len() + 1 > self.max_context {
+            s.pending_token = Some(pending);
+            return Err(BackendError::ContextFull("decode exceeds max_context".into()));
+        }
+        s.history.push(pending);
+        let room = self.max_context - s.history.len();
+        // The core drafts only for greedy decoding without a repeat penalty.
+        let speculative = params.is_greedy() && params.repeat_penalty == 1.0;
+        let per_step = if speculative { self.tokens_per_step.max(1) } else { 1 };
+        let n = per_step.min(out.len()).min(room.max(1));
+        for slot in out.iter_mut().take(n) {
+            *slot = next(s);
+        }
+        // All but the last returned token were fed while verifying the draft.
+        s.history.extend_from_slice(&out[..n - 1]);
+        s.pending_token = Some(out[n - 1]);
+        let drafts = u32::try_from(per_step - 1).unwrap_or(0);
+        Ok(DecodeStep {
+            tokens: n,
+            drafts_proposed: drafts,
+            drafts_accepted: u32::try_from(n - 1).unwrap_or(0).min(drafts),
+        })
+    }
+}

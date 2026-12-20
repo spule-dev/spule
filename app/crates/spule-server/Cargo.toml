@@ -1,0 +1,21 @@
+[package]
+name = "spule-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenAI-compatible HTTP/SSE serving layer for the spule engine"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http-body-util = "0.1"
+minijinja = { version = "3", default-features = false, features = ["builtins", "serde", "loop_controls", "json", "unicode", "multi_template", "std_collections", "preserve_order"] }
+minijinja-contrib = { version = "3", default-features = false, features = ["pycompat"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }

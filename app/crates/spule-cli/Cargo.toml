@@ -9,5 +9,9 @@ name = "spule"
 path = "src/main.rs"
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 clap = { version = "4", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
 spule-ffi = { path = "../spule-ffi" }
+spule-server = { path = "../spule-server" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
