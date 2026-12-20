@@ -23,6 +23,7 @@
 #include "loader/expert_bank_packer.hpp"
 #include "loader/hf_config.hpp"
 #include "models/nemochonk_vision.hpp"
+#include "models/sampling_ops.hpp"
 #include "spule_api.h"
 #include "strix_trellis.h"
 
@@ -461,6 +462,15 @@ private:
                        uint32_t* out_token,
                        std::string& err);
 
+    bool verify_mtp_sampled(NemoChonkSession& session,
+                            const float* d_logits,
+                            const uint32_t* verify_tokens,
+                            uint32_t k_drafted,
+                            const SpuleSamplingParams& params,
+                            uint32_t* out_tokens,
+                            uint32_t* out_accepted,
+                            std::string& err);
+
     bool argmax_gpu(const float* d_logits, uint32_t* out_token, std::string& err);
     bool read_argmax_conf(uint32_t* out_token, float* out_prob, std::string& err);
     bool read_argmax_conf_batch(int n_rows,
@@ -669,6 +679,10 @@ private:
     float* d_logits_ = nullptr;
     kernels::ArgmaxScratch argmax_scratch_{};
     kernels::Exl3Q1sHead q1s_head_;
+    std::vector<float> host_local_logits_;
+    std::vector<float> host_gathered_logits_;
+    sampling::SamplingScratch sampling_scratch_;
+    sampling::FilteredDist sampling_dist_;
 
     // Shared engine-owned decode & MTP HIP graphs + session indirection
     SessionGraphSet trunk_graphs_[8];

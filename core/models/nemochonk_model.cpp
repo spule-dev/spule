@@ -68,20 +68,6 @@ float bf16_to_f32(uint16_t bits) noexcept {
     return f;
 }
 
-uint64_t xorshift64star(uint64_t& s) noexcept {
-    if (s == 0) s = 0x9E3779B97F4A7C15ull;
-    uint64_t x = s;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    s = x;
-    return x * 0x2545F4914F6CDD1Dull;
-}
-
-double rand_uniform01(uint64_t& s) noexcept {
-    return static_cast<double>(xorshift64star(s) >> 11) * (1.0 / 9007199254740992.0);
-}
-
 bool decode_view_to_f32(const loader::TensorView& tv, std::vector<float>& out, std::string& err) {
     size_t n = 1;
     for (int64_t d : tv.shape) {
@@ -4667,8 +4653,10 @@ bool NemoChonkEngine::sample_logits(
 
     const size_t local_v = local_vocab_;
     const size_t full_v = cfg_.vocab_size;
-    std::vector<float> local_logits(local_v);
-    if (hipMemcpyAsync(local_logits.data(), d_logits, local_v * sizeof(float),
+    if (host_local_logits_.size() < local_v) {
+        host_local_logits_.resize(local_v);
+    }
+    if (hipMemcpyAsync(host_local_logits_.data(), d_logits, local_v * sizeof(float),
                        hipMemcpyDeviceToHost, stream_) != hipSuccess ||
         hipStreamSynchronize(stream_) != hipSuccess) {
         err = "logits D2H copy failed";
@@ -4679,31 +4667,23 @@ bool NemoChonkEngine::sample_logits(
         return false;
     }
 
-    if (params.repeat_penalty != 1.0f && !session.recent_tokens.empty()) {
-        const size_t win = params.repeat_last_n
-            ? std::min<size_t>(params.repeat_last_n, session.recent_tokens.size())
-            : session.recent_tokens.size();
-        const size_t start = session.recent_tokens.size() - win;
-        std::vector<uint8_t> seen(local_v, 0);
-        for (size_t i = start; i < session.recent_tokens.size(); ++i) {
-            const uint32_t tok = session.recent_tokens[i];
-            if (tok >= vocab_offset_ && tok < vocab_offset_ + local_v) {
-                const size_t loc = tok - vocab_offset_;
-                if (!seen[loc]) {
-                    seen[loc] = 1;
-                    float& lv = local_logits[loc];
-                    lv = (lv > 0.0f) ? (lv / params.repeat_penalty) : (lv * params.repeat_penalty);
-                }
-            }
-        }
-    }
-
     if (params.temperature <= 0.0f) {
+        // Greedy with repeat_penalty != 1.0: apply only to local shard, then gather 2 ShardMax.
+        if (params.repeat_penalty != 1.0f && !session.recent_tokens.empty()) {
+            float* s0 = (tp_rank_ == 0u) ? host_local_logits_.data() : nullptr;
+            float* s1 = (tp_rank_ == 1u) ? host_local_logits_.data() : nullptr;
+            const size_t n0 = (tp_rank_ == 0u) ? local_v : static_cast<size_t>(vocab_offset_);
+            const size_t n1 = (tp_rank_ == 1u) ? local_v : 0u;
+            sampling::apply_repeat_penalty_shards(
+                s0, n0, s1, n1,
+                session.recent_tokens.data(), session.recent_tokens.size(),
+                params.repeat_last_n, params.repeat_penalty, sampling_scratch_.rp_uniq);
+        }
         uint32_t best = vocab_offset_;
         float best_v = -std::numeric_limits<float>::infinity();
         bool found_valid = false;
         for (size_t i = 0; i < local_v; ++i) {
-            const float v = local_logits[i];
+            const float v = host_local_logits_[i];
             if (std::isnan(v)) continue;
             if (!found_valid || v > best_v) {
                 best_v = v;
@@ -4735,90 +4715,191 @@ bool NemoChonkEngine::sample_logits(
         return true;
     }
 
-    std::vector<float> full_logits;
-    const std::vector<float>* logits_ptr = &local_logits;
+    float* shard0 = host_local_logits_.data();
+    size_t n0 = local_v;
+    float* shard1 = nullptr;
+    size_t n1 = 0u;
     if (tp_size_ > 1u) {
-        full_logits.resize(full_v);
-        if (comm_->all_gather_host(local_logits.data(), full_logits.data(),
+        if (host_gathered_logits_.size() < full_v) {
+            host_gathered_logits_.resize(full_v);
+        }
+        if (comm_->all_gather_host(host_local_logits_.data(), host_gathered_logits_.data(),
                                    local_v * sizeof(float)) != SPULE_OK) {
             err = "distributed stochastic sampling all_gather_host failed";
             return false;
         }
-        logits_ptr = &full_logits;
+        shard0 = host_gathered_logits_.data();
+        shard1 = host_gathered_logits_.data() + local_v;
+        n1 = full_v - local_v;
     }
 
-    uint32_t picked = 0u;
+    struct SampledBcast {
+        uint32_t tok = 0u;
+        uint32_t rng_seeded = 0u;
+        uint64_t rng_state = 0ull;
+    } bcast{};
+
     if (tp_size_ == 1u || tp_rank_ == 0u) {
-        const std::vector<float>& logits = *logits_ptr;
-        const size_t vocab = full_v;
         if (!session.rng_seeded && params.seed != 0) {
             session.rng_state = params.seed;
             session.rng_seeded = true;
         }
-
-        const float inv_t = 1.0f / params.temperature;
-        std::vector<int32_t> order(vocab);
-        std::iota(order.begin(), order.end(), 0);
-        auto cmp_logit = [&](int32_t a, int32_t b) {
-            const float va = std::isnan(logits[a]) ? -std::numeric_limits<float>::infinity() : logits[a];
-            const float vb = std::isnan(logits[b]) ? -std::numeric_limits<float>::infinity() : logits[b];
-            if (va != vb) return va > vb;
-            return a < b;
-        };
-        size_t k = vocab;
-        if (params.top_k > 0 && params.top_k < vocab) {
-            k = params.top_k;
-            std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k),
-                              order.end(), cmp_logit);
-        } else {
-            std::sort(order.begin(), order.end(), cmp_logit);
-        }
-
-        const float max_l = logits[order[0]] * inv_t;
-        if (!std::isfinite(max_l)) {
-            picked = static_cast<uint32_t>(order[0]);
-        } else {
-            std::vector<double> probs(k);
-            double sum = 0.0;
-            for (size_t i = 0; i < k; ++i) {
-                const double p = std::exp(static_cast<double>(logits[order[i]] * inv_t - max_l));
-                probs[i] = p;
-                sum += p;
-            }
-            const double p0 = (sum > 0.0) ? (probs[0] / sum) : 1.0;
-            size_t keep = 0;
-            double cum = 0.0;
-            for (size_t i = 0; i < k; ++i) {
-                const double pn = (sum > 0.0) ? (probs[i] / sum) : 0.0;
-                if (params.min_p > 0.0f && i > 0 && pn < static_cast<double>(params.min_p) * p0) {
-                    break;
-                }
-                cum += pn;
-                keep = i + 1;
-                if (params.top_p > 0.0f && params.top_p < 1.0f &&
-                    cum >= static_cast<double>(params.top_p)) {
-                    break;
-                }
-            }
-            const double r = rand_uniform01(session.rng_state) * cum;
-            double acc = 0.0;
-            picked = static_cast<uint32_t>(order[0]);
-            for (size_t i = 0; i < keep; ++i) {
-                acc += (sum > 0.0) ? (probs[i] / sum) : 0.0;
-                if (acc >= r) {
-                    picked = static_cast<uint32_t>(order[i]);
-                    break;
-                }
-            }
-        }
+        sampling::apply_repeat_penalty_shards(
+            shard0, n0, shard1, n1,
+            session.recent_tokens.data(), session.recent_tokens.size(),
+            params.repeat_last_n, params.repeat_penalty, sampling_scratch_.rp_uniq);
+        sampling::build_filtered_dist(
+            shard0, n0, shard1, n1, params, sampling_scratch_, sampling_dist_);
+        bcast.tok = sampling_dist_.sample(session.rng_state);
+        bcast.rng_seeded = session.rng_seeded ? 1u : 0u;
+        bcast.rng_state = session.rng_state;
     }
     if (tp_size_ > 1u) {
-        if (comm_->broadcast_host(&picked, sizeof(uint32_t), 0u) != SPULE_OK) {
+        if (comm_->broadcast_host(&bcast, sizeof(bcast), 0u) != SPULE_OK) {
             err = "distributed sampling broadcast_host failed";
             return false;
         }
+        session.rng_seeded = (bcast.rng_seeded != 0u);
+        session.rng_state = bcast.rng_state;
     }
-    *out_token = picked;
+    *out_token = bcast.tok;
+    return true;
+}
+
+bool NemoChonkEngine::verify_mtp_sampled(
+    NemoChonkSession& session,
+    const float* d_logits,
+    const uint32_t* verify_tokens,
+    uint32_t k_drafted,
+    const SpuleSamplingParams& params,
+    uint32_t* out_tokens,
+    uint32_t* out_accepted,
+    std::string& err) {
+    const size_t n_verify = static_cast<size_t>(k_drafted) + 1u;
+    const size_t local_v = local_vocab_;
+    const size_t local_total = n_verify * local_v;
+    if (host_local_logits_.size() < local_total) {
+        host_local_logits_.resize(local_total);
+    }
+    if (hipMemcpyAsync(host_local_logits_.data(), d_logits, local_total * sizeof(float),
+                       hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+        hipStreamSynchronize(stream_) != hipSuccess) {
+        err = "MTP sampled verify logits D2H copy failed";
+        return false;
+    }
+    if (tp_size_ > 1u && comm_->check_device_error() != SPULE_OK) {
+        err = "RDMA doorbell device error detected during MTP sampled verify";
+        return false;
+    }
+
+    if (tp_size_ > 1u) {
+        const size_t gathered_total = 2u * local_total;
+        if (host_gathered_logits_.size() < gathered_total) {
+            host_gathered_logits_.resize(gathered_total);
+        }
+        if (comm_->all_gather_host(host_local_logits_.data(), host_gathered_logits_.data(),
+                                   local_total * sizeof(float)) != SPULE_OK) {
+            err = "distributed MTP sampled verify all_gather_host failed";
+            return false;
+        }
+    }
+
+    struct VerifyBcast {
+        uint32_t accepted = 0u;
+        uint32_t rng_seeded = 0u;
+        uint64_t rng_state = 0ull;
+        uint32_t tokens[kMaxVerifyTokens] = {};
+    } bcast{};
+
+    if (tp_size_ == 1u || tp_rank_ == 0u) {
+        if (!session.rng_seeded && params.seed != 0) {
+            session.rng_state = params.seed;
+            session.rng_seeded = true;
+        }
+        const bool use_rp = (params.repeat_penalty != 1.0f);
+        std::vector<uint32_t> local_recent;
+        if (use_rp) {
+            local_recent = session.recent_tokens;
+        }
+
+        auto row_shards = [&](size_t r, float*& s0, size_t& n0, float*& s1, size_t& n1) {
+            if (tp_size_ > 1u) {
+                s0 = host_gathered_logits_.data() + r * local_v;
+                n0 = local_v;
+                s1 = host_gathered_logits_.data() + (n_verify + r) * local_v;
+                n1 = cfg_.vocab_size - local_v;
+            } else {
+                s0 = host_local_logits_.data() + r * local_v;
+                n0 = local_v;
+                s1 = nullptr;
+                n1 = 0u;
+            }
+        };
+
+        uint32_t accepted = 0u;
+        bool rejected = false;
+        for (uint32_t i = 0u; i < k_drafted; ++i) {
+            float* s0 = nullptr;
+            float* s1 = nullptr;
+            size_t n0 = 0u, n1 = 0u;
+            row_shards(i, s0, n0, s1, n1);
+            if (use_rp) {
+                sampling::apply_repeat_penalty_shards(
+                    s0, n0, s1, n1,
+                    local_recent.data(), local_recent.size(),
+                    params.repeat_last_n, params.repeat_penalty, sampling_scratch_.rp_uniq);
+            }
+            sampling::build_filtered_dist(
+                s0, n0, s1, n1, params, sampling_scratch_, sampling_dist_);
+            uint32_t tok = 0u;
+            if (sampling_dist_.accept_or_resample_draft(
+                    verify_tokens[i + 1u], session.rng_state, tok)) {
+                bcast.tokens[accepted] = tok;
+                ++accepted;
+                if (use_rp) {
+                    local_recent.push_back(tok);
+                    if (local_recent.size() > kMaxRecentTokens) {
+                        local_recent.erase(local_recent.begin());
+                    }
+                }
+            } else {
+                bcast.tokens[accepted] = tok;
+                rejected = true;
+                break;
+            }
+        }
+        if (!rejected) {
+            float* s0 = nullptr;
+            float* s1 = nullptr;
+            size_t n0 = 0u, n1 = 0u;
+            row_shards(k_drafted, s0, n0, s1, n1);
+            if (use_rp) {
+                sampling::apply_repeat_penalty_shards(
+                    s0, n0, s1, n1,
+                    local_recent.data(), local_recent.size(),
+                    params.repeat_last_n, params.repeat_penalty, sampling_scratch_.rp_uniq);
+            }
+            sampling::build_filtered_dist(
+                s0, n0, s1, n1, params, sampling_scratch_, sampling_dist_);
+            bcast.tokens[accepted] = sampling_dist_.sample(session.rng_state);
+        }
+        bcast.accepted = accepted;
+        bcast.rng_seeded = session.rng_seeded ? 1u : 0u;
+        bcast.rng_state = session.rng_state;
+    }
+
+    if (tp_size_ > 1u) {
+        if (comm_->broadcast_host(&bcast, sizeof(bcast), 0u) != SPULE_OK) {
+            err = "distributed MTP sampled verify broadcast_host failed";
+            return false;
+        }
+        session.rng_seeded = (bcast.rng_seeded != 0u);
+        session.rng_state = bcast.rng_state;
+    }
+    *out_accepted = bcast.accepted;
+    for (uint32_t i = 0u; i <= bcast.accepted; ++i) {
+        out_tokens[i] = bcast.tokens[i];
+    }
     return true;
 }
 
@@ -5574,9 +5655,10 @@ SpuleStatus NemoChonkEngine::decode_step(
         return SPULE_ERR_CONTEXT_FULL;
     }
 
+    const bool mtp_sampled = (params.temperature > 0.0f);
     const bool use_mtp =
         mtp_.present && mtp_drafts_ > 0 && max_out >= 2 &&
-        params.temperature <= 0.0f && params.repeat_penalty == 1.0f &&
+        (mtp_sampled || params.repeat_penalty == 1.0f) &&
         (session.pos + 2u <= max_context_);
 
     if (!use_mtp) {
@@ -5689,7 +5771,10 @@ SpuleStatus NemoChonkEngine::decode_step(
             return fail_hip();
         }
         uint32_t next_tok = 0;
-        if (!argmax_gpu(d_logits_, &next_tok, err)) {
+        const bool tok_ok = mtp_sampled
+            ? sample_logits(session, d_logits_, params, &next_tok, err)
+            : argmax_gpu(d_logits_, &next_tok, err);
+        if (!tok_ok) {
             return fail_hip();
         }
         const auto tv1 = std::chrono::steady_clock::now();
@@ -5722,35 +5807,46 @@ SpuleStatus NemoChonkEngine::decode_step(
         return fail_hip();
     }
 
-    uint32_t target_tok[kMaxVerifyTokens] = {};
-    for (int i = 0; i < n_verify; ++i) {
-        kernels::ArgmaxScratch sc = argmax_scratch_;
-        sc.out_id = argmax_scratch_.out_id + i;
-        sc.out_prob = argmax_scratch_.out_prob + i;
-        sc.out_max = argmax_scratch_.out_max + i;
-        sc.out_sum = argmax_scratch_.out_sum + i;
-        if (!kernels::launch_argmax_confidence(
-                d_logits_ + static_cast<size_t>(i) * local_vocab_,
-                static_cast<int>(local_vocab_), sc, stream_)) {
-            err = "launch_argmax_confidence failed";
+    uint32_t accepted = 0u;
+    uint32_t bonus = 0u;
+    if (mtp_sampled) {
+        if (!verify_mtp_sampled(session, d_logits_, verify_tokens, k_drafted, params,
+                                out_tokens, &accepted, err)) {
             return fail_hip();
         }
-    }
-    if (!read_argmax_conf_batch(n_verify, target_tok, nullptr, err)) {
-        return fail_hip();
+        for (uint32_t i = 0u; i <= accepted; ++i) {
+            push_recent(out_tokens[i]);
+        }
+        bonus = out_tokens[accepted];
+    } else {
+        uint32_t target_tok[kMaxVerifyTokens] = {};
+        for (int i = 0; i < n_verify; ++i) {
+            kernels::ArgmaxScratch sc = argmax_scratch_;
+            sc.out_id = argmax_scratch_.out_id + i;
+            sc.out_prob = argmax_scratch_.out_prob + i;
+            sc.out_max = argmax_scratch_.out_max + i;
+            sc.out_sum = argmax_scratch_.out_sum + i;
+            if (!kernels::launch_argmax_confidence(
+                    d_logits_ + static_cast<size_t>(i) * local_vocab_,
+                    static_cast<int>(local_vocab_), sc, stream_)) {
+                err = "launch_argmax_confidence failed";
+                return fail_hip();
+            }
+        }
+        if (!read_argmax_conf_batch(n_verify, target_tok, nullptr, err)) {
+            return fail_hip();
+        }
+        while (accepted < k_drafted && target_tok[accepted] == verify_tokens[accepted + 1u]) {
+            out_tokens[accepted] = verify_tokens[accepted + 1u];
+            push_recent(verify_tokens[accepted + 1u]);
+            ++accepted;
+        }
+        bonus = target_tok[accepted];
+        out_tokens[accepted] = bonus;
+        push_recent(bonus);
     }
     const auto tv1 = std::chrono::steady_clock::now();
     const double verify_ms = ms_between(td1, tv1);
-
-    uint32_t accepted = 0;
-    while (accepted < k_drafted && target_tok[accepted] == verify_tokens[accepted + 1u]) {
-        out_tokens[accepted] = verify_tokens[accepted + 1u];
-        push_recent(verify_tokens[accepted + 1u]);
-        ++accepted;
-    }
-    const uint32_t bonus = target_tok[accepted];
-    out_tokens[accepted] = bonus;
-    push_recent(bonus);
     *n_out = accepted + 1u;
 
     // Roll back trunk GDP state and hidden tail.

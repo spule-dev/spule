@@ -224,6 +224,19 @@ if(SPULE_BUILD_TESTS)
   add_test(NAME loader_synthetic COMMAND spule_test_loader_synthetic)
   set_tests_properties(loader_synthetic PROPERTIES LABELS cpu)
 
+  add_executable(spule_test_sampling_speculative tests/cpu/test_sampling_speculative.cpp)
+  target_include_directories(spule_test_sampling_speculative
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/core"
+  )
+  target_link_libraries(spule_test_sampling_speculative PRIVATE spule_core)
+  target_compile_options(spule_test_sampling_speculative PRIVATE -O3 -Wall -Wextra -Wpedantic)
+  set_target_properties(spule_test_sampling_speculative PROPERTIES
+    BUILD_RPATH "${_spule_rpath}"
+  )
+  add_test(NAME sampling_speculative COMMAND spule_test_sampling_speculative)
+  set_tests_properties(sampling_speculative PROPERTIES LABELS cpu)
+
   add_executable(spule_test_trellis_parity tests/gpu/test_trellis_parity.hip)
   target_include_directories(spule_test_trellis_parity
     PRIVATE
