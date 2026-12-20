@@ -738,7 +738,8 @@ public:
         }
         if (cfg.model_fingerprint != 0 && remote.model_fingerprint != 0 &&
             remote.model_fingerprint != cfg.model_fingerprint) {
-            err = "RDMA handshake model/runtime fingerprint mismatch between rank 0 and rank 1";
+            err = "RDMA handshake model/runtime fingerprint mismatch between rank 0 and rank 1 "
+                  "(different spule builds, model, quant, engine flags or SPULE_* settings)";
             shutdown();
             return SPULE_ERR_RDMA;
         }

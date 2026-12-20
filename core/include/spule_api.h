@@ -19,7 +19,7 @@ extern "C" {
 #endif
 
 #define SPULE_API_VERSION_MAJOR 0u
-#define SPULE_API_VERSION_MINOR 1u
+#define SPULE_API_VERSION_MINOR 2u
 #define SPULE_API_VERSION_PATCH 0u
 #define SPULE_API_VERSION \
     (((SPULE_API_VERSION_MAJOR) << 16) | ((SPULE_API_VERSION_MINOR) << 8) | (SPULE_API_VERSION_PATCH))
@@ -92,6 +92,24 @@ typedef struct SpuleEngineInfo {
     uint32_t reserved[4];
 } SpuleEngineInfo;
 
+/*
+ * SpuleSamplingParams.flags:
+ * SPULE_SAMPLING_FLAG_RESEED seeds the session's random state from `seed` (if non-zero) at the
+ * start of this decode step, even if the session sampled before (also in a fork). Without it,
+ * only the first non-zero seed a session sees counts. A caller that reuses session states
+ * across requests sets it on the first decode step of each request.
+ */
+#define SPULE_SAMPLING_FLAG_RESEED 0x1u
+#define SPULE_SAMPLING_FLAGS_ALL (SPULE_SAMPLING_FLAG_RESEED)
+
+/*
+ * SpuleSamplingParams.stop_tokens: tokens that end a generation (EOS). A decode step returns
+ * nothing after one: a speculative step stops drafting and accepting drafts there, so the stop
+ * token is the step's last token and, like every step's last token, still pending (not yet in
+ * the session's cache). Saved session states then end exactly at the stop token.
+ */
+#define SPULE_MAX_STOP_TOKENS 6u
+
 typedef struct SpuleSamplingParams {
     float temperature;
     float top_p;
@@ -100,7 +118,9 @@ typedef struct SpuleSamplingParams {
     float repeat_penalty;
     uint32_t repeat_last_n;
     uint64_t seed;
-    uint32_t reserved[4];
+    uint32_t flags;         /* SPULE_SAMPLING_FLAG_* */
+    uint32_t n_stop_tokens; /* entries used in stop_tokens, at most SPULE_MAX_STOP_TOKENS */
+    uint32_t stop_tokens[SPULE_MAX_STOP_TOKENS];
 } SpuleSamplingParams;
 
 typedef struct SpuleDecodeStats {
@@ -151,6 +171,11 @@ void spule_session_destroy(SpuleSession* session);
  * Token-level execution.
  * `cancel` is optional (may be NULL). When non-NULL, it points to a single byte
  * accessed with relaxed atomic semantics (0 = running, non-zero = cancel requested).
+ *
+ * SPULE_ERR_OUT_OF_MEMORY, SPULE_ERR_CONTEXT_FULL and SPULE_ERR_INVALID_ARG leave the
+ * session as it was: after SPULE_ERR_OUT_OF_MEMORY the caller may free memory (destroy
+ * other sessions, say) and retry the same call. After SPULE_ERR_INTERNAL, SPULE_ERR_HIP
+ * or SPULE_ERR_RDMA the session may be poisoned and must be reset or destroyed.
  */
 SpuleStatus spule_prefill(
     SpuleSession* session,

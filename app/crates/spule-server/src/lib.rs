@@ -17,6 +17,7 @@ pub mod openai;
 pub mod parse;
 pub mod prompt;
 pub mod pyjson;
+pub mod realign;
 pub mod server;
 #[cfg(test)]
 mod server_tests;

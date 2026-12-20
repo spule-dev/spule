@@ -5,17 +5,20 @@
 //!
 //! spule cannot rewind a session (the GDP layers carry a recurrent state), so a
 //! saved state is only reusable when its whole history is a prefix of the new
-//! prompt. The engine therefore saves states at points that later prompts tend to
-//! share: the end of a prompt, a block boundary inside a long prompt, and the
-//! state after a generation (which the next chat turn extends). Every entry holds
-//! a full session allocation, so the cache is a small LRU with a fixed number of
-//! slots.
+//! prompt, or becomes one when the prompt's own spelling of the history's text is
+//! replaced by the history's tokens ([`crate::realign`]: a reply that the client
+//! sent back as text). The engine therefore saves states at points that later
+//! prompts tend to share: the end of a prompt, a block boundary inside a long
+//! prompt, and the state after a generation (which the next chat turn extends).
+//! Every entry holds a full session allocation, so the cache is a small LRU with a
+//! fixed number of slots.
 //!
-//! Only states that never sampled are saved: a fork keeps the random state of its
-//! source, and the engine ignores a new seed once a session is seeded, so a
-//! sampled state would replay its random stream for the next request.
+//! States that sampled are saved like any other: the engine reseeds a session
+//! with the request's seed at the first decode step of every request, so a saved
+//! state never replays the random stream of the request that left it.
 
 use crate::backend::ImageKey;
+use crate::realign::{realign, Realigned};
 
 /// What a saved state is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +107,39 @@ impl<S> PrefixCache<S> {
                 tokens: e.tokens.len(),
                 kind: e.kind,
             })
+    }
+
+    /// A version of `prompt` that an entry longer than `min_tokens` covers once the
+    /// prompt's respelled runs are replaced by the entry's tokens (see
+    /// [`crate::realign`]); the longest such entry wins. [`Self::lookup`] on the
+    /// result then finds that entry. `images` must keep their place around it, and
+    /// the result must be shorter than `max_len` tokens.
+    pub fn realign(
+        &self,
+        prompt: &[u32],
+        images: &[ImageKey],
+        min_tokens: usize,
+        max_len: usize,
+        is_control: impl Fn(u32) -> bool,
+        decode: impl Fn(&[u32]) -> Option<String>,
+    ) -> Option<Realigned> {
+        let mut candidates: Vec<&CacheEntry<S>> =
+            self.entries.iter().filter(|e| e.tokens.len() > min_tokens).collect();
+        candidates.sort_by_key(|e| std::cmp::Reverse((e.tokens.len(), e.last_used)));
+        candidates.into_iter().find_map(|e| {
+            let r = realign(&e.tokens, prompt, &is_control, &decode)?;
+            if r.prompt.len() >= max_len {
+                return None;
+            }
+            let moved = images
+                .iter()
+                .map(|im| {
+                    let token_offset = r.map_span(im.token_offset, im.token_span)?;
+                    Some(ImageKey { token_offset, ..im.clone() })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            prefix_images_match(&e.images, &moved, e.tokens.len()).then_some(r)
+        })
     }
 
     /// Marks the entry of `hit` as just used.
@@ -284,6 +320,33 @@ mod tests {
         c.touch(hit);
         assert_eq!(c.insert(vec![8], vec![], "d", Snapshot), vec!["c"]);
         assert!(c.lookup(&[5, 6], &[]).is_none());
+    }
+
+    #[test]
+    fn realign_falls_back_to_a_shorter_entry_that_fits_the_context() {
+        // Ordinary tokens 100 "a", 101 "b", 102 "ab"; control tokens are below 10.
+        let decode = |ids: &[u32]| -> Option<String> {
+            ids.iter()
+                .map(|&t| match t {
+                    100 => Some("a"),
+                    101 => Some("b"),
+                    102 => Some("ab"),
+                    _ => None,
+                })
+                .collect()
+        };
+        let is_control = |t: u32| t < 10;
+        let mut c: PrefixCache<&str> = PrefixCache::new(4);
+        // The model wrote "ab" as "a" "b"; the prompt spells it "ab".
+        c.insert(vec![1, 100, 101, 2], vec![], "short", Generation);
+        c.insert(vec![1, 100, 101, 2, 3, 100, 101, 2], vec![], "long", Generation);
+        let prompt = [1, 102, 2, 3, 102, 2, 4];
+        let r = c.realign(&prompt, &[], 0, 10, is_control, decode).unwrap();
+        assert_eq!(r.prompt, [1, 100, 101, 2, 3, 100, 101, 2, 4]);
+        // Realigned on the longer entry, the prompt would not fit 9 tokens.
+        let r = c.realign(&prompt, &[], 0, 9, is_control, decode).unwrap();
+        assert_eq!(r.prompt, [1, 100, 101, 2, 3, 102, 2, 4]);
+        assert!(c.realign(&prompt, &[], 0, 8, is_control, decode).is_none());
     }
 
     #[test]

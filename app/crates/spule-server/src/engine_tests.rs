@@ -13,7 +13,7 @@ use crate::engine::{
 };
 use crate::mock::{MockBackend, MockFaults, MockStats, Script};
 use crate::parse::OutputEvent;
-use crate::tokenizer::test_support::toy_tokenizer;
+use crate::tokenizer::test_support::{toy_tokenizer, toy_tokenizer_with_merges};
 use crate::tokenizer::TextTokenizer;
 
 /// Engine settings for tests: snapshots for any prompt length.
@@ -378,7 +378,7 @@ fn sampled(seed: u64) -> SamplingParams {
 }
 
 #[test]
-fn sampling_requests_never_reuse_consumed_randomness() {
+fn sampled_end_states_are_reused_with_a_fresh_seed() {
     let r = rig(cfg(), |_| {}, |p| {
         if p.ends_with("Weiter?") { "Ja.".into() } else { "Eins.".into() }
     });
@@ -388,31 +388,166 @@ fn sampling_requests_never_reuse_consumed_randomness() {
     let prompt_len = req.prompt.len();
     r.run(req.clone());
 
-    // "Regenerate": the same prompt reuses the prompt-end state, which never sampled.
+    // "Regenerate": the same prompt reuses the prompt-end state.
     req.sampling = sampled(12);
     let ev = r.run(req);
     assert_eq!(cached_tokens(&ev), prompt_len);
 
-    // A sampled next turn cannot start from the state after sampling ...
+    // A sampled next turn takes over the state the first turn left after sampling ...
     let second = format!("{first}Eins.</s>[INST]Weiter?[/INST]");
     let mut req = r.request(&second);
     req.sampling = sampled(13);
-    let ev = r.run(req);
+    let prefilled_before = r.stats.lock().unwrap().prefilled_tokens();
+    let ev = r.run(req.clone());
     assert_eq!(content(&ev), "Ja.");
-    assert_eq!(cached_tokens(&ev), prompt_len);
-    // Its end state consumed randomness, so it is not kept at all: a greedy next
-    // turn also starts from the prompt snapshot.
-    let second_len = r.tok.encode(&second).unwrap().len();
+    let history_len = r.tok.encode(&format!("{first}Eins.</s>")).unwrap().len();
+    assert_eq!(cached_tokens(&ev), history_len);
+    // ... so only the new turn is prefilled (the core feeds the pending </s>).
+    let prefilled = r.stats.lock().unwrap().prefilled_tokens() - prefilled_before;
+    assert_eq!(prefilled, req.prompt.len() - history_len);
+
+    // A greedy next turn continues the sampled turn's end state as well.
+    let second_history = r.tok.encode(&format!("{second}Ja.</s>")).unwrap().len();
     let third = format!("{second}Ja.</s>[INST]Und?[/INST]");
     let ev = r.run(r.request(&third));
-    assert_eq!(cached_tokens(&ev), second_len);
-    // That greedy turn started from an unsampled snapshot, so its own snapshot
-    // serves a sampled regenerate.
-    let mut req = r.request(&third);
-    req.sampling = sampled(14);
+    assert_eq!(cached_tokens(&ev), second_history);
+
+    // Each request reseeded at its first step only, so no seed was ever ignored
+    // although the second turn continued a state that had sampled with seed 11.
+    let stats = r.stats.lock().unwrap().clone();
+    assert_eq!(stats.ignored_seeds, 0, "{stats:?}");
+    assert_eq!(stats.reseeds, 4, "{stats:?}");
+    assert!(stats.decode_steps > 4, "{stats:?}");
+}
+
+#[test]
+fn a_retried_first_step_of_a_continued_sampled_state_still_reseeds() {
+    // The reseed request is dropped only once a step succeeded: a first step that ran
+    // out of memory and was retried must still start the request's own random stream.
+    let r = rig(cfg(), |_| {}, |p| {
+        if p.ends_with("Weiter?") { "Ja.".into() } else { "Eins.".into() }
+    });
+    let first = "<s>[INST]Hallo[/INST]";
+    let mut req = r.request(first);
+    req.sampling = sampled(11);
+    r.run(req);
+    let second = format!("{first}Eins.</s>[INST]Weiter?[/INST]");
+    let mut req = r.request(&second);
+    req.sampling = sampled(13);
+    r.faults.lock().unwrap().decode = Some(BackendError::OutOfMemory("full".into()));
     let ev = r.run(req);
-    assert_eq!(cached_tokens(&ev), r.tok.encode(&third).unwrap().len());
-    assert_eq!(r.stats.lock().unwrap().ignored_seeds, 0);
+    assert_eq!(content(&ev), "Ja.", "{ev:?}");
+    assert!(r.faults.lock().unwrap().decode.is_none(), "the fault fired");
+    let history_len = r.tok.encode(&format!("{first}Eins.</s>")).unwrap().len();
+    assert_eq!(cached_tokens(&ev), history_len);
+    let stats = r.stats.lock().unwrap().clone();
+    assert_eq!(stats.ignored_seeds, 0, "{stats:?}");
+    assert_eq!(stats.reseeds, 2, "{stats:?}");
+}
+
+#[test]
+fn a_reply_sent_back_in_another_spelling_continues_the_saved_state() {
+    // The tokenizer spells "Ei" as one token, while the "model" wrote "E" "i".
+    let tok = Arc::new(toy_tokenizer_with_merges(&[("E", "i")]));
+    let eos = tok.specials().id("</s>").unwrap();
+    let mut reply = toy_tokenizer().encode("Eins.").unwrap();
+    reply.push(eos);
+    assert_ne!(tok.encode("Eins.").unwrap(), reply[..reply.len() - 1], "two spellings");
+    let generated = reply.clone();
+    let backend = MockBackend::new(Arc::new(move |_: &[u32]| reply.clone()));
+    let stats = Arc::clone(&backend.stats);
+    let faults = Arc::clone(&backend.faults);
+    let engine = EngineHandle::start(move || Ok(backend), Arc::clone(&tok), cfg());
+    wait_loaded(&engine);
+    wait_idle(&engine);
+    let r = Rig { tok, engine, stats, faults };
+
+    let first = "<s>[INST]Hallo[/INST]";
+    let mut req = r.request(first);
+    req.sampling = sampled(31);
+    let first_len = req.prompt.len();
+    r.run(req);
+
+    // The client sends "Eins." back as text, which the tokenizer spells "Ei" "n" "s" ".".
+    let second = format!("{first}Eins.</s>[INST]Weiter?[/INST]");
+    let mut req = r.request(&second);
+    req.sampling = sampled(32);
+    let canonical_len = req.prompt.len();
+    let ev = r.run(req);
+    // The saved state continues the turn: only the new message is prefilled ...
+    let history_len = first_len + generated.len();
+    assert_eq!(cached_tokens(&ev), history_len);
+    // ... and the model sees its own spelling of the reply.
+    let input = r.last_generation_input();
+    assert_eq!(input[first_len..history_len], generated[..]);
+    assert_eq!(input.len(), canonical_len + 1);
+    assert_eq!(finished(&ev).1.prompt_tokens, canonical_len + 1);
+}
+
+#[test]
+fn a_respelled_reply_between_images_continues_the_saved_state() {
+    use crate::backend::PreparedImage;
+    use crate::vision::hash_rgb_image;
+
+    // As above, the tokenizer spells "Ei" as one token while the "model" wrote "E" "i".
+    // Turn 1 has an image before the reply, turn 2 another one after it.
+    let tok = Arc::new(toy_tokenizer_with_merges(&[("E", "i")]));
+    let sp = |name: &str| tok.specials().id(name).unwrap();
+    let (bos, eos, inst, inst_end) = (sp("<s>"), sp("</s>"), sp("[INST]"), sp("[/INST]"));
+    let (img, img_end) = (sp("[IMG]"), sp("[IMG_END]"));
+    let mut reply = toy_tokenizer().encode("Eins.").unwrap();
+    reply.push(eos);
+    let generated = reply.clone();
+    let mut backend = MockBackend::new(Arc::new(move |_: &[u32]| reply.clone()));
+    backend.has_vision = true;
+    let stats = Arc::clone(&backend.stats);
+    let faults = Arc::clone(&backend.faults);
+    let engine = EngineHandle::start(move || Ok(backend), Arc::clone(&tok), cfg());
+    wait_loaded(&engine);
+    wait_idle(&engine);
+    let r = Rig { tok, engine, stats, faults };
+
+    let make_img = |val: u8, offset: usize| {
+        let rgb: Arc<[u8]> = Arc::from(vec![val; 28 * 28 * 3]);
+        let content_hash = hash_rgb_image(28, 28, &rgb);
+        PreparedImage { rgb_bytes: rgb, width: 28, height: 28, token_offset: offset, token_span: 2, content_hash }
+    };
+    let request = |id: &str, prompt: &[u32], images: Vec<PreparedImage>, seed: u64| GenerationRequest {
+        id: id.into(),
+        prompt: prompt.to_vec(),
+        images,
+        max_tokens: 10,
+        sampling: sampled(seed),
+        stop: Vec::new(),
+        eos: vec![eos],
+    };
+
+    let mut prompt1 = vec![bos, inst, img, img_end];
+    prompt1.extend(r.tok.encode("Was ist das?").unwrap());
+    prompt1.push(inst_end);
+    let img_a = make_img(10, 2);
+    r.run(request("v1", &prompt1, vec![img_a.clone()], 41));
+
+    // The client sends "Eins." back as text; the new message holds image B.
+    let mut prompt2 = prompt1.clone();
+    prompt2.extend(r.tok.encode("Eins.").unwrap());
+    prompt2.extend([eos, inst]);
+    let b_offset = prompt2.len();
+    prompt2.extend([img, img_end]);
+    prompt2.extend(r.tok.encode("Und das?").unwrap());
+    prompt2.push(inst_end);
+    let ev = r.run(request("v2", &prompt2, vec![img_a.clone(), make_img(250, b_offset)], 42));
+
+    // The saved state (with image A) continues the turn, in the model's own spelling ...
+    let history_len = prompt1.len() + generated.len();
+    assert_eq!(cached_tokens(&ev), history_len, "{ev:?}");
+    let input = r.last_generation_input();
+    assert_eq!(input[prompt1.len()..history_len], generated[..]);
+    assert_eq!(input.len(), prompt2.len() + 1);
+    // ... image B moved with the longer spelling before it, and only B was encoded anew.
+    let st = r.stats.lock().unwrap();
+    assert_eq!(st.generation_images.last().unwrap(), &vec![img_a.key(), make_img(250, b_offset + 1).key()]);
+    assert_eq!(st.multimodal_prefills, 2);
 }
 
 #[test]
@@ -420,8 +555,32 @@ fn draft_statistics_are_reported() {
     let r = rig(cfg(), |b| b.tokens_per_step = 4, |_| "abcdefghij".into());
     let ev = r.run(r.request("<s>[INST]x[/INST]"));
     let usage = finished(&ev).1;
-    assert_eq!(usage.drafts_proposed, 9);
-    assert_eq!(usage.drafts_accepted, 9);
+    // Steps "bcde" and "fghi" accept all three drafts; the last step drafts "j" and
+    // </s>, which ends it unaccepted.
+    assert_eq!(usage.drafts_proposed, 8);
+    assert_eq!(usage.drafts_accepted, 7);
+}
+
+#[test]
+fn speculative_steps_end_at_the_stop_token() {
+    // Several tokens per step: if the step that drafts </s> also fed the tokens after
+    // it, the end state would no longer be a prefix of the next turn.
+    let r = rig(cfg(), |b| b.tokens_per_step = 4, |p| {
+        if p.ends_with("Weiter?") { "Ja.".into() } else { "Eins.".into() }
+    });
+    let first = "<s>[INST]Hallo[/INST]";
+    let mut req = r.request(first);
+    req.sampling = sampled(21);
+    let ev = r.run(req);
+    assert_eq!(content(&ev), "Eins.");
+
+    let second = format!("{first}Eins.</s>[INST]Weiter?[/INST]");
+    let mut req = r.request(&second);
+    req.sampling = sampled(22);
+    let ev = r.run(req);
+    assert_eq!(content(&ev), "Ja.");
+    let history_len = r.tok.encode(&format!("{first}Eins.</s>")).unwrap().len();
+    assert_eq!(cached_tokens(&ev), history_len);
 }
 
 #[test]
@@ -480,18 +639,21 @@ fn expensive_forks_raise_the_thresholds() {
 
 #[test]
 fn spare_sessions_start_clean() {
-    let r = rig(cfg(), |_| {}, |_| "Antwort".into());
-    // A sampled end state is not cached; the session becomes the spare.
+    // Without a cache, every end state becomes the spare.
+    let config = EngineConfig {
+        prefix_cache_slots: 0,
+        ..cfg()
+    };
+    let r = rig(config, |_| {}, |_| "Antwort".into());
     let mut first = r.request("<s>[INST]Erste Frage[/INST]");
     first.sampling = sampled(5);
     r.run(first);
     let req = r.request("<s>[INST]Etwas ganz anderes[/INST]");
     r.run(req.clone());
-    // Both requests ran on the session made at startup, reset each time. The
-    // second end state was saved, so the engine made a new spare after it.
+    // Both requests ran on the session made at startup, reset each time.
     let stats = r.stats.lock().unwrap().clone();
     assert_eq!(stats.resets, 2, "{stats:?}");
-    assert_eq!(stats.sessions_created, 2, "{stats:?}");
+    assert_eq!(stats.sessions_created, 1, "{stats:?}");
     assert_eq!(stats.generation_inputs.last(), Some(&req.prompt));
     assert_eq!(stats.stale_uses, 0);
 }
@@ -594,6 +756,27 @@ fn running_out_of_memory_frees_saved_states() {
         assert_eq!(r.last_generation_input(), req.prompt);
     }
     assert!(r.engine.status().cache_entries <= 2);
+    assert!(matches!(r.engine.status().state, EngineState::Ready));
+}
+
+#[test]
+fn a_step_out_of_memory_frees_a_saved_state_and_retries() {
+    // The engine grows a session's KV cache before a prefill or a decode step changes
+    // anything; when that runs out of memory, a saved state goes and the step is retried.
+    let r = rig(cfg(), |_| {}, |_| "Antwort".into());
+    let ev = r.run(r.request("<s>[INST]Eins[/INST]"));
+    assert_eq!(content(&ev), "Antwort");
+    r.faults.lock().unwrap().prefill = Some(BackendError::OutOfMemory("full".into()));
+    let req = r.request("<s>[INST]Zwei[/INST]");
+    let ev = r.run(req.clone());
+    assert_eq!(content(&ev), "Antwort", "{ev:?}");
+    assert_eq!(r.last_generation_input(), req.prompt);
+    r.faults.lock().unwrap().decode = Some(BackendError::OutOfMemory("full".into()));
+    let req = r.request("<s>[INST]Drei[/INST]");
+    let ev = r.run(req.clone());
+    assert_eq!(content(&ev), "Antwort", "{ev:?}");
+    assert_eq!(r.last_generation_input(), req.prompt);
+    assert!(r.faults.lock().unwrap().prefill.is_none() && r.faults.lock().unwrap().decode.is_none());
     assert!(matches!(r.engine.status().state, EngineState::Ready));
 }
 

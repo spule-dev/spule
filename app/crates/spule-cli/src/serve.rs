@@ -13,7 +13,7 @@ use axum::serve::ListenerExt;
 use axum::Router;
 use clap::Args;
 use serde_json::{Map, Value};
-use spule_ffi::EngineConfig;
+use spule_ffi::{EngineConfig, SPULE_MAX_STOP_TOKENS};
 use spule_server::backend::Backend;
 use spule_server::engine::{self, log_line, EngineHandle, EngineState};
 use spule_server::modeldir::{default_model_name, load_serving_files_with_model_dir};
@@ -260,6 +260,14 @@ pub fn run(args: ServeArgs) -> Result<(), String> {
     let files = load_serving_files_with_model_dir(&files_dir, &model_dir)?;
     for warning in &files.warnings {
         log_line(&format!("warning: {warning}"));
+    }
+    if files.eos.len() > SPULE_MAX_STOP_TOKENS {
+        // The server still stops on every one; the core just runs a speculative step past
+        // the extra ones, and the state it leaves then no longer matches the next prompt.
+        log_line(&format!(
+            "warning: the model has {} stop tokens, but the core checks only the first {SPULE_MAX_STOP_TOKENS} inside a step",
+            files.eos.len()
+        ));
     }
     let name = args
         .served_model_name

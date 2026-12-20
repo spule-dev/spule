@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -12,6 +13,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace spule::dist {
@@ -45,7 +47,13 @@ enum class ControlOp : uint32_t {
     DecodeStep = 6u,
     Close = 7u,
     PrefillMultimodal = 8u,
+    ReserveSession = 9u,  // grow a session's KV caches to arg0 rows before a compute op
 };
+
+// Bump with every change to the control wire format (an opcode, a header or payload
+// layout): it is part of the TP fingerprint, so ranks that speak different formats
+// refuse each other at the handshake instead of failing on the first request that differs.
+constexpr uint32_t kControlWireVersion = 2u;
 
 constexpr size_t kMaxTpImages = 64u;
 constexpr uint64_t kMaxTpMultimodalBytes = 256ull * 1024ull * 1024ull;
@@ -143,6 +151,9 @@ uint64_t compute_tp_model_fingerprint(
     const SpuleEngineConfig& cfg,
     const loader::HfModelConfig& mcfg) noexcept {
     uint64_t h = 0xCBF29CE484222325ull;
+    // Builds that differ in the C ABI (whose structs cross the wire) or the control format.
+    fnv1a_val(h, static_cast<uint32_t>(SPULE_API_VERSION));
+    fnv1a_val(h, kControlWireVersion);
     fnv1a_str(h, mcfg.model_type);
     fnv1a_str(h, mcfg.hybrid_layer_pattern);
     fnv1a_val(h, mcfg.vocab_size);
@@ -216,6 +227,7 @@ uint64_t compute_tp_model_fingerprint(
     mix_env_flag(h, "SPULE_RDMA_FP32", false);
     mix_env_flag(h, "SPULE_RDMA_HOST_SYNC", false);
     mix_env_str(h, "SPULE_PREFILL_CHUNK");
+    mix_env_str(h, "SPULE_KV_GRANULE");
     mix_env_str(h, "SPULE_MTP_DRAFT_COST");
     mix_env_str(h, "SPULE_MTP_VERIFY_SLOPE");
     mix_env_str(h, "SPULE_MTP_VERIFY_BASE");
@@ -335,6 +347,23 @@ SpuleStatus TpControlLeader::reset_session(uint64_t sid, std::string& err) {
     if (!send_all_ctrl(fd_, &hdr, sizeof(hdr))) {
         mark_broken();
         err = "failed to send ResetSession to TP worker";
+        return SPULE_ERR_RDMA;
+    }
+    return recv_reply(err);
+}
+
+SpuleStatus TpControlLeader::reserve_session(uint64_t sid, uint32_t rows, std::string& err) {
+    if (is_broken()) {
+        err = "TP control channel is broken";
+        return SPULE_ERR_RDMA;
+    }
+    ControlMsgHeader hdr{};
+    hdr.op = static_cast<uint32_t>(ControlOp::ReserveSession);
+    hdr.sid = sid;
+    hdr.arg0 = rows;
+    if (!send_all_ctrl(fd_, &hdr, sizeof(hdr))) {
+        mark_broken();
+        err = "failed to send ReserveSession to TP worker";
         return SPULE_ERR_RDMA;
     }
     return recv_reply(err);
@@ -620,11 +649,20 @@ SpuleStatus run_tp_worker_loop(
                 }
                 break;
             }
+            case ControlOp::ReserveSession: {
+                auto it = sessions.find(hdr.sid);
+                if (it == sessions.end() || !it->second || hdr.arg0 > UINT32_MAX) {
+                    st = SPULE_ERR_INVALID_ARG;
+                    op_err = "invalid session id or row count in ReserveSession";
+                } else {
+                    st = engine.reserve_kv(*it->second, static_cast<uint32_t>(hdr.arg0), op_err);
+                }
+                break;
+            }
             case ControlOp::DestroySession: {
                 auto it = sessions.find(hdr.sid);
                 if (it != sessions.end()) {
-                    engine.on_session_destroy(it->second.get());
-                    engine.sync_stream();
+                    engine.release_session(std::move(it->second));
                     sessions.erase(it);
                 }
                 st = SPULE_OK;

@@ -15,6 +15,7 @@
 //! costs that state, not the request.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::io::Write;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -27,12 +28,17 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use crate::backend::{
     Backend, BackendError, DecodeStep, ImageKey, ModelInfo, PreparedImage, SamplingParams,
+    StepOptions,
 };
 use crate::cache::{snapshot_point_safe, CacheHit, EntryKind, PrefixCache};
 use crate::parse::{MarkerIds, OutputEvent, OutputParser};
 use crate::stop::StopMatcher;
 use crate::template::strftime_utc;
 use crate::tokenizer::TextTokenizer;
+
+/// Tokens a request may decode while looking for a respelled saved state (a few tens of
+/// milliseconds; a long reply that was respelled needs a small part of it).
+const REALIGN_DECODE_BUDGET: usize = 1 << 18;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
@@ -71,8 +77,9 @@ pub struct GenerationRequest {
     pub images: Vec<PreparedImage>,
     /// Most completion tokens to return (already clamped to the context).
     pub max_tokens: usize,
-    /// With `temperature > 0`, `seed` must be non-zero (the engine thread only
-    /// reuses saved states that never sampled, so the seed always takes effect).
+    /// With `temperature > 0`, `seed` must be non-zero: the first decode step of
+    /// every request reseeds the session with it, and 0 would keep the random state
+    /// of the saved state the request continues.
     pub sampling: SamplingParams,
     pub stop: Vec<String>,
     /// Token ids that end generation (end of sequence).
@@ -289,6 +296,7 @@ struct Job {
     request: GenerationRequest,
     events: UnboundedSender<EngineEvent>,
     cancel: Arc<AtomicU8>,
+    submitted: Instant,
 }
 
 enum Msg {
@@ -480,6 +488,7 @@ impl EngineHandle {
             request,
             events: events_tx,
             cancel: Arc::clone(&cancel),
+            submitted: Instant::now(),
         };
         self.shared.queued.fetch_add(1, Ordering::Relaxed);
         match self.tx.try_send(Msg::Run(job)) {
@@ -538,9 +547,16 @@ struct Worker<B: Backend> {
 struct Trace {
     /// How the prefix cache was used: "take", "fork" or "none".
     reuse: &'static str,
+    /// Runs of the prompt replaced by a saved state's spelling of the same text.
+    realigned: usize,
     snapshots: u32,
     fork_ms: f64,
     prefill_ms: f64,
+    /// Time in the queue before the engine took the request.
+    queued_ms: f64,
+    /// When the engine took the request, and how long until the first token.
+    start: Option<Instant>,
+    first_token_ms: Option<f64>,
 }
 
 fn ms_since(t: Instant) -> f64 {
@@ -760,11 +776,21 @@ impl<B: Backend> Worker<B> {
             slice_imgs.push(im.shifted(start));
         }
         let t = Instant::now();
-        if slice_imgs.is_empty() {
-            self.backend.prefill(session, tokens, cancel)?;
-        } else {
-            self.backend
-                .prefill_multimodal(session, tokens, &slice_imgs, cancel)?;
+        loop {
+            let result = if slice_imgs.is_empty() {
+                self.backend.prefill(session, tokens, cancel)
+            } else {
+                self.backend.prefill_multimodal(session, tokens, &slice_imgs, cancel)
+            };
+            match result {
+                // The engine grows the session's KV cache (and allocates image buffers)
+                // before a prefill changes anything: free a saved state and try again.
+                Err(BackendError::OutOfMemory(_)) if self.free_memory() => {}
+                other => {
+                    other?;
+                    break;
+                }
+            }
         }
         self.costs.observe_prefill(tokens.len(), t.elapsed());
         trace.prefill_ms += ms_since(t);
@@ -816,10 +842,12 @@ impl<B: Backend> Worker<B> {
 
     fn run_job(&mut self, job: Job) -> Result<(), Abort> {
         let Job {
-            request: req,
+            request: mut req,
             events,
             cancel,
+            submitted,
         } = job;
+        let start = Instant::now();
         if cancel.load(Ordering::Relaxed) != 0 {
             return Err(Abort::Cancelled);
         }
@@ -870,17 +898,21 @@ impl<B: Backend> Worker<B> {
             prev_img_end = end;
         }
 
-        // Start from the longest saved state that the prompt extends. Saved states
-        // never sampled (see `keep`), so a request's seed always takes effect.
+        // Start from the longest saved state that the prompt extends. Its random
+        // state does not matter: the first decode step reseeds with the request's seed.
         let mut trace = Trace {
             reuse: "none",
+            queued_ms: ms_since(submitted),
+            start: Some(start),
             ..Trace::default()
         };
-        let image_keys: Vec<ImageKey> = req.images.iter().map(PreparedImage::key).collect();
-        let hit = self
-            .cache
-            .lookup(&req.prompt, &image_keys)
-            .filter(|h| self.worth_reusing(*h));
+        let mut image_keys: Vec<ImageKey> = req.images.iter().map(PreparedImage::key).collect();
+        let mut hit = self.cache.lookup(&req.prompt, &image_keys);
+        if self.realign(&mut req, &image_keys, hit, max_context, &mut trace) {
+            image_keys = req.images.iter().map(PreparedImage::key).collect();
+            hit = self.cache.lookup(&req.prompt, &image_keys);
+        }
+        let hit = hit.filter(|h| self.worth_reusing(*h));
         let (mut session, cached) = match hit {
             // A generation end state is superseded by this request's own end state.
             Some(hit) if hit.kind == EntryKind::Generation => {
@@ -928,13 +960,56 @@ impl<B: Backend> Worker<B> {
         }
     }
 
+    /// Rewrites the prompt where it spells a saved state's text with other tokens
+    /// (a reply the client sent back, tokenized anew), if that state then covers
+    /// more of the prompt than `hit`. Returns whether the prompt changed.
+    fn realign(
+        &self,
+        req: &mut GenerationRequest,
+        image_keys: &[ImageKey],
+        hit: Option<CacheHit>,
+        max_context: usize,
+        trace: &mut Trace,
+    ) -> bool {
+        let specials = self.tokenizer.specials();
+        // Decoding is what realigning costs, on this thread: bound it per request (runs of
+        // different text, two long documents, say, are decoded whole before they differ).
+        let budget = Cell::new(REALIGN_DECODE_BUDGET);
+        let Some(r) = self.cache.realign(
+            &req.prompt,
+            image_keys,
+            hit.map_or(0, |h| h.tokens),
+            max_context,
+            |t| specials.is_special(t),
+            |ids| {
+                budget.set(budget.get().checked_sub(ids.len())?);
+                self.tokenizer.decode(ids).ok()
+            },
+        ) else {
+            return false;
+        };
+        let Some(offsets) = req
+            .images
+            .iter()
+            .map(|im| r.map_span(im.token_offset, im.token_span))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        for (im, offset) in req.images.iter_mut().zip(offsets) {
+            im.token_offset = offset;
+        }
+        req.prompt = r.prompt;
+        trace.realigned = r.runs;
+        true
+    }
+
     /// Saves the final state of a request for the next one, or recycles it.
     fn keep(&mut self, session: B::Session, outcome: Outcome, max_context: usize) {
-        // A state that sampled would replay its random stream for the next request
-        // (forks keep it, later seeds are ignored); one at the context end is useless.
+        // Sampled states are fine to keep: the next request reseeds at its first
+        // decode step. A state at the context end is useless.
         let usable = self.cache.is_enabled()
             && !outcome.context_full
-            && !outcome.sampled
             && outcome.history.len() < max_context
             && !self.cache.covers(&outcome.history, &outcome.images);
         if !usable {
@@ -969,7 +1044,6 @@ impl<B: Backend> Worker<B> {
         let prompt = &req.prompt;
         let image_keys: Vec<ImageKey> = req.images.iter().map(PreparedImage::key).collect();
         let max_context = self.backend.info().max_context;
-        let sampling = !req.sampling.is_greedy();
 
         // A request saves up to three states (block, prompt end, generation end);
         // with fewer slots its own later saves would evict the earlier ones.
@@ -1021,17 +1095,36 @@ impl<B: Backend> Worker<B> {
         let mut parsed = Vec::new();
         let max_tokens = req.max_tokens.max(1);
         let (mut drafts_proposed, mut drafts_accepted) = (0u64, 0u64);
+        // The session may come from an earlier request that sampled (or from a fork
+        // of one): the first step starts this request's own random stream.
+        let mut reseed = true;
 
         while finish.is_none() {
             let budget = max_tokens - completion_tokens;
             let room = max_context.saturating_sub(prompt.len() + generated.len());
             let max_out = buf.len().min(budget).min(room.max(1));
-            let n = match self.backend.decode(session, &req.sampling, &mut buf[..max_out], cancel) {
+            let n = match self
+                .backend
+                .decode(
+                    session,
+                    &req.sampling,
+                    StepOptions {
+                        reseed,
+                        stop_tokens: &req.eos,
+                    },
+                    &mut buf[..max_out],
+                    cancel,
+                )
+            {
                 Ok(DecodeStep {
                     tokens,
                     drafts_proposed: p,
                     drafts_accepted: a,
                 }) => {
+                    reseed = false;
+                    if trace.first_token_ms.is_none() {
+                        trace.first_token_ms = trace.start.map(ms_since);
+                    }
                     drafts_proposed += u64::from(p);
                     drafts_accepted += u64::from(a);
                     tokens.min(max_out)
@@ -1041,6 +1134,9 @@ impl<B: Backend> Worker<B> {
                     finish = Some(FinishReason::Length);
                     break;
                 }
+                // A step grows the session's KV cache before it changes anything: free a
+                // saved state and take the step again.
+                Err(BackendError::OutOfMemory(_)) if self.free_memory() => continue,
                 // The engine checks the flag before a step changes anything, so
                 // the session holds exactly the prompt plus what was generated.
                 Err(BackendError::Cancelled) => {
@@ -1086,9 +1182,6 @@ impl<B: Backend> Worker<B> {
                 images: image_keys,
                 generated: generated.len(),
                 context_full: false,
-                // The first decode samples; one cancelled before it left the
-                // random state untouched.
-                sampled: sampling && !generated.is_empty(),
                 cancelled: true,
             });
         }
@@ -1126,7 +1219,6 @@ impl<B: Backend> Worker<B> {
             images: image_keys,
             generated: generated.len(),
             context_full,
-            sampled: sampling,
             cancelled: false,
         })
     }
@@ -1141,8 +1233,6 @@ struct Outcome {
     /// Tokens produced by decode steps (part of `history`).
     generated: usize,
     context_full: bool,
-    /// The session's random state was consumed.
-    sampled: bool,
     /// The request was cancelled during decoding.
     cancelled: bool,
 }
@@ -1223,8 +1313,19 @@ fn describe(id: &str, u: &Usage, reason: FinishReason, trace: &Trace) -> String 
         ));
     }
     line.push_str(&format!(" cache={}", trace.reuse));
+    if trace.realigned > 0 {
+        line.push_str(&format!(" realigned={}", trace.realigned));
+    }
     if trace.snapshots > 0 || u.fork_ms > 0.0 {
         line.push_str(&format!(" snapshots={} fork={:.0}ms", trace.snapshots, u.fork_ms));
+    }
+    // Server-side time to the first token (the client adds HTTP, template and tokenizer
+    // time), and any wait behind another request.
+    if let Some(ms) = trace.first_token_ms {
+        line.push_str(&format!(" ttft={ms:.0}ms"));
+    }
+    if trace.queued_ms >= 1.0 {
+        line.push_str(&format!(" queued={:.0}ms", trace.queued_ms));
     }
     line
 }

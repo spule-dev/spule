@@ -8,12 +8,19 @@ use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
 
 pub const SPULE_API_VERSION_MAJOR: u32 = 0;
-pub const SPULE_API_VERSION_MINOR: u32 = 1;
+pub const SPULE_API_VERSION_MINOR: u32 = 2;
 pub const SPULE_API_VERSION_PATCH: u32 = 0;
 pub const SPULE_API_VERSION: u32 =
     (SPULE_API_VERSION_MAJOR << 16) | (SPULE_API_VERSION_MINOR << 8) | SPULE_API_VERSION_PATCH;
 
 pub const SPULE_HIP_SELFTEST_MAGIC: u32 = 0x5350_554C;
+
+/// `SpuleSamplingParams::flags`: seed the session's random state from `seed` (if non-zero) at
+/// the start of this decode step, even if the session sampled before (also in a fork).
+pub const SPULE_SAMPLING_FLAG_RESEED: u32 = 0x1;
+
+/// Capacity of `SpuleSamplingParams::stop_tokens`.
+pub const SPULE_MAX_STOP_TOKENS: usize = 6;
 
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,7 +179,13 @@ pub struct SpuleSamplingParams {
     pub repeat_penalty: f32,
     pub repeat_last_n: u32,
     pub seed: u64,
-    pub reserved: [u32; 4],
+    /// `SPULE_SAMPLING_FLAG_*`.
+    pub flags: u32,
+    /// Entries used in `stop_tokens`.
+    pub n_stop_tokens: u32,
+    /// Tokens that end a generation: a decode step returns nothing after one and leaves it
+    /// pending, so a saved state ends exactly at the stop token.
+    pub stop_tokens: [u32; SPULE_MAX_STOP_TOKENS],
 }
 
 impl Default for SpuleSamplingParams {
@@ -338,6 +351,36 @@ pub fn api_version() -> u32 {
     unsafe { spule_api_version() }
 }
 
+fn version_string(v: u32) -> String {
+    format!("{}.{}.{}", (v >> 16) & 0xFFFF, (v >> 8) & 0xFF, v & 0xFF)
+}
+
+/// Whether a core library of ABI version `core` serves these bindings: in 0.x the versions
+/// must be equal (as `spule_open` demands), from 1.0 on the major must match and the core's
+/// minor may not be older. The error names both versions.
+pub fn check_abi_version(core: u32) -> Result<(), String> {
+    let compatible = if SPULE_API_VERSION_MAJOR == 0 {
+        core == SPULE_API_VERSION
+    } else {
+        (core >> 16) == SPULE_API_VERSION_MAJOR && ((core >> 8) & 0xFF) >= SPULE_API_VERSION_MINOR
+    };
+    if compatible {
+        Ok(())
+    } else {
+        Err(format!(
+            "the linked spule core library has ABI version {}, but this build needs {}: rebuild the core and relink",
+            version_string(core),
+            version_string(SPULE_API_VERSION)
+        ))
+    }
+}
+
+/// `check_abi_version` for the core library this binary is linked against. The core cannot
+/// catch every mismatch itself: a struct that grew is still read with its old size.
+pub fn check_core_abi() -> Result<(), String> {
+    check_abi_version(api_version())
+}
+
 pub fn probe_device() -> Result<DeviceInfo, Status> {
     let mut raw = SpuleDeviceInfo::default();
     Status::from_raw(unsafe { spule_probe_device(&mut raw) }).into_result()?;
@@ -383,7 +426,11 @@ impl Engine {
         model_c: &CString,
         peer_c: Option<&CString>,
     ) -> SpuleEngineConfig {
+        // Size and version come from these bindings, not from the library's own initializer,
+        // so that spule_open can tell when the two do not match.
         SpuleEngineConfig {
+            struct_size: std::mem::size_of::<SpuleEngineConfig>() as u32,
+            api_version: SPULE_API_VERSION,
             model_path: model_c.as_ptr(),
             max_context: cfg.max_context,
             rank: cfg.rank,
@@ -393,8 +440,9 @@ impl Engine {
             kv_fp8: u8::from(cfg.kv_fp8),
             enable_mtp: u8::from(cfg.enable_mtp),
             enable_vision: u8::from(cfg.enable_vision),
+            reserved_flags: 0,
             mtp_drafts: cfg.mtp_drafts,
-            ..SpuleEngineConfig::default()
+            reserved: [0; 4],
         }
     }
 
@@ -614,9 +662,35 @@ mod tests {
         assert_eq!(std::mem::size_of::<SpuleDeviceInfo>(), 232);
         assert_eq!(std::mem::size_of::<SpuleEngineConfig>(), 72);
         assert_eq!(std::mem::size_of::<SpuleEngineInfo>(), 256);
-        assert_eq!(std::mem::size_of::<SpuleSamplingParams>(), 48);
+        assert_eq!(std::mem::size_of::<SpuleSamplingParams>(), 64);
         assert_eq!(std::mem::size_of::<SpuleDecodeStats>(), 40);
         assert_eq!(std::mem::size_of::<SpuleImageInput>(), 24);
+    }
+
+    #[test]
+    fn abi_check_rejects_a_core_of_another_version() {
+        assert_eq!(check_abi_version(SPULE_API_VERSION), Ok(()));
+        // 0.x: another patch or minor, older or newer, is another ABI.
+        let older = (SPULE_API_VERSION_MAJOR << 16) | ((SPULE_API_VERSION_MINOR - 1) << 8);
+        for core in [SPULE_API_VERSION ^ 1, SPULE_API_VERSION + (1 << 8), older, 1 << 16] {
+            assert!(check_abi_version(core).is_err(), "{core:#x} was accepted");
+        }
+        let msg = check_abi_version(older).unwrap_err();
+        assert!(msg.contains(&version_string(older)), "{msg}");
+        assert!(msg.contains(&version_string(SPULE_API_VERSION)), "{msg}");
+        assert_eq!(check_core_abi(), Ok(()));
+    }
+
+    #[test]
+    fn raw_config_carries_the_bindings_abi() {
+        let cfg = EngineConfig::new("/models/nemo");
+        let model_c = CString::new(cfg.model_path.as_str()).unwrap();
+        let raw = Engine::build_raw_config(&cfg, &model_c, None);
+        assert_eq!(raw.api_version, SPULE_API_VERSION);
+        assert_eq!(raw.struct_size as usize, std::mem::size_of::<SpuleEngineConfig>());
+        assert_eq!(raw.reserved_flags, 0);
+        assert_eq!(raw.reserved, [0; 4]);
+        assert!(raw.rdma_peer.is_null());
     }
 
     #[test]
@@ -757,6 +831,31 @@ mod tests {
             ..SpuleSamplingParams::default()
         };
         assert_eq!(s.decode_step(&p, &mut out, None), Err(Status::InvalidArg));
+
+        // Unknown flag bits are rejected, so they stay free for later use.
+        let p = SpuleSamplingParams {
+            flags: 0x2,
+            ..SpuleSamplingParams::default()
+        };
+        assert_eq!(s.decode_step(&p, &mut out, None), Err(Status::InvalidArg));
+
+        let p = SpuleSamplingParams {
+            n_stop_tokens: SPULE_MAX_STOP_TOKENS as u32 + 1,
+            ..SpuleSamplingParams::default()
+        };
+        assert_eq!(s.decode_step(&p, &mut out, None), Err(Status::InvalidArg));
+    }
+
+    #[test]
+    fn sampling_params_layout_matches_the_c_header() {
+        // seed at 24, flags at 32, then the stop-token count and six stop tokens up to 64.
+        assert_eq!(std::mem::size_of::<SpuleSamplingParams>(), 64);
+        assert_eq!(std::mem::offset_of!(SpuleSamplingParams, seed), 24);
+        assert_eq!(std::mem::offset_of!(SpuleSamplingParams, flags), 32);
+        assert_eq!(std::mem::offset_of!(SpuleSamplingParams, n_stop_tokens), 36);
+        assert_eq!(std::mem::offset_of!(SpuleSamplingParams, stop_tokens), 40);
+        let d = SpuleSamplingParams::default();
+        assert_eq!((d.flags, d.n_stop_tokens), (0, 0));
     }
 
     #[test]

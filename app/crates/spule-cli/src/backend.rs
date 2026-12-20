@@ -5,9 +5,12 @@
 
 use std::sync::atomic::AtomicU8;
 
-use spule_ffi::{Engine, EngineConfig, ImageInput, Session, SpuleSamplingParams, Status};
+use spule_ffi::{
+    Engine, EngineConfig, ImageInput, Session, SpuleSamplingParams, Status, SPULE_MAX_STOP_TOKENS,
+    SPULE_SAMPLING_FLAG_RESEED,
+};
 use spule_server::backend::{
-    Backend, BackendError, DecodeStep, ModelInfo, PreparedImage, SamplingParams,
+    Backend, BackendError, DecodeStep, ModelInfo, PreparedImage, SamplingParams, StepOptions,
 };
 
 /// Largest number of tokens one MTP verify step returns (`kMaxVerifyTokens` in the core).
@@ -50,7 +53,10 @@ fn map_status(st: Status, what: &str) -> BackendError {
     }
 }
 
-fn raw_params(p: &SamplingParams) -> SpuleSamplingParams {
+fn raw_params(p: &SamplingParams, step: StepOptions<'_>) -> SpuleSamplingParams {
+    let mut stop_tokens = [0u32; SPULE_MAX_STOP_TOKENS];
+    let n_stop = step.stop_tokens.len().min(SPULE_MAX_STOP_TOKENS);
+    stop_tokens[..n_stop].copy_from_slice(&step.stop_tokens[..n_stop]);
     SpuleSamplingParams {
         temperature: p.temperature,
         top_p: p.top_p,
@@ -59,7 +65,9 @@ fn raw_params(p: &SamplingParams) -> SpuleSamplingParams {
         repeat_penalty: p.repeat_penalty,
         repeat_last_n: p.repeat_last_n,
         seed: p.seed,
-        reserved: [0; 4],
+        flags: if step.reseed { SPULE_SAMPLING_FLAG_RESEED } else { 0 },
+        n_stop_tokens: n_stop as u32,
+        stop_tokens,
     }
 }
 
@@ -124,11 +132,12 @@ impl Backend for FfiBackend {
         &mut self,
         session: &mut Session,
         params: &SamplingParams,
+        step: StepOptions<'_>,
         out: &mut [u32],
         cancel: &AtomicU8,
     ) -> Result<DecodeStep, BackendError> {
         let (n, stats) = session
-            .decode_step(&raw_params(params), out, Some(cancel))
+            .decode_step(&raw_params(params, step), out, Some(cancel))
             .map_err(|e| map_status(e, "decode_step"))?;
         Ok(DecodeStep {
             tokens: n as usize,

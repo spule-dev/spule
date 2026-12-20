@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use crate::backend::{
     Backend, BackendError, DecodeStep, ImageKey, ModelInfo, PreparedImage, SamplingParams,
+    StepOptions,
 };
 
 /// Maps the prompt (all tokens prefilled before the first decode) to the tokens
@@ -42,9 +43,12 @@ pub struct MockStats {
     /// Number of multimodal prefill calls that carried at least one image.
     pub multimodal_prefills: usize,
     /// Sampling steps whose non-zero seed was ignored because the session's random
-    /// state was already seeded (inherited through a fork). The real engine would
-    /// then replay the earlier random stream.
+    /// state was already seeded (by an earlier request or the fork source) and the
+    /// step did not reseed. The real engine would then replay the earlier random
+    /// stream.
     pub ignored_seeds: usize,
+    /// Decode steps that asked for a reseed (the engine sends one per request).
+    pub reseeds: usize,
     /// Calls on a session whose prefill was interrupted and that was not reset
     /// since. The real engine would compute garbage.
     pub stale_uses: usize,
@@ -62,6 +66,8 @@ pub struct MockFaults {
     pub create: Option<BackendError>,
     pub fork: Option<BackendError>,
     pub reset: Option<BackendError>,
+    /// Fires before the prefill changes anything (like a failed KV cache growth).
+    pub prefill: Option<BackendError>,
     pub decode: Option<BackendError>,
     /// The next decode panics (a bug on the engine thread).
     pub panic_decode: bool,
@@ -228,6 +234,9 @@ impl Backend for MockBackend {
         if s.history.len() + extra + tokens.len() > self.max_context {
             return Err(BackendError::ContextFull("prefill exceeds max_context".into()));
         }
+        if let Some(err) = self.faults.lock().unwrap().prefill.take() {
+            return Err(err);
+        }
         if let Some(t) = s.pending_token.take() {
             s.history.push(t);
         }
@@ -285,9 +294,11 @@ impl Backend for MockBackend {
         &mut self,
         s: &mut MockSession,
         params: &SamplingParams,
+        step: StepOptions<'_>,
         out: &mut [u32],
         cancel: &AtomicU8,
     ) -> Result<DecodeStep, BackendError> {
+        let reseed = step.reseed;
         check_cancel(cancel)?;
         self.note_stale_use(s);
         {
@@ -305,10 +316,15 @@ impl Backend for MockBackend {
             // Still before the step changes anything, like the core's check.
             check_cancel(cancel)?;
         }
-        self.stats.lock().unwrap().decode_steps += 1;
+        {
+            let mut st = self.stats.lock().unwrap();
+            st.decode_steps += 1;
+            st.reseeds += usize::from(reseed);
+        }
         if !params.is_greedy() && params.seed != 0 {
-            // Same rule as the engine: only the first seed of a session counts.
-            if !s.rng_seeded {
+            // Same rule as the engine: a reseed always takes the seed, otherwise only
+            // the first seed of a session counts.
+            if reseed || !s.rng_seeded {
                 s.rng_seeded = true;
                 s.rng_seed = params.seed;
             } else if s.rng_seed != params.seed {
@@ -353,17 +369,27 @@ impl Backend for MockBackend {
         }
         s.history.push(pending);
         let room = self.max_context - s.history.len();
-        // The core drafts only for greedy decoding without a repeat penalty.
-        let speculative = params.is_greedy() && params.repeat_penalty == 1.0;
+        // The core drafts when sampling, and for greedy decoding without a repeat penalty.
+        let speculative = !params.is_greedy() || params.repeat_penalty == 1.0;
         let per_step = if speculative { self.tokens_per_step.max(1) } else { 1 };
-        let n = per_step.min(out.len()).min(room.max(1));
-        for slot in out.iter_mut().take(n) {
+        let mut n = 0;
+        let mut stopped = false;
+        for slot in out.iter_mut().take(per_step.min(room.max(1))) {
             *slot = next(s);
+            n += 1;
+            // Like the core: a stop token ends the step and stays pending.
+            if step.stop_tokens.contains(slot) {
+                stopped = true;
+                break;
+            }
         }
         // All but the last returned token were fed while verifying the draft.
         s.history.extend_from_slice(&out[..n - 1]);
         s.pending_token = Some(out[n - 1]);
-        let drafts = u32::try_from(per_step - 1).unwrap_or(0);
+        // A stop token drafted before the last slot ends the drafting; it counts as
+        // proposed but not accepted (it is returned in the place of the bonus token).
+        let drafts = if stopped && n < per_step { n } else { per_step - 1 };
+        let drafts = u32::try_from(drafts).unwrap_or(0);
         Ok(DecodeStep {
             tokens: n,
             drafts_proposed: drafts,

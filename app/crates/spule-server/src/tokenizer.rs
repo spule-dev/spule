@@ -289,6 +289,12 @@ pub(crate) mod test_support {
     /// Builds a byte-level BPE tokenizer without merges: every byte of normal text is
     /// one token (ids from `TOY_SPECIALS.len()`), so decode(encode(x)) == x exactly.
     pub fn toy_tokenizer() -> TextTokenizer {
+        toy_tokenizer_with_merges(&[])
+    }
+
+    /// The toy vocabulary plus BPE merges of printable ASCII pairs, whose tokens get
+    /// the ids after the byte tokens (so text without the pairs encodes as before).
+    pub fn toy_tokenizer_with_merges(merges: &[(&str, &str)]) -> TextTokenizer {
         let base = TOY_SPECIALS.len() as u32;
         let alphabet = byte_level_alphabet();
         let mut vocab = serde_json::Map::new();
@@ -298,6 +304,11 @@ pub(crate) mod test_support {
         for (i, ch) in alphabet.iter().enumerate() {
             vocab.insert(ch.to_string(), serde_json::json!(base + i as u32));
         }
+        for (i, (a, b)) in merges.iter().enumerate() {
+            let id = base + alphabet.len() as u32 + i as u32;
+            vocab.insert(format!("{a}{b}"), serde_json::json!(id));
+        }
+        let merges: Vec<String> = merges.iter().map(|(a, b)| format!("{a} {b}")).collect();
         let added: Vec<serde_json::Value> = TOY_SPECIALS
             .iter()
             .enumerate()
@@ -320,7 +331,7 @@ pub(crate) mod test_support {
             "model": {
                 "type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
                 "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false,
-                "ignore_merges": false, "vocab": vocab, "merges": []
+                "ignore_merges": false, "vocab": vocab, "merges": merges
             }
         });
         TextTokenizer::from_json(&json.to_string()).expect("toy tokenizer")

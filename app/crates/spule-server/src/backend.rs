@@ -67,6 +67,21 @@ impl PreparedImage {
     }
 }
 
+/// What a decode step needs besides the sampling parameters.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StepOptions<'a> {
+    /// Seed the session's random state from the sampling seed (if non-zero) before
+    /// this step samples, whatever the session sampled before (also in a fork it came
+    /// from). The engine sets it on the first step of every request; without it, only
+    /// the first non-zero seed a session sees counts.
+    pub reseed: bool,
+    /// Tokens that end the generation (EOS). The step returns nothing after one: a
+    /// speculative step stops there, and the stop token stays the session's pending
+    /// token, so the session ends exactly at the stop. The GPU engine honours the
+    /// first six; later ones still end the generation, but may let a step overshoot.
+    pub stop_tokens: &'a [u32],
+}
+
 /// Sampling parameters, as in `SpuleSamplingParams`. `temperature == 0` is greedy.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SamplingParams {
@@ -213,15 +228,11 @@ pub trait Backend {
     }
 
     /// Produces the next token(s) into `out`.
-    ///
-    /// The first sampling step seeds the session's random state with
-    /// `params.seed` (if non-zero); later seeds are ignored, also in forks of the
-    /// session. Callers that want a fresh seed must start from a state that never
-    /// sampled.
     fn decode(
         &mut self,
         session: &mut Self::Session,
         params: &SamplingParams,
+        step: StepOptions<'_>,
         out: &mut [u32],
         cancel: &AtomicU8,
     ) -> Result<DecodeStep, BackendError>;

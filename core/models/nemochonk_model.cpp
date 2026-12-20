@@ -16,6 +16,7 @@
 #include <map>
 #include <numeric>
 #include <unordered_map>
+#include <utility>
 
 #include "kernels/exl3_moe.hpp"
 #include "kernels/vision_ops.hpp"
@@ -31,6 +32,14 @@ constexpr size_t kDefaultStrixWsBytes = 64u * 1024u * 1024u;
 constexpr size_t kMaxIdxScoresBytes = 64u * 1024u * 1024u;
 constexpr size_t kMaxRecentTokens = 2048u;
 constexpr size_t kProfSlotCap = 4096u;
+
+bool is_stop_token(const SpuleSamplingParams& p, uint32_t tok) noexcept {
+    const uint32_t n = std::min<uint32_t>(p.n_stop_tokens, SPULE_MAX_STOP_TOKENS);
+    for (uint32_t i = 0; i < n; ++i) {
+        if (p.stop_tokens[i] == tok) return true;
+    }
+    return false;
+}
 
 const char* prof_cat_name(int cat) {
     static constexpr const char* kNames[] = {
@@ -186,6 +195,7 @@ NemoChonkSession::~NemoChonkSession() {
 
 NemoChonkEngine::~NemoChonkEngine() {
     sync_stream();
+    session_pool_.clear();
     if (telemetry_level_ > 0 && telem_.steps > 0) {
         telem_print_and_reset();
     }
@@ -546,9 +556,53 @@ void NemoChonkEngine::free_mqa_cache(MqaCacheBuf& c) noexcept {
     c = MqaCacheBuf{};
 }
 
-bool NemoChonkEngine::alloc_mqa_cache(MqaCacheBuf& c, std::string& err) {
+bool NemoChonkEngine::copy_mqa_rows(MqaCacheBuf& dst, const MqaCacheBuf& src, uint32_t rows) noexcept {
+    if (rows == 0u) return true;
+    if (kv_fp8_) {
+        return hipMemcpyAsync(dst.kv_fp8, src.kv_fp8, static_cast<size_t>(rows) * kernels::kFp8KvRowBytes,
+                              hipMemcpyDeviceToDevice, stream_) == hipSuccess &&
+               hipMemcpyAsync(dst.idx_fp8, src.idx_fp8, static_cast<size_t>(rows) * kernels::kFp8IdxRowBytes,
+                              hipMemcpyDeviceToDevice, stream_) == hipSuccess;
+    }
+    const size_t kv_bytes = static_cast<size_t>(rows) * cfg_.head_dim * sizeof(uint16_t);
+    const size_t idx_bytes = static_cast<size_t>(rows) * cfg_.dsa_head_dim * sizeof(uint16_t);
+    return hipMemcpyAsync(dst.k_fp16, src.k_fp16, kv_bytes, hipMemcpyDeviceToDevice, stream_) == hipSuccess &&
+           hipMemcpyAsync(dst.v_fp16, src.v_fp16, kv_bytes, hipMemcpyDeviceToDevice, stream_) == hipSuccess &&
+           hipMemcpyAsync(dst.idx_fp16, src.idx_fp16, idx_bytes, hipMemcpyDeviceToDevice, stream_) == hipSuccess;
+}
+
+uint32_t NemoChonkEngine::kv_initial_rows(uint32_t pos) const noexcept {
+    const uint64_t g = kv_granule_;
+    const uint64_t rows = (static_cast<uint64_t>(pos) + kKvHeadroom + g - 1u) / g * g;
+    return static_cast<uint32_t>(std::min<uint64_t>(rows, max_context_));
+}
+
+uint32_t NemoChonkEngine::kv_grow_target(uint32_t have, uint32_t needed) const noexcept {
+    const uint64_t g = kv_granule_;
+    const uint64_t want = std::max<uint64_t>(needed, 2ull * have);
+    return static_cast<uint32_t>(std::min<uint64_t>((want + g - 1u) / g * g, max_context_));
+}
+
+uint32_t NemoChonkEngine::kv_rows_for_prefill(const NemoChonkSession& s, size_t n_tokens) const noexcept {
+    const uint64_t used = static_cast<uint64_t>(s.pos) + (s.has_pending_token ? 1u : 0u);
+    if (used > max_context_ || n_tokens > max_context_ - used) return 0u;  // rejected as context-full
+    return static_cast<uint32_t>(std::min<uint64_t>(used + n_tokens + kKvHeadroom, max_context_));
+}
+
+size_t NemoChonkEngine::first_token_out_of_vocab(const uint32_t* tokens, size_t n_tokens) const noexcept {
+    for (size_t i = 0; i < n_tokens; ++i) {
+        if (tokens[i] >= cfg_.vocab_size) return i;
+    }
+    return n_tokens;
+}
+
+uint32_t NemoChonkEngine::kv_rows_for_decode(const NemoChonkSession& s) const noexcept {
+    return static_cast<uint32_t>(std::min<uint64_t>(static_cast<uint64_t>(s.pos) + kKvHeadroom, max_context_));
+}
+
+bool NemoChonkEngine::alloc_mqa_cache(MqaCacheBuf& c, size_t rows, std::string& err) {
     c = MqaCacheBuf{};
-    const size_t ctx = max_context_;
+    const size_t ctx = rows;
     if (kv_fp8_) {
         if (hipMalloc(&c.kv_fp8, ctx * kernels::kFp8KvRowBytes) != hipSuccess ||
             hipMalloc(&c.idx_fp8, ctx * kernels::kFp8IdxRowBytes) != hipSuccess) {
@@ -619,6 +673,15 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
     max_context_ = cfg.max_context ? cfg.max_context : 4096u;
     if (cfg_.max_position_embeddings > 0 && max_context_ > cfg_.max_position_embeddings) {
         max_context_ = cfg_.max_position_embeddings;
+    }
+    kv_granule_ = kKvGranuleDefault;
+    if (const char* env_granule = std::getenv("SPULE_KV_GRANULE")) {
+        errno = 0;
+        char* end = nullptr;
+        const long parsed = std::strtol(env_granule, &end, 10);
+        if (errno == 0 && end != env_granule && *end == '\0' && parsed > 0) {
+            kv_granule_ = static_cast<uint32_t>(std::clamp(parsed, 16L, 1L << 20));
+        }
     }
     prefill_chunk_ = static_cast<uint32_t>(kMaxPrefillChunk);
     if (const char* env_chunk = std::getenv("SPULE_PREFILL_CHUNK")) {
@@ -1774,8 +1837,14 @@ bool NemoChonkEngine::ensure_strix_ws(size_t need_bytes, std::string& err) {
         d_strix_ws_ = nullptr;
         strix_ws_bytes_ = 0;
     }
-    const hipError_t rc = hipMalloc(&d_strix_ws_, need_bytes);
+    hipError_t rc = hipMalloc(&d_strix_ws_, need_bytes);
+    if (rc != hipSuccess && trim_session_pool()) {
+        (void)hipGetLastError();
+        rc = hipMalloc(&d_strix_ws_, need_bytes);
+    }
     if (rc != hipSuccess) {
+        (void)hipGetLastError();
+        d_strix_ws_ = nullptr;
         err = std::string("hipMalloc strix workspace failed: ") + hipGetErrorString(rc);
         return false;
     }
@@ -1795,8 +1864,13 @@ bool NemoChonkEngine::ensure_idx_scores_cap(size_t need_floats, std::string& err
     }
     void* raw = nullptr;
     const size_t bytes = need_floats * sizeof(float);
-    const hipError_t rc = hipMalloc(&raw, bytes);
+    hipError_t rc = hipMalloc(&raw, bytes);
+    if (rc != hipSuccess && trim_session_pool()) {
+        (void)hipGetLastError();
+        rc = hipMalloc(&raw, bytes);
+    }
     if (rc != hipSuccess) {
+        (void)hipGetLastError();
         err = std::string("hipMalloc idx_scores failed: ") + hipGetErrorString(rc);
         return false;
     }
@@ -4854,6 +4928,13 @@ bool NemoChonkEngine::verify_mtp_sampled(
             uint32_t tok = 0u;
             if (sampling_dist_.accept_or_resample_draft(
                     verify_tokens[i + 1u], session.rng_state, tok)) {
+                if (is_stop_token(params, tok)) {
+                    // An accepted stop token ends the step unconsumed, in the place of the
+                    // bonus token: it was drawn from the same (target) distribution.
+                    bcast.tokens[accepted] = tok;
+                    rejected = true;
+                    break;
+                }
                 bcast.tokens[accepted] = tok;
                 ++accepted;
                 if (use_rp) {
@@ -4903,23 +4984,116 @@ bool NemoChonkEngine::verify_mtp_sampled(
     return true;
 }
 
+namespace {
+
+// Moves every device allocation of `src` into `dst` (a fresh session without any) and
+// leaves `src` without them, so destroying `src` frees nothing.
+void take_device_buffers(NemoChonkSession& dst, NemoChonkSession& src) noexcept {
+    dst.d_gdp_blob = std::exchange(src.d_gdp_blob, nullptr);
+    dst.gdp_conv_state = std::move(src.gdp_conv_state);  // views into d_gdp_blob
+    dst.gdp_ssm_state = std::move(src.gdp_ssm_state);
+    dst.mqa_cache = std::move(src.mqa_cache);
+    dst.mtp_cache = std::exchange(src.mtp_cache, MqaCacheBuf{});
+    dst.kv_capacity = std::exchange(src.kv_capacity, 0u);
+    dst.d_last_hidden = std::exchange(src.d_last_hidden, nullptr);
+    dst.d_last_logits = std::exchange(src.d_last_logits, nullptr);
+    src.gdp_conv_state.clear();
+    src.gdp_ssm_state.clear();
+    src.mqa_cache.clear();
+}
+
+}  // namespace
+
 SpuleStatus NemoChonkEngine::alloc_session_buffers(
     std::unique_ptr<NemoChonkSession>& out,
     bool zero_gdp,
+    uint32_t kv_rows,
+    std::string& err) {
+    SpuleStatus st = alloc_session_buffers_once(out, zero_gdp, kv_rows, err);
+    if (st == SPULE_ERR_OUT_OF_MEMORY && trim_session_pool()) {
+        // Other parked sessions hold memory no one uses: free them and try once more.
+        st = alloc_session_buffers_once(out, zero_gdp, kv_rows, err);
+    }
+    return st;
+}
+
+SpuleStatus NemoChonkEngine::alloc_session_buffers_once(
+    std::unique_ptr<NemoChonkSession>& out,
+    bool zero_gdp,
+    uint32_t kv_rows,
     std::string& err) {
     auto s = std::make_unique<NemoChonkSession>();
     s->max_context = max_context_;
     s->kv_fp8 = kv_fp8_;
     s->has_mtp = mtp_.present;
+    kv_rows = std::min(kv_rows, max_context_);
+
+    // A failed hipMalloc leaves HIP's last error set, which the kernel launchers check;
+    // the caller may free memory and retry, so do not let that error outlive this call.
+    auto oom = [&](const char* what) {
+        sync_stream();
+        (void)hipGetLastError();
+        if (what != nullptr) err = what;
+        return SPULE_ERR_OUT_OF_MEMORY;
+    };
+    // A memset on memory just allocated fails only if the device is in trouble.
+    auto memset_failed = [&]() {
+        sync_stream();
+        engine_poisoned_ = true;
+        err = "clearing a GDP session state blob failed";
+        return SPULE_ERR_HIP;
+    };
+    auto alloc_kv = [&](NemoChonkSession& t) -> bool {
+        t.mqa_cache.resize(n_mqa_);
+        for (MqaCacheBuf& c : t.mqa_cache) {
+            if (!alloc_mqa_cache(c, kv_rows, err)) return false;
+        }
+        if (mtp_.present && !alloc_mqa_cache(t.mtp_cache, kv_rows, err)) return false;
+        t.kv_capacity = kv_rows;
+        return true;
+    };
+
+    if (!session_pool_.empty()) {
+        // Reuse a released session's buffers in a fresh session object, so all host-side
+        // state starts at its defaults. Cache rows past a session's position are never read
+        // before they are written, just as with fresh (uninitialized) hipMalloc memory.
+        // Take the smallest parked KV capacity that holds kv_rows, else any.
+        size_t pick = 0;
+        bool fits = false;
+        for (size_t i = 0; i < session_pool_.size(); ++i) {
+            const uint32_t c = session_pool_[i]->kv_capacity;
+            if (c >= kv_rows && (!fits || c < session_pool_[pick]->kv_capacity)) {
+                pick = i;
+                fits = true;
+            }
+        }
+        std::unique_ptr<NemoChonkSession> parked = std::move(session_pool_[pick]);
+        session_pool_.erase(session_pool_.begin() + static_cast<std::ptrdiff_t>(pick));
+        take_device_buffers(*s, *parked);
+        parked.reset();
+        if (s->kv_capacity < kv_rows) {
+            // Too small: replace its KV caches, which hold nothing this session needs.
+            for (MqaCacheBuf& c : s->mqa_cache) free_mqa_cache(c);
+            free_mqa_cache(s->mtp_cache);
+            s->kv_capacity = 0u;
+            if (!alloc_kv(*s)) return oom(nullptr);
+        }
+        if (zero_gdp && gdp_blob_bytes_ > 0u &&
+            hipMemsetAsync(s->d_gdp_blob, 0, gdp_blob_bytes_, stream_) != hipSuccess) {
+            return memset_failed();
+        }
+        out = std::move(s);
+        return SPULE_OK;
+    }
 
     s->gdp_conv_state.assign(n_gdp_, nullptr);
     s->gdp_ssm_state.assign(n_gdp_, nullptr);
     if (gdp_blob_bytes_ > 0u) {
-        if (hipMalloc(&s->d_gdp_blob, gdp_blob_bytes_) != hipSuccess ||
-            (zero_gdp && hipMemsetAsync(s->d_gdp_blob, 0, gdp_blob_bytes_, stream_) != hipSuccess)) {
-            sync_stream();
-            err = "out of memory allocating GDP session state blob";
-            return SPULE_ERR_OUT_OF_MEMORY;
+        if (hipMalloc(&s->d_gdp_blob, gdp_blob_bytes_) != hipSuccess) {
+            return oom("out of memory allocating GDP session state blob");
+        }
+        if (zero_gdp && hipMemsetAsync(s->d_gdp_blob, 0, gdp_blob_bytes_, stream_) != hipSuccess) {
+            return memset_failed();
         }
         for (uint32_t g = 0; g < n_gdp_; ++g) {
             s->gdp_conv_state[g] = s->d_gdp_blob + static_cast<size_t>(g) * gdp_conv_stride_floats_;
@@ -4927,27 +5101,86 @@ SpuleStatus NemoChonkEngine::alloc_session_buffers(
                 s->d_gdp_blob + gdp_ssm_base_floats_ + static_cast<size_t>(g) * gdp_ssm_stride_floats_;
         }
     }
-    s->mqa_cache.resize(n_mqa_);
-    for (uint32_t m = 0; m < n_mqa_; ++m) {
-        if (!alloc_mqa_cache(s->mqa_cache[m], err)) {
-            sync_stream();
-            return SPULE_ERR_OUT_OF_MEMORY;
-        }
-    }
-    if (mtp_.present) {
-        if (!alloc_mqa_cache(s->mtp_cache, err)) {
-            sync_stream();
-            return SPULE_ERR_OUT_OF_MEMORY;
-        }
-    }
+    if (!alloc_kv(*s)) return oom(nullptr);
     if (hipMalloc(&s->d_last_hidden, static_cast<size_t>(cfg_.hidden_size) * sizeof(float)) != hipSuccess ||
         hipMalloc(&s->d_last_logits, static_cast<size_t>(local_vocab_) * sizeof(float)) != hipSuccess) {
-        sync_stream();
-        err = "out of memory allocating session tail buffers";
-        return SPULE_ERR_OUT_OF_MEMORY;
+        return oom("out of memory allocating session tail buffers");
     }
     out = std::move(s);
     return SPULE_OK;
+}
+
+SpuleStatus NemoChonkEngine::reserve_kv(NemoChonkSession& session, uint32_t rows, std::string& err) {
+    if (engine_poisoned_) {
+        err = "engine is poisoned after prior HIP execution error; recreate engine";
+        return SPULE_ERR_HIP;
+    }
+    if (session.poisoned) {
+        err = "session is poisoned after prior error; call reset first";
+        return SPULE_ERR_INVALID_ARG;
+    }
+    rows = std::min(rows, max_context_);
+    if (rows <= session.kv_capacity) return SPULE_OK;
+
+    std::vector<MqaCacheBuf> grown(session.mqa_cache.size());
+    MqaCacheBuf grown_mtp{};
+    auto free_grown = [&]() noexcept {
+        for (MqaCacheBuf& c : grown) free_mqa_cache(c);
+        free_mqa_cache(grown_mtp);
+    };
+    auto alloc_grown = [&]() -> bool {
+        for (MqaCacheBuf& c : grown) {
+            if (!alloc_mqa_cache(c, rows, err)) return false;
+        }
+        return !mtp_.present || alloc_mqa_cache(grown_mtp, rows, err);
+    };
+    bool ok = alloc_grown();
+    if (!ok) {
+        // Parked sessions are the first memory to give back. A failed hipMalloc leaves
+        // HIP's last error set, which the kernel launchers check.
+        free_grown();
+        (void)hipGetLastError();
+        ok = trim_session_pool() && alloc_grown();
+    }
+    if (!ok) {
+        free_grown();
+        (void)hipGetLastError();
+        err = "out of memory growing the session KV cache to " + std::to_string(rows) + " rows";
+        return SPULE_ERR_OUT_OF_MEMORY;
+    }
+    // Queued work (on either stream) must have written the rows before they are copied,
+    // and the copies must land before the old buffers are freed.
+    auto drain = [&]() {
+        return hipStreamSynchronize(stream_) == hipSuccess &&
+               (aux_stream_ == nullptr || hipStreamSynchronize(aux_stream_) == hipSuccess);
+    };
+    bool copied = drain();
+    for (size_t m = 0; m < grown.size() && copied; ++m) {
+        copied = copy_mqa_rows(grown[m], session.mqa_cache[m], session.pos);
+    }
+    if (copied && mtp_.present) copied = copy_mqa_rows(grown_mtp, session.mtp_cache, session.mtp_pos);
+    if (!copied || !drain()) {
+        sync_stream();
+        free_grown();
+        engine_poisoned_ = true;
+        err = "copying the session KV cache into its grown buffers failed";
+        return SPULE_ERR_HIP;
+    }
+    for (size_t m = 0; m < grown.size(); ++m) {
+        free_mqa_cache(session.mqa_cache[m]);
+        session.mqa_cache[m] = std::exchange(grown[m], MqaCacheBuf{});
+    }
+    if (mtp_.present) {
+        free_mqa_cache(session.mtp_cache);
+        session.mtp_cache = std::exchange(grown_mtp, MqaCacheBuf{});
+    }
+    session.kv_capacity = rows;
+    return SPULE_OK;
+}
+
+SpuleStatus NemoChonkEngine::ensure_kv(NemoChonkSession& session, uint32_t needed, std::string& err) {
+    if (needed <= session.kv_capacity) return SPULE_OK;
+    return reserve_kv(session, kv_grow_target(session.kv_capacity, needed), err);
 }
 
 SpuleStatus NemoChonkEngine::create_session(
@@ -4958,7 +5191,7 @@ SpuleStatus NemoChonkEngine::create_session(
         return SPULE_ERR_HIP;
     }
     std::unique_ptr<NemoChonkSession> s;
-    const SpuleStatus ast = alloc_session_buffers(s, true, err);
+    const SpuleStatus ast = alloc_session_buffers(s, true, kv_initial_rows(0u), err);
     if (ast != SPULE_OK) return ast;
     if (hipStreamSynchronize(stream_) != hipSuccess) {
         engine_poisoned_ = true;
@@ -4987,7 +5220,8 @@ SpuleStatus NemoChonkEngine::fork_session(
         return SPULE_ERR_INVALID_ARG;
     }
     std::unique_ptr<NemoChonkSession> dst;
-    SpuleStatus st = alloc_session_buffers(dst, src.pos == 0, err);
+    SpuleStatus st =
+        alloc_session_buffers(dst, src.pos == 0, kv_initial_rows(std::max(src.pos, src.mtp_pos)), err);
     if (st != SPULE_OK) return st;
 
     if (src.pos > 0) {
@@ -4998,33 +5232,14 @@ SpuleStatus NemoChonkEngine::fork_session(
             err = "fork GDP state blob copy failed";
             return SPULE_ERR_HIP;
         }
-        auto copy_mqa = [&](MqaCacheBuf& dc, const MqaCacheBuf& s, uint32_t len) -> bool {
-            if (len == 0) return true;
-            if (kv_fp8_) {
-                return hipMemcpyAsync(dc.kv_fp8, s.kv_fp8,
-                                      static_cast<size_t>(len) * kernels::kFp8KvRowBytes,
-                                      hipMemcpyDeviceToDevice, stream_) == hipSuccess &&
-                       hipMemcpyAsync(dc.idx_fp8, s.idx_fp8,
-                                      static_cast<size_t>(len) * kernels::kFp8IdxRowBytes,
-                                      hipMemcpyDeviceToDevice, stream_) == hipSuccess;
-            }
-            const size_t kv_bytes = static_cast<size_t>(len) * cfg_.head_dim * sizeof(uint16_t);
-            const size_t idx_bytes = static_cast<size_t>(len) * cfg_.dsa_head_dim * sizeof(uint16_t);
-            return hipMemcpyAsync(dc.k_fp16, s.k_fp16, kv_bytes,
-                                  hipMemcpyDeviceToDevice, stream_) == hipSuccess &&
-                   hipMemcpyAsync(dc.v_fp16, s.v_fp16, kv_bytes,
-                                  hipMemcpyDeviceToDevice, stream_) == hipSuccess &&
-                   hipMemcpyAsync(dc.idx_fp16, s.idx_fp16, idx_bytes,
-                                  hipMemcpyDeviceToDevice, stream_) == hipSuccess;
-        };
         for (uint32_t m = 0; m < n_mqa_; ++m) {
-            if (!copy_mqa(dst->mqa_cache[m], src.mqa_cache[m], src.pos)) {
+            if (!copy_mqa_rows(dst->mqa_cache[m], src.mqa_cache[m], src.pos)) {
                 sync_stream();
                 err = "fork MQA cache copy failed";
                 return SPULE_ERR_HIP;
             }
         }
-        if (mtp_.present && !copy_mqa(dst->mtp_cache, src.mtp_cache, src.mtp_pos)) {
+        if (mtp_.present && !copy_mqa_rows(dst->mtp_cache, src.mtp_cache, src.mtp_pos)) {
             sync_stream();
             err = "fork MTP cache copy failed";
             return SPULE_ERR_HIP;
@@ -5068,6 +5283,32 @@ SpuleStatus NemoChonkEngine::fork_session(
     dst->recent_tokens = src.recent_tokens;
     out = std::move(dst);
     return SPULE_OK;
+}
+
+void NemoChonkEngine::release_session(std::unique_ptr<NemoChonkSession> session) noexcept {
+    if (!session) return;
+    on_session_destroy(session.get());
+    // Work queued on the session's buffers must finish before they are reused or freed.
+    sync_stream();
+    const bool reusable = !engine_poisoned_ && !session->poisoned &&
+                          session->max_context == max_context_ && session->kv_fp8 == kv_fp8_ &&
+                          session->has_mtp == mtp_.present && session->kv_capacity <= kPoolMaxKvRows &&
+                          session_pool_.size() < kSessionPoolMax;
+    if (reusable) {
+        try {
+            session_pool_.push_back(std::move(session));  // strong guarantee: on throw, still ours
+            return;
+        } catch (...) {
+        }
+    }
+    session.reset();
+}
+
+bool NemoChonkEngine::trim_session_pool() noexcept {
+    if (session_pool_.empty()) return false;
+    sync_stream();
+    session_pool_.clear();
+    return true;
 }
 
 SpuleStatus NemoChonkEngine::reset_session(NemoChonkSession& session, std::string& err) {
@@ -5334,12 +5575,24 @@ SpuleStatus NemoChonkEngine::prefill_impl(
         return SPULE_ERR_CONTEXT_FULL;
     }
 
+    if (const size_t bad = first_token_out_of_vocab(tokens, n_tokens); bad < n_tokens) {
+        err = "token id out of vocab range: " + std::to_string(tokens[bad]);
+        return SPULE_ERR_INVALID_ARG;
+    }
+    if (prepended_pending && session.pending_token >= cfg_.vocab_size) {
+        err = "pending token id out of vocab range: " + std::to_string(session.pending_token);
+        return SPULE_ERR_INVALID_ARG;
+    }
+
     // Validate all images and exact [IMG]/[IMG_BREAK]/[IMG_END] layout before touching GPU state.
     std::vector<ValidatedVisionImage> valid_imgs;
     size_t total_img_embeds = 0u;
     const SpuleStatus img_st = validate_multimodal_images(
         cfg_, vision_, tokens, n_tokens, images, n_images, valid_imgs, total_img_embeds, err);
     if (img_st != SPULE_OK) return img_st;
+    // Grow the KV caches before anything changes, so a failure leaves the session as it was.
+    const SpuleStatus kv_st = ensure_kv(session, kv_rows_for_prefill(session, n_tokens), err);
+    if (kv_st != SPULE_OK) return kv_st;
 
     std::vector<uint32_t> eff_tokens;
     const uint32_t* src_tokens = tokens;
@@ -5350,13 +5603,6 @@ SpuleStatus NemoChonkEngine::prefill_impl(
         eff_tokens.insert(eff_tokens.end(), tokens, tokens + n_tokens);
         src_tokens = eff_tokens.data();
         total = eff_tokens.size();
-    }
-
-    for (size_t i = 0; i < total; ++i) {
-        if (src_tokens[i] >= cfg_.vocab_size) {
-            err = "token id out of vocab range: " + std::to_string(src_tokens[i]);
-            return SPULE_ERR_INVALID_ARG;
-        }
     }
 
     if (telemetry_level_ > 0 && telem_.steps > 0) {
@@ -5434,12 +5680,16 @@ SpuleStatus NemoChonkEngine::prefill_impl(
 
     std::vector<EncodedImageSpan> img_spans;
     if (!valid_imgs.empty()) {
+        // The vision encoder allocates per image; give it the memory of parked sessions
+        // (both TP ranks see the same images, so both pools stay alike).
+        (void)trim_session_pool();
         const size_t D_text = cfg_.hidden_size;
         const size_t emb_bytes = total_img_embeds * D_text * sizeof(float);
         void* raw = nullptr;
         const hipError_t mrc = hipMalloc(&raw, emb_bytes);
         SpuleStatus alloc_st = SPULE_OK;
         if (mrc != hipSuccess) {
+            (void)hipGetLastError();  // keep the launch checks from seeing this error
             err = std::string("hipMalloc failed for image embeddings (") +
                   std::to_string(emb_bytes) + " B): " + hipGetErrorString(mrc);
             alloc_st = SPULE_ERR_OUT_OF_MEMORY;
@@ -5606,13 +5856,32 @@ SpuleStatus NemoChonkEngine::decode_step(
     if (!std::isfinite(params.temperature) || params.temperature < 0.0f ||
         !std::isfinite(params.repeat_penalty) || params.repeat_penalty <= 0.0f ||
         !std::isfinite(params.top_p) || params.top_p < 0.0f || params.top_p > 1.0f ||
-        !std::isfinite(params.min_p) || params.min_p < 0.0f || params.min_p > 1.0f) {
+        !std::isfinite(params.min_p) || params.min_p < 0.0f || params.min_p > 1.0f ||
+        (params.flags & ~SPULE_SAMPLING_FLAGS_ALL) != 0u ||
+        params.n_stop_tokens > SPULE_MAX_STOP_TOKENS) {
         err = "invalid sampling parameters";
         return SPULE_ERR_INVALID_ARG;
     }
     if (!session.has_pending_logits && !session.has_pending_token) {
         err = "decode_step called before prefill";
         return SPULE_ERR_INVALID_ARG;
+    }
+    // Case B (below) appends the pending token. Like every failure, a full context must
+    // leave the session as it was, so check before the KV growth and the reseed.
+    if (!session.has_pending_logits && session.pos + 1u > max_context_) {
+        err = "decode exceeds max_context";
+        return SPULE_ERR_CONTEXT_FULL;
+    }
+    // Grow the KV caches before anything changes, so a failure leaves the session as it was.
+    {
+        const SpuleStatus kv_st = ensure_kv(session, kv_rows_for_decode(session), err);
+        if (kv_st != SPULE_OK) return kv_st;
+    }
+    // A request that continues a saved state starts its own random stream. Both TP ranks
+    // receive the same params, so both reseed (rank 0's state is broadcast after sampling).
+    if ((params.flags & SPULE_SAMPLING_FLAG_RESEED) != 0u && params.seed != 0u) {
+        session.rng_state = params.seed;
+        session.rng_seeded = true;
     }
 
     auto fail_hip = [&]() -> SpuleStatus {
@@ -5650,11 +5919,6 @@ SpuleStatus NemoChonkEngine::decode_step(
     }
 
     // Case B: Advance trunk with pending_token (with optional MTP speculative draft+verify).
-    if (session.pos + 1u > max_context_) {
-        err = "decode exceeds max_context";
-        return SPULE_ERR_CONTEXT_FULL;
-    }
-
     const bool mtp_sampled = (params.temperature > 0.0f);
     const bool use_mtp =
         mtp_.present && mtp_drafts_ > 0 && max_out >= 2 &&
@@ -5760,6 +6024,10 @@ SpuleStatus NemoChonkEngine::decode_step(
             verify_tokens[j + 1u] = draft_tok;
             ++k_drafted;
         }
+        // Nothing after a stop token counts, so drafting past one is wasted work.
+        if (is_stop_token(params, draft_tok)) {
+            break;
+        }
     }
     const auto td1 = std::chrono::steady_clock::now();
     const double draft_ms = ms_between(td0, td1);
@@ -5836,7 +6104,9 @@ SpuleStatus NemoChonkEngine::decode_step(
         if (!read_argmax_conf_batch(n_verify, target_tok, nullptr, err)) {
             return fail_hip();
         }
-        while (accepted < k_drafted && target_tok[accepted] == verify_tokens[accepted + 1u]) {
+        // A matching stop token is not consumed: it ends the step as its pending last token.
+        while (accepted < k_drafted && target_tok[accepted] == verify_tokens[accepted + 1u] &&
+               !is_stop_token(params, verify_tokens[accepted + 1u])) {
             out_tokens[accepted] = verify_tokens[accepted + 1u];
             push_recent(verify_tokens[accepted + 1u]);
             ++accepted;

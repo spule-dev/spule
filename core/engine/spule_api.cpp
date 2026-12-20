@@ -3,6 +3,7 @@
 
 #include "spule_api.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <utility>
 
 #include "dist/comm.hpp"
 #include "dist/rdma_comm.hpp"
@@ -43,6 +45,8 @@ struct SpuleSession {
     SpuleEngine* engine = nullptr;
     uint64_t sid = 0;
     size_t position = 0;
+    // TP: KV rows every rank is known to hold for this session (see reserve_tp_kv).
+    uint32_t kv_reserved = 0;
     std::unique_ptr<spule::models::NemoChonkSession> nemochonk;
 };
 
@@ -51,6 +55,52 @@ namespace {
 constexpr uint32_t kDefaultStubContext = 4096u;
 constexpr uint32_t kStubVocabSize = 262144u;
 constexpr char kStubModelUri[] = "stub://m0";
+
+// TP: grows the session's KV caches on every rank before a compute op, so that no rank
+// runs out of memory inside one (its peer would wait in a collective that never comes).
+// kv_reserved rises only once both ranks hold the rows; a failure changes no session state.
+SpuleStatus reserve_tp_kv(SpuleSession& session, uint32_t needed) {
+    if (!session.engine->leader || needed <= session.kv_reserved) {
+        return SPULE_OK;
+    }
+    auto& eng = *session.engine->nemochonk;
+    const uint32_t rows = eng.kv_grow_target(session.kv_reserved, needed);
+    std::string err;
+    SpuleStatus st = eng.reserve_kv(*session.nemochonk, rows, err);
+    if (st == SPULE_OK) {
+        st = session.engine->leader->reserve_session(session.sid, rows, err);
+        if (st != SPULE_OK && st != SPULE_ERR_OUT_OF_MEMORY) {
+            // Only out of memory leaves the worker as it was; anything else means it is
+            // poisoned or out of step (an unknown session), and its next compute op would
+            // leave this rank waiting in a collective until the RDMA timeout.
+            session.engine->leader->mark_broken();
+        }
+    }
+    if (st != SPULE_OK) {
+        std::fprintf(stderr, "spule: growing the session KV cache failed (%s): %s\n",
+                     spule_status_str(st), err.c_str());
+        if (session.engine->leader->is_broken()) {
+            session.nemochonk->poisoned = true;
+            eng.poison();
+        }
+        return st;
+    }
+    session.kv_reserved = rows;
+    return SPULE_OK;
+}
+
+// A compute step threw (a host allocation failed, say) and may have stopped halfway: the
+// session can no longer be trusted, and with TP the ranks may be out of step. This must not
+// surface as out of memory, which promises an unchanged session that may be retried.
+SpuleStatus poison_after_throw(SpuleSession& session, bool sent_rpc, const char* what) {
+    std::fprintf(stderr, "%s threw an exception; the session is poisoned\n", what);
+    session.nemochonk->poisoned = true;
+    if (sent_rpc && session.engine->leader) {
+        session.engine->nemochonk->poison();
+        session.engine->leader->mark_broken();
+    }
+    return SPULE_ERR_INTERNAL;
+}
 
 inline bool cancel_requested(uint8_t* cancel) {
     if (cancel == nullptr) {
@@ -74,7 +124,8 @@ inline bool valid_sampling_params(const SpuleSamplingParams& p) noexcept {
     return std::isfinite(p.temperature) && p.temperature >= 0.0f &&
            std::isfinite(p.repeat_penalty) && p.repeat_penalty > 0.0f &&
            std::isfinite(p.top_p) && p.top_p >= 0.0f && p.top_p <= 1.0f &&
-           std::isfinite(p.min_p) && p.min_p >= 0.0f && p.min_p <= 1.0f;
+           std::isfinite(p.min_p) && p.min_p >= 0.0f && p.min_p <= 1.0f &&
+           (p.flags & ~SPULE_SAMPLING_FLAGS_ALL) == 0u && p.n_stop_tokens <= SPULE_MAX_STOP_TOKENS;
 }
 
 }  // namespace
@@ -463,6 +514,7 @@ SpuleStatus spule_session_create(SpuleEngine* engine, SpuleSession** out) {
                     return wst;
                 }
             }
+            session->kv_reserved = engine->nemochonk->kv_initial_rows(0u);
         }
         *out = session.release();
         return SPULE_OK;
@@ -517,6 +569,8 @@ SpuleStatus spule_session_fork(
                 }
             }
             session->position = session->nemochonk->pos;
+            session->kv_reserved = engine->nemochonk->kv_initial_rows(
+                std::max(src->nemochonk->pos, src->nemochonk->mtp_pos));
         }
         *out = session.release();
         return SPULE_OK;
@@ -581,8 +635,8 @@ void spule_session_destroy(SpuleSession* session) {
             (void)session->engine->leader->destroy_session(session->sid, err);
         }
         if (session->engine->nemochonk) {
-            session->engine->nemochonk->on_session_destroy(session->nemochonk.get());
-            session->engine->nemochonk->sync_stream();
+            // Parks the device buffers for the next create/fork (or frees them).
+            session->engine->nemochonk->release_session(std::move(session->nemochonk));
         }
         session->nemochonk.reset();
     }
@@ -622,6 +676,18 @@ SpuleStatus spule_prefill(
         std::string err;
         bool sent_rpc = false;
         if (session->engine->leader) {
+            // Reject bad token ids here, before both ranks grow their KV caches for nothing.
+            if (const size_t bad = session->engine->nemochonk->first_token_out_of_vocab(tokens, n_tokens);
+                bad < n_tokens) {
+                std::fprintf(stderr, "spule_prefill failed (invalid argument): token id out of vocab range: %u\n",
+                             tokens[bad]);
+                return SPULE_ERR_INVALID_ARG;
+            }
+            const SpuleStatus rst = reserve_tp_kv(
+                *session, session->engine->nemochonk->kv_rows_for_prefill(*session->nemochonk, n_tokens));
+            if (rst != SPULE_OK) {
+                return rst;
+            }
             const SpuleStatus sst =
                 session->engine->leader->send_prefill(session->sid, tokens, n_tokens, err);
             if (sst != SPULE_OK) {
@@ -642,12 +708,7 @@ SpuleStatus spule_prefill(
         try {
             st = session->engine->nemochonk->prefill(*session->nemochonk, tokens, n_tokens, cancel, stats, err);
         } catch (...) {
-            if (sent_rpc && session->engine->leader) {
-                session->nemochonk->poisoned = true;
-                session->engine->nemochonk->poison();
-                session->engine->leader->mark_broken();
-            }
-            throw;
+            return poison_after_throw(*session, sent_rpc, "spule_prefill");
         }
         if (st != SPULE_OK && st != SPULE_ERR_CANCELLED) {
             std::fprintf(stderr, "spule_prefill failed (%s): %s\n", spule_status_str(st), err.c_str());
@@ -731,6 +792,11 @@ SpuleStatus spule_prefill_multimodal(
         }
         bool sent_rpc = false;
         if (session->engine->leader) {
+            const SpuleStatus rst = reserve_tp_kv(
+                *session, session->engine->nemochonk->kv_rows_for_prefill(*session->nemochonk, n_tokens));
+            if (rst != SPULE_OK) {
+                return rst;
+            }
             const SpuleStatus sst = session->engine->leader->send_prefill_multimodal(
                 session->sid, tokens, n_tokens, images, n_images, err);
             if (sst != SPULE_OK) {
@@ -753,12 +819,7 @@ SpuleStatus spule_prefill_multimodal(
             st = session->engine->nemochonk->prefill_multimodal(
                 *session->nemochonk, tokens, n_tokens, images, n_images, cancel, stats, err);
         } catch (...) {
-            if (sent_rpc && session->engine->leader) {
-                session->nemochonk->poisoned = true;
-                session->engine->nemochonk->poison();
-                session->engine->leader->mark_broken();
-            }
-            throw;
+            return poison_after_throw(*session, sent_rpc, "spule_prefill_multimodal");
         }
         if (st != SPULE_OK && st != SPULE_ERR_CANCELLED) {
             std::fprintf(stderr, "spule_prefill_multimodal failed (%s): %s\n",
@@ -833,6 +894,11 @@ SpuleStatus spule_decode_step(
         std::string err;
         bool sent_rpc = false;
         if (session->engine->leader) {
+            const SpuleStatus rst = reserve_tp_kv(
+                *session, session->engine->nemochonk->kv_rows_for_decode(*session->nemochonk));
+            if (rst != SPULE_OK) {
+                return rst;
+            }
             const SpuleStatus sst =
                 session->engine->leader->send_decode_step(session->sid, *params, max_out, err);
             if (sst != SPULE_OK) {
@@ -854,12 +920,7 @@ SpuleStatus spule_decode_step(
             st = session->engine->nemochonk->decode_step(
                 *session->nemochonk, *params, out_tokens, max_out, n_out, cancel, stats, err);
         } catch (...) {
-            if (sent_rpc && session->engine->leader) {
-                session->nemochonk->poisoned = true;
-                session->engine->nemochonk->poison();
-                session->engine->leader->mark_broken();
-            }
-            throw;
+            return poison_after_throw(*session, sent_rpc, "spule_decode_step");
         }
         if (st != SPULE_OK && st != SPULE_ERR_CANCELLED) {
             std::fprintf(stderr, "spule_decode_step failed (%s): %s\n", spule_status_str(st), err.c_str());

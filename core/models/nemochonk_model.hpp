@@ -139,6 +139,7 @@ struct NemoChonkSession {
     std::vector<float*> gdp_ssm_state;   // non-owning views into d_gdp_blob: [n_gdp][H * D * V]
     std::vector<MqaCacheBuf> mqa_cache;  // [n_mqa]
     MqaCacheBuf mtp_cache;
+    uint32_t kv_capacity = 0;        // rows (token positions) allocated in mqa_cache[*] and mtp_cache
 
     float* d_last_hidden = nullptr;  // [D]
     float* d_last_logits = nullptr;  // [vocab_size]
@@ -195,6 +196,32 @@ public:
                              std::unique_ptr<NemoChonkSession>& out,
                              std::string& err);
     SpuleStatus reset_session(NemoChonkSession& session, std::string& err);
+
+    // Ends a session (instead of destroying it directly): its device buffers are parked
+    // for the next create/fork, which then skips hipMalloc, or freed when the pool is full
+    // or the session's KV caches are large.
+    void release_session(std::unique_ptr<NemoChonkSession> session) noexcept;
+    // Frees all parked session buffers. Returns false if there were none.
+    bool trim_session_pool() noexcept;
+    [[nodiscard]] size_t pooled_sessions() const noexcept { return session_pool_.size(); }
+
+    // A session's KV caches hold only the rows (token positions) it has needed so far
+    // and grow geometrically, so creating or forking one costs time and memory in
+    // proportion to its length rather than to max_context. Prefill and decode grow them
+    // on demand; a failed growth returns SPULE_ERR_OUT_OF_MEMORY with the session as it
+    // was. With TP the leader grows every rank first (reserve_kv over the control
+    // channel), so that no rank runs out of memory in the middle of a collective.
+    // Rows a session must hold before a prefill of n_tokens / before a decode step.
+    [[nodiscard]] uint32_t kv_rows_for_prefill(const NemoChonkSession& s, size_t n_tokens) const noexcept;
+    [[nodiscard]] uint32_t kv_rows_for_decode(const NemoChonkSession& s) const noexcept;
+    // Index of the first token id at or past the vocabulary size, or n_tokens if none is.
+    [[nodiscard]] size_t first_token_out_of_vocab(const uint32_t* tokens, size_t n_tokens) const noexcept;
+    // Rows to grow to from `have` to hold `needed`: at least double, granule-rounded, capped.
+    [[nodiscard]] uint32_t kv_grow_target(uint32_t have, uint32_t needed) const noexcept;
+    // Rows create_session (pos 0) and fork_session (the source's position) allocate.
+    [[nodiscard]] uint32_t kv_initial_rows(uint32_t pos) const noexcept;
+    // Grows the session's KV caches to at least `rows` (capped at max_context).
+    SpuleStatus reserve_kv(NemoChonkSession& session, uint32_t rows, std::string& err);
 
     SpuleStatus prefill(NemoChonkSession& session,
                         const uint32_t* tokens,
@@ -326,9 +353,17 @@ private:
     bool bind_graph_session(const NemoChonkSession& session, std::string& err);
     bool warmup_graphs_if_needed(std::string& err);
 
+    // Takes a parked session's buffers or allocates new ones; on running out of memory it
+    // frees the other parked sessions and tries once more.
     SpuleStatus alloc_session_buffers(std::unique_ptr<NemoChonkSession>& out,
                                       bool zero_gdp,
+                                      uint32_t kv_rows,
                                       std::string& err);
+    SpuleStatus alloc_session_buffers_once(std::unique_ptr<NemoChonkSession>& out,
+                                           bool zero_gdp,
+                                           uint32_t kv_rows,
+                                           std::string& err);
+    SpuleStatus ensure_kv(NemoChonkSession& session, uint32_t needed, std::string& err);
 
     bool forward_trunk_decode(NemoChonkSession& session,
                               const uint32_t* host_tokens,
@@ -481,8 +516,9 @@ private:
     template <typename T>
     bool alloc_dev(T*& ptr, size_t count, bool track_weight, std::string& err);
 
-    bool alloc_mqa_cache(MqaCacheBuf& c, std::string& err);
+    bool alloc_mqa_cache(MqaCacheBuf& c, size_t rows, std::string& err);
     void free_mqa_cache(MqaCacheBuf& c) noexcept;
+    bool copy_mqa_rows(MqaCacheBuf& dst, const MqaCacheBuf& src, uint32_t rows) noexcept;
 
     enum ProfCat : int {
         PROF_EMBED_HC = 0,
@@ -695,6 +731,21 @@ private:
     size_t gdp_ssm_stride_floats_ = 0;
     size_t gdp_ssm_base_floats_ = 0;
     size_t gdp_blob_bytes_ = 0;
+
+    // Released sessions whose device buffers the next create/fork reuses (see release_session).
+    // Two cover a request's evict-then-fork pairs. Sessions with KV caches past
+    // kPoolMaxKvRows are freed instead, so the pool holds at most about 0.75 GiB of KV
+    // (fp8; 1.4 GiB with fp16) plus two GDP blobs. The engine frees it before it gives up
+    // allocating a session, KV growth, a workspace or image embeddings.
+    static constexpr size_t kSessionPoolMax = 2;
+    static constexpr uint32_t kPoolMaxKvRows = 65536u;
+    std::vector<std::unique_ptr<NemoChonkSession>> session_pool_;
+
+    // Session KV growth (see kv_grow_target). Headroom covers the verify rows of a decode
+    // step and the MTP cache, which runs at most one draft block ahead of pos.
+    static constexpr uint32_t kKvGranuleDefault = 8192u;
+    static constexpr uint32_t kKvHeadroom = 2u * static_cast<uint32_t>(kMaxVerifyTokens);
+    uint32_t kv_granule_ = kKvGranuleDefault;  // SPULE_KV_GRANULE overrides (tests)
 
     // MTP scratch
     float* d_mtp_concat_ = nullptr;

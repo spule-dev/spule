@@ -93,6 +93,10 @@ fn run_inspect(model: Option<String>, do_selftest: bool) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Err(msg) = spule_ffi::check_core_abi() {
+        eprintln!("error: {msg}");
+        return ExitCode::FAILURE;
+    }
     let res = match cli.command {
         Commands::Inspect {
             model,

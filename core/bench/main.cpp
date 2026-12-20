@@ -1,6 +1,7 @@
 // Copyright 2026 spule-dev
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
@@ -33,7 +34,8 @@ void print_usage(const char* prog) {
         "Usage: %s [--probe] [--hip-selftest] [--inspect-model <dir>] [--pack-one-moe]\n"
         "          [--run-model <dir>] [--prompt-tokens <csv>] [--prompt-file <path>] [--prefill-len <N>]\n"
         "          [--max-tokens <N>] [--max-context <N>] [--mtp <drafts>] [--prefix-cache-len <N>]\n"
-        "          [--eos-token <id>] [--kv-fp16] [--verify-mtp] [--test-fork]\n"
+        "          [--eos-token <id>] [--kv-fp16] [--verify-mtp] [--test-fork] [--test-reseed]\n"
+        "          [--test-stop]\n"
         "          [--enable-vision] [--image-ppm <path>]\n"
         "          [--world-size <1|2>] [--rank <0|1>] [--rdma-peer <host:port|:port>]\n"
         "          [--rdma-rails <N>] [--worker] [--repeat <N>]\n",
@@ -323,6 +325,8 @@ struct RunModelOptions {
     bool kv_fp8 = true;
     bool verify_mtp = false;
     bool test_fork = false;
+    bool test_reseed = false;
+    bool test_stop = false;  // --verify-mtp: the MTP run stops at its most frequent token
     bool enable_vision = false;
     bool worker = false;
 };
@@ -427,6 +431,101 @@ std::vector<uint32_t> parse_csv_tokens(const std::string& csv) {
     return out;
 }
 
+// SPULE_SAMPLING_FLAG_RESEED: two forks that share the cache state but carry different
+// random streams must sample the same tokens once both reseed with the same seed (the
+// server relies on this when a request continues the end state of a sampled request).
+// Also times a fork into fresh buffers against one into buffers a destroyed session left.
+int run_reseed_check(SpuleEngine* engine, const SpuleSession* base, uint32_t n_tokens) {
+    using Clock = std::chrono::steady_clock;
+    std::vector<SpuleSession*> live;
+    auto cleanup = [&]() {
+        for (SpuleSession* s : live) spule_session_destroy(s);
+        live.clear();
+    };
+    auto fork_timed = [&](const SpuleSession* src, double* ms) -> SpuleSession* {
+        SpuleSession* out = nullptr;
+        const auto t0 = Clock::now();
+        const SpuleStatus st = spule_session_fork(engine, src, &out);
+        *ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        if (st != SPULE_OK) {
+            std::fprintf(stderr, "reseed-check: fork failed: %s\n", spule_status_str(st));
+            return nullptr;
+        }
+        live.push_back(out);
+        return out;
+    };
+    auto decode_n = [&](SpuleSession* s, SpuleSamplingParams p, bool reseed_first, uint32_t n,
+                        uint32_t max_out, std::vector<uint32_t>& out) -> bool {
+        out.clear();
+        bool first = true;
+        while (out.size() < n) {
+            uint32_t buf[8] = {};
+            uint32_t got = 0;
+            p.flags = (first && reseed_first) ? SPULE_SAMPLING_FLAG_RESEED : 0u;
+            const uint32_t want =
+                std::min<uint32_t>(max_out, n - static_cast<uint32_t>(out.size()));
+            const SpuleStatus st = spule_decode_step(s, &p, buf, want, &got, nullptr, nullptr);
+            if (st != SPULE_OK || got == 0) {
+                std::fprintf(stderr, "reseed-check: decode failed: %s\n", spule_status_str(st));
+                return false;
+            }
+            first = false;
+            out.insert(out.end(), buf, buf + got);
+        }
+        out.resize(n);
+        return true;
+    };
+
+    // top_k = 1 samples the argmax, but every step still draws from the random stream.
+    SpuleSamplingParams warm{};
+    spule_sampling_params_init(&warm);
+    warm.temperature = 1.0f;
+    warm.top_k = 1u;
+    SpuleSamplingParams hot{};
+    spule_sampling_params_init(&hot);
+    hot.temperature = 1.0f;
+    hot.min_p = 0.005f;
+    hot.seed = 0x5EED5EEDull;
+
+    double fresh_ms = 0.0, ms = 0.0;
+    SpuleSession* x = fork_timed(base, &fresh_ms);
+    SpuleSession* y = x ? fork_timed(base, &ms) : nullptr;
+    std::vector<uint32_t> gx, gy;
+    warm.seed = 1111u;
+    bool ok = y != nullptr && decode_n(x, warm, false, 1u, 1u, gx);
+    warm.seed = 2222u;
+    ok = ok && decode_n(y, warm, false, 1u, 1u, gy);
+    if (ok && gx != gy) {
+        std::fprintf(stderr, "reseed-check: argmax branches differ (%u vs %u)\n", gx[0], gy[0]);
+        ok = false;
+    }
+    // Same state and pending token now, different random streams. Copies that never
+    // reseed serve as the control.
+    SpuleSession* x2 = ok ? fork_timed(x, &ms) : nullptr;
+    SpuleSession* y2 = x2 ? fork_timed(y, &ms) : nullptr;
+    std::vector<uint32_t> tx, ty, tx2, ty2;
+    ok = ok && y2 != nullptr && decode_n(x, hot, true, n_tokens, 8u, tx) &&
+         decode_n(y, hot, true, n_tokens, 8u, ty) && decode_n(x2, hot, false, n_tokens, 8u, tx2) &&
+         decode_n(y2, hot, false, n_tokens, 8u, ty2);
+    cleanup();
+    if (!ok) return 1;
+
+    // The destroyed sessions left their buffers to the engine; this fork reuses them.
+    double recycled_ms = 0.0;
+    if (fork_timed(base, &recycled_ms) == nullptr) return 1;
+    cleanup();
+
+    size_t matched = 0;
+    while (matched < tx.size() && tx[matched] == ty[matched]) ++matched;
+    const bool pass = matched == tx.size();
+    std::printf(
+        "reseed-check: %s (%zu/%zu tokens matched; without reseed the streams %s) "
+        "fork_ms fresh=%.2f recycled=%.2f\n",
+        pass ? "PASS" : "FAIL", matched, tx.size(), tx2 == ty2 ? "matched" : "differed",
+        fresh_ms, recycled_ms);
+    return pass ? 0 : 1;
+}
+
 int run_decode_once(
     SpuleEngine* engine,
     const std::vector<uint32_t>& prompt,
@@ -435,6 +534,8 @@ int run_decode_once(
     size_t prefix_cache_len,
     int64_t eos_token,
     bool test_fork,
+    bool test_reseed,
+    int64_t stop_token,
     std::vector<uint32_t>& out_tokens,
     SpuleDecodeStats& total_stats,
     double& wall_decode_ms,
@@ -489,6 +590,15 @@ int run_decode_once(
 
     SpuleSamplingParams sparams{};
     spule_sampling_params_init(&sparams);
+    if (stop_token >= 0) {
+        sparams.n_stop_tokens = 1u;
+        sparams.stop_tokens[0] = static_cast<uint32_t>(stop_token);
+    }
+
+    if (test_reseed && run_reseed_check(engine, sess, std::min<uint32_t>(24u, max_tokens)) != 0) {
+        spule_session_destroy(sess);
+        return 1;
+    }
 
     std::vector<uint32_t> fork_tokens;
     if (test_fork) {
@@ -526,6 +636,7 @@ int run_decode_once(
     decode_steps = 0;
     const auto t0 = std::chrono::steady_clock::now();
     bool hit_eos = false;
+    uint32_t stop_hits = 0, stop_mid_step = 0;
     while (out_tokens.size() < max_tokens && !hit_eos) {
         uint32_t buf[8] = {};
         uint32_t got = 0;
@@ -544,6 +655,11 @@ int run_decode_once(
         total_stats.mtp_drafts_accepted += st.mtp_drafts_accepted;
         for (uint32_t i = 0; i < got; ++i) {
             out_tokens.push_back(buf[i]);
+            if (stop_token >= 0 && buf[i] == static_cast<uint32_t>(stop_token)) {
+                ++stop_hits;
+                // The core must end a step at a stop token (nothing after it in the step).
+                if (i + 1u < got) ++stop_mid_step;
+            }
             if (eos_token >= 0 && buf[i] == static_cast<uint32_t>(eos_token)) {
                 hit_eos = true;
                 break;
@@ -553,6 +669,12 @@ int run_decode_once(
     const auto t1 = std::chrono::steady_clock::now();
     wall_decode_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     spule_session_destroy(sess);
+    if (stop_token >= 0) {
+        std::printf("stop-check: %s (stop token %lld seen %u times, %u inside a step)\n",
+                    stop_mid_step == 0u ? "PASS" : "FAIL", static_cast<long long>(stop_token),
+                    stop_hits, stop_mid_step);
+        if (stop_mid_step != 0u) return 1;
+    }
 
     if (test_fork) {
         const size_t cmp = std::min(fork_tokens.size(), out_tokens.size());
@@ -708,8 +830,9 @@ int run_model(const RunModelOptions& opt) {
         return run_worker_once(opt.mtp_drafts);
     }
 
-    auto exec_cfg = [&](uint32_t drafts, bool test_fork, std::vector<uint32_t>& out_toks,
-                        SpuleDecodeStats& stats, double& wall_dec_ms) -> int {
+    auto exec_cfg = [&](uint32_t drafts, bool test_fork, bool test_reseed, int64_t stop_token,
+                        std::vector<uint32_t>& out_toks, SpuleDecodeStats& stats,
+                        double& wall_dec_ms) -> int {
         SpuleEngineConfig cfg{};
         spule_engine_config_init(&cfg);
         cfg.model_path = opt.model_dir.c_str();
@@ -746,12 +869,24 @@ int run_model(const RunModelOptions& opt) {
             static_cast<double>(info.pool_bytes) / kBytesPerGiB);
 
         int rc = 0;
+        std::vector<uint32_t> first_toks;
         for (uint32_t rep = 0; rep < opt.repeat; ++rep) {
             uint32_t decode_steps = 0;
             rc = run_decode_once(
                 engine, prompt, images, opt.max_tokens, opt.prefix_cache_len, opt.eos_token,
-                test_fork && rep == 0, out_toks, stats, wall_dec_ms, decode_steps);
+                test_fork && rep == 0, test_reseed && rep == 0, stop_token, out_toks, stats,
+                wall_dec_ms, decode_steps);
             if (rc != 0) break;
+            // Later repeats run on sessions made from recycled buffers: same tokens.
+            if (rep == 0) {
+                first_toks = out_toks;
+            } else if (out_toks != first_toks) {
+                std::fprintf(stderr, "repeat-check: FAIL (repeat %u differs from the first run)\n", rep);
+                rc = 1;
+                break;
+            } else if (rep + 1u == opt.repeat) {
+                std::printf("repeat-check: PASS (%u runs, %zu tokens each)\n", opt.repeat, first_toks.size());
+            }
 
             const double pp_tps = stats.prefill_ms > 0.0
                 ? (static_cast<double>(prompt.size()) / (stats.prefill_ms / 1000.0))
@@ -796,8 +931,26 @@ int run_model(const RunModelOptions& opt) {
         std::vector<uint32_t> base_toks, mtp_toks;
         SpuleDecodeStats base_st{}, mtp_st{};
         double base_ms = 0.0, mtp_ms = 0.0;
-        if (exec_cfg(0u, opt.test_fork, base_toks, base_st, base_ms) != 0) return 1;
-        if (exec_cfg(opt.mtp_drafts, false, mtp_toks, mtp_st, mtp_ms) != 0) return 1;
+        if (exec_cfg(0u, opt.test_fork, false, -1, base_toks, base_st, base_ms) != 0) return 1;
+        // --test-stop: the MTP run treats the most frequent generated token as a stop
+        // token, so steps must end at each of its occurrences without changing the tokens.
+        // That cuts steps short, so accept and speedup are then lower than in real use.
+        // The reseed check runs with MTP drafts, i.e. on the speculative sampling path.
+        int64_t stop_token = -1;
+        if (opt.test_stop) {
+            std::map<uint32_t, uint32_t> freq;
+            for (uint32_t t : base_toks) ++freq[t];
+            uint32_t best = 0;
+            for (const auto& [tok, n] : freq) {
+                if (n > best && (opt.eos_token < 0 || tok != static_cast<uint32_t>(opt.eos_token))) {
+                    best = n;
+                    stop_token = tok;
+                }
+            }
+        }
+        if (exec_cfg(opt.mtp_drafts, false, opt.test_reseed, stop_token, mtp_toks, mtp_st, mtp_ms) != 0) {
+            return 1;
+        }
         const size_t n = std::min(base_toks.size(), mtp_toks.size());
         size_t exact_matches = 0;
         size_t prefix_matches = 0;
@@ -824,7 +977,7 @@ int run_model(const RunModelOptions& opt) {
     std::vector<uint32_t> toks;
     SpuleDecodeStats st{};
     double dec_ms = 0.0;
-    return exec_cfg(opt.mtp_drafts, opt.test_fork, toks, st, dec_ms);
+    return exec_cfg(opt.mtp_drafts, opt.test_fork, opt.test_reseed, -1, toks, st, dec_ms);
 }
 
 int main(int argc, char** argv) {
@@ -885,6 +1038,10 @@ int main(int argc, char** argv) {
             run_opt.verify_mtp = true;
         } else if (std::strcmp(argv[i], "--test-fork") == 0) {
             run_opt.test_fork = true;
+        } else if (std::strcmp(argv[i], "--test-reseed") == 0) {
+            run_opt.test_reseed = true;
+        } else if (std::strcmp(argv[i], "--test-stop") == 0) {
+            run_opt.test_stop = true;
         } else if (std::strcmp(argv[i], "--enable-vision") == 0) {
             run_opt.enable_vision = true;
         } else if (std::strcmp(argv[i], "--image-ppm") == 0 && i + 1 < argc) {
