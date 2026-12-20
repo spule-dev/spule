@@ -4,6 +4,7 @@
 mod backend;
 mod bench;
 mod serve;
+mod worker;
 
 use clap::{Parser, Subcommand};
 use spule_ffi::{api_version, hip_selftest, probe_device, Engine, EngineConfig, SPULE_HIP_SELFTEST_MAGIC};
@@ -31,6 +32,8 @@ enum Commands {
     Bench(bench::BenchArgs),
     /// Start the OpenAI-compatible HTTP server (/v1/chat/completions, /v1/models)
     Serve(serve::ServeArgs),
+    /// Run a rank-1 tensor-parallel worker node over RDMA
+    Worker(worker::WorkerArgs),
 }
 
 fn format_version(v: u32) -> String {
@@ -97,6 +100,7 @@ fn main() -> ExitCode {
         } => run_inspect(model, hip_selftest),
         Commands::Bench(args) => bench::run(args),
         Commands::Serve(args) => serve::run(args),
+        Commands::Worker(args) => worker::run(args),
     };
 
     match res {
@@ -105,5 +109,104 @@ fn main() -> ExitCode {
             eprintln!("error: {msg}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_tp2_serve_bench_and_worker() {
+        let cli = Cli::try_parse_from([
+            "spule",
+            "serve",
+            "--model",
+            "/models/nemo",
+            "--world-size",
+            "2",
+            "--rdma-peer",
+            "node2:29500",
+            "--rdma-rails",
+            "2",
+            "--kv-fp16",
+            "--port",
+            "8101",
+        ])
+        .expect("parse serve tp2");
+        let Commands::Serve(args) = cli.command else {
+            panic!("expected serve");
+        };
+        args.engine.validate().expect("valid tp2 serve");
+        let cfg = args.engine.engine_config();
+        assert_eq!(cfg.world_size, 2);
+        assert_eq!(cfg.rank, 0);
+        assert_eq!(cfg.rdma_peer.as_deref(), Some("node2:29500"));
+        assert_eq!(cfg.rdma_rails, 2);
+        assert!(!cfg.kv_fp8);
+        assert_eq!(args.port, 8101);
+
+        let cli = Cli::try_parse_from([
+            "spule",
+            "bench",
+            "--model",
+            "/models/nemo",
+            "--world-size",
+            "2",
+            "--rdma-peer",
+            "node2:29500",
+        ])
+        .expect("parse bench tp2");
+        let Commands::Bench(args) = cli.command else {
+            panic!("expected bench");
+        };
+        args.engine.validate().expect("valid tp2 bench");
+
+        let cli = Cli::try_parse_from([
+            "spule",
+            "worker",
+            "--model",
+            "/models/nemo",
+            "--rdma-peer",
+            ":29500",
+        ])
+        .expect("parse worker");
+        let Commands::Worker(args) = cli.command else {
+            panic!("expected worker");
+        };
+        args.validate().expect("valid worker");
+        assert_eq!(args.world_size, 2);
+        assert_eq!(args.rank, 1);
+    }
+
+    #[test]
+    fn engine_args_reject_misconfigured_tp() {
+        let cli = Cli::try_parse_from(["spule", "serve", "--model", "/m", "--world-size", "2"])
+            .expect("parse");
+        let Commands::Serve(args) = cli.command else {
+            panic!("expected serve");
+        };
+        assert!(args.engine.validate().is_err());
+
+        let cli = Cli::try_parse_from([
+            "spule",
+            "serve",
+            "--model",
+            "/m",
+            "--rdma-peer",
+            "node2:29500",
+        ])
+        .expect("parse");
+        let Commands::Serve(args) = cli.command else {
+            panic!("expected serve");
+        };
+        assert!(args.engine.validate().is_err());
+
+        let cli = Cli::try_parse_from(["spule", "serve", "--model", "/m", "--world-size", "4"])
+            .expect("parse");
+        let Commands::Serve(args) = cli.command else {
+            panic!("expected serve");
+        };
+        assert!(args.engine.validate().is_err());
     }
 }

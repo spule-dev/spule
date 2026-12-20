@@ -370,6 +370,26 @@ pub struct Engine {
 }
 
 impl Engine {
+    fn build_raw_config(
+        cfg: &EngineConfig,
+        model_c: &CString,
+        peer_c: Option<&CString>,
+    ) -> SpuleEngineConfig {
+        SpuleEngineConfig {
+            model_path: model_c.as_ptr(),
+            max_context: cfg.max_context,
+            rank: cfg.rank,
+            world_size: cfg.world_size,
+            rdma_peer: peer_c.map_or(ptr::null(), |s| s.as_ptr()),
+            rdma_rails: cfg.rdma_rails,
+            kv_fp8: u8::from(cfg.kv_fp8),
+            enable_mtp: u8::from(cfg.enable_mtp),
+            enable_vision: u8::from(cfg.enable_vision),
+            mtp_drafts: cfg.mtp_drafts,
+            ..SpuleEngineConfig::default()
+        }
+    }
+
     pub fn open(cfg: &EngineConfig) -> Result<Self, Status> {
         let model_c = CString::new(cfg.model_path.as_str()).map_err(|_| Status::InvalidArg)?;
         let peer_c = match &cfg.rdma_peer {
@@ -377,17 +397,7 @@ impl Engine {
             None => None,
         };
 
-        let mut raw = SpuleEngineConfig::default();
-        raw.model_path = model_c.as_ptr();
-        raw.max_context = cfg.max_context;
-        raw.rank = cfg.rank;
-        raw.world_size = cfg.world_size;
-        raw.rdma_peer = peer_c.as_ref().map_or(ptr::null(), |s| s.as_ptr());
-        raw.rdma_rails = cfg.rdma_rails;
-        raw.kv_fp8 = u8::from(cfg.kv_fp8);
-        raw.enable_mtp = u8::from(cfg.enable_mtp);
-        raw.enable_vision = u8::from(cfg.enable_vision);
-        raw.mtp_drafts = cfg.mtp_drafts;
+        let raw = Self::build_raw_config(cfg, &model_c, peer_c.as_ref());
 
         let mut out: *mut SpuleEngine = ptr::null_mut();
         Status::from_raw(unsafe { spule_open(&raw, &mut out) }).into_result()?;
@@ -404,17 +414,7 @@ impl Engine {
             None => None,
         };
 
-        let mut raw = SpuleEngineConfig::default();
-        raw.model_path = model_c.as_ptr();
-        raw.max_context = cfg.max_context;
-        raw.rank = cfg.rank;
-        raw.world_size = cfg.world_size;
-        raw.rdma_peer = peer_c.as_ref().map_or(ptr::null(), |s| s.as_ptr());
-        raw.rdma_rails = cfg.rdma_rails;
-        raw.kv_fp8 = u8::from(cfg.kv_fp8);
-        raw.enable_mtp = u8::from(cfg.enable_mtp);
-        raw.enable_vision = u8::from(cfg.enable_vision);
-        raw.mtp_drafts = cfg.mtp_drafts;
+        let raw = Self::build_raw_config(cfg, &model_c, peer_c.as_ref());
 
         Status::from_raw(unsafe { spule_run_worker(&raw) }).into_result()
     }
@@ -633,16 +633,22 @@ mod tests {
         let mut s = engine.create_session().expect("session");
         let mut out = [0u32; 4];
 
-        let mut p = SpuleSamplingParams::default();
-        p.repeat_penalty = 0.0;
+        let p = SpuleSamplingParams {
+            repeat_penalty: 0.0,
+            ..SpuleSamplingParams::default()
+        };
         assert_eq!(s.decode_step(&p, &mut out, None), Err(Status::InvalidArg));
 
-        let mut p = SpuleSamplingParams::default();
-        p.temperature = f32::NAN;
+        let p = SpuleSamplingParams {
+            temperature: f32::NAN,
+            ..SpuleSamplingParams::default()
+        };
         assert_eq!(s.decode_step(&p, &mut out, None), Err(Status::InvalidArg));
 
-        let mut p = SpuleSamplingParams::default();
-        p.top_p = 1.5;
+        let p = SpuleSamplingParams {
+            top_p: 1.5,
+            ..SpuleSamplingParams::default()
+        };
         assert_eq!(s.decode_step(&p, &mut out, None), Err(Status::InvalidArg));
     }
 

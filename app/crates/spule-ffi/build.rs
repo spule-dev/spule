@@ -59,7 +59,7 @@ fn find_core_build_dir(manifest_dir: &Path) -> PathBuf {
         }
     }
 
-    candidates.sort_by(|a, b| b.2.cmp(&a.2));
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.2));
     if candidates.len() > 1 {
         println!(
             "cargo:warning=spule-ffi: multiple built core presets found; selecting newest {} (set SPULE_CORE_BUILD_DIR or ROCM_PATH to override)",

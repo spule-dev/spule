@@ -42,9 +42,45 @@ pub struct EngineArgs {
     /// MTP draft tokens per decode step for greedy requests (0 disables MTP)
     #[arg(long, default_value_t = 3)]
     pub mtp_drafts: u32,
+    /// Use FP16 KV cache instead of FP8
+    #[arg(long)]
+    pub kv_fp16: bool,
+    /// Tensor-parallel world size (1 = single node, 2 = 2-node RDMA TP)
+    #[arg(long, default_value_t = 1)]
+    pub world_size: u32,
+    /// Peer TCP control address for TP=2 (e.g. "host:29500")
+    #[arg(long)]
+    pub rdma_peer: Option<String>,
+    /// Number of RDMA rails for TP=2 (0 = auto-detect)
+    #[arg(long, default_value_t = 0)]
+    pub rdma_rails: u32,
 }
 
 impl EngineArgs {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.world_size != 1 && self.world_size != 2 {
+            return Err(format!(
+                "--world-size must be 1 or 2 (got {})",
+                self.world_size
+            ));
+        }
+        let peer_non_empty = self
+            .rdma_peer
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        if self.world_size == 2 && !peer_non_empty {
+            return Err("--world-size 2 requires --rdma-peer <host:port>".into());
+        }
+        if self.world_size == 1 {
+            if self.rdma_peer.is_some() {
+                return Err("--rdma-peer requires --world-size 2".into());
+            }
+            if self.rdma_rails > 0 {
+                return Err("--rdma-rails requires --world-size 2".into());
+            }
+        }
+        Ok(())
+    }
     pub fn files_dir(&self) -> PathBuf {
         self.tokenizer
             .clone()
@@ -65,6 +101,11 @@ impl EngineArgs {
     pub fn engine_config(&self) -> EngineConfig {
         let mut cfg = EngineConfig::new(&self.model);
         cfg.max_context = self.max_context;
+        cfg.rank = 0;
+        cfg.world_size = self.world_size;
+        cfg.rdma_peer = self.rdma_peer.clone();
+        cfg.rdma_rails = self.rdma_rails;
+        cfg.kv_fp8 = !self.kv_fp16;
         cfg.enable_mtp = self.mtp_drafts > 0;
         cfg.mtp_drafts = self.mtp_drafts;
         cfg
@@ -139,10 +180,12 @@ pub fn start_engine(
             ));
             if let Ok(raw) = backend.engine().info() {
                 log_line(&format!(
-                    "  weights {:.1} GiB, pool {:.1} GiB, kv_fp8={}",
+                    "  weights {:.1} GiB, pool {:.1} GiB, kv_fp8={}, tp={}/{}",
                     raw.weight_bytes as f64 / f64::from(1u32 << 30),
                     raw.pool_bytes as f64 / f64::from(1u32 << 30),
-                    raw.kv_fp8
+                    raw.kv_fp8,
+                    raw.rank,
+                    raw.world_size
                 ));
             }
             Ok(backend)
@@ -161,6 +204,7 @@ fn is_loopback(host: &str) -> bool {
 }
 
 pub fn run(args: ServeArgs) -> Result<(), String> {
+    args.engine.validate()?;
     let files = load_serving_files(&args.engine.files_dir())?;
     for warning in &files.warnings {
         log_line(&format!("warning: {warning}"));

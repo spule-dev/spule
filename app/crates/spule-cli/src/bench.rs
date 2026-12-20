@@ -179,6 +179,7 @@ fn print_case(label: &str, r: &CaseResult) {
 }
 
 pub fn run(args: BenchArgs) -> Result<(), String> {
+    args.engine.validate()?;
     if args.engine.model.starts_with("stub://") {
         return run_stub(&args.engine.model);
     }
@@ -214,8 +215,13 @@ pub fn run(args: BenchArgs) -> Result<(), String> {
         }
     }
     println!(
-        "bench: model=\"{}\" max_context={} mtp_drafts={} effort={} gen_tokens={}",
-        name, args.engine.max_context, args.engine.mtp_drafts, args.reasoning_effort, args.gen_tokens
+        "bench: model=\"{}\" max_context={} tp={} mtp_drafts={} effort={} gen_tokens={}",
+        name,
+        args.engine.max_context,
+        args.engine.world_size,
+        args.engine.mtp_drafts,
+        args.reasoning_effort,
+        args.gen_tokens
     );
     // cold: nothing cached. warm: same document, new question (block snapshot).
     // repeat: identical prompt (prompt-end snapshot).
