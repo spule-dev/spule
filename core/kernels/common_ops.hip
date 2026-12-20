@@ -937,6 +937,65 @@ __global__ void rmsnorm_kernel(const float* x,
     }
 }
 
+__global__ void rmsnorm_slice_vec4_kernel(const float* __restrict__ x,
+                                          const float* __restrict__ w,
+                                          float* __restrict__ out,
+                                          int n_tokens,
+                                          int d,
+                                          int slice_off,
+                                          int slice_len,
+                                          float eps) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= n_tokens) return;
+    const int d4 = d >> 2;
+    const int off4 = slice_off >> 2;
+    const int len4 = slice_len >> 2;
+    const auto* src4 = reinterpret_cast<const float4*>(x + static_cast<std::size_t>(t) * d);
+    const auto* w4 = reinterpret_cast<const float4*>(w + slice_off);
+    auto* dst4 = reinterpret_cast<float4*>(out + static_cast<std::size_t>(t) * slice_len);
+
+    float ss = 0.0f;
+    for (int i = static_cast<int>(threadIdx.x); i < d4; i += 256) {
+        const float4 v = src4[i];
+        ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+    }
+    __shared__ float s_wave[8];
+    const float inv_rms = rsqrtf(block_sum_256(ss, s_wave) / static_cast<float>(d) + eps);
+    for (int j = static_cast<int>(threadIdx.x); j < len4; j += 256) {
+        const float4 v = src4[off4 + j];
+        const float4 nw = w4[j];
+        dst4[j] = make_float4(v.x * inv_rms * nw.x,
+                              v.y * inv_rms * nw.y,
+                              v.z * inv_rms * nw.z,
+                              v.w * inv_rms * nw.w);
+    }
+}
+
+__global__ void rmsnorm_slice_kernel(const float* __restrict__ x,
+                                     const float* __restrict__ w,
+                                     float* __restrict__ out,
+                                     int n_tokens,
+                                     int d,
+                                     int slice_off,
+                                     int slice_len,
+                                     float eps) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= n_tokens) return;
+    const float* src = x + static_cast<std::size_t>(t) * d;
+    float* dst = out + static_cast<std::size_t>(t) * slice_len;
+    float ss = 0.0f;
+    for (int i = static_cast<int>(threadIdx.x); i < d; i += static_cast<int>(blockDim.x)) {
+        const float v = src[i];
+        ss = fmaf(v, v, ss);
+    }
+    __shared__ float s_wave[8];
+    const float inv_rms = rsqrtf(block_sum_256(ss, s_wave) / static_cast<float>(d) + eps);
+    for (int j = static_cast<int>(threadIdx.x); j < slice_len; j += static_cast<int>(blockDim.x)) {
+        const int idx = slice_off + j;
+        dst[j] = src[idx] * inv_rms * w[idx];
+    }
+}
+
 __global__ void layernorm_kernel(const float* x,
                                  const float* __restrict__ w,
                                  const float* __restrict__ b,
@@ -1254,7 +1313,9 @@ __global__ void argmax_conf_stage2_kernel(const float* __restrict__ block_max,
                                           const float* __restrict__ block_sum,
                                           int n_blocks,
                                           std::int32_t* __restrict__ out_id,
-                                          float* __restrict__ out_prob) {
+                                          float* __restrict__ out_prob,
+                                          float* __restrict__ out_max,
+                                          float* __restrict__ out_sum) {
     __shared__ float sm[256];
     __shared__ std::int32_t si[256];
     __shared__ float ss[256];
@@ -1296,8 +1357,15 @@ __global__ void argmax_conf_stage2_kernel(const float* __restrict__ block_max,
         __syncthreads();
     }
     if (tid == 0) {
-        *out_id = (ss[0] > 0.0f && si[0] != INT_MAX) ? si[0] : 0;
+        const bool valid = (ss[0] > 0.0f && si[0] != INT_MAX);
+        *out_id = valid ? si[0] : 0;
         *out_prob = (ss[0] > 0.0f && isfinite(ss[0])) ? (1.0f / ss[0]) : 0.0f;
+        if (out_max != nullptr) {
+            *out_max = valid ? sm[0] : -INFINITY;
+        }
+        if (out_sum != nullptr) {
+            *out_sum = (ss[0] > 0.0f && isfinite(ss[0])) ? ss[0] : 0.0f;
+        }
     }
 }
 
@@ -1905,6 +1973,63 @@ bool launch_rmsnorm(const float* x,
     return hipGetLastError() == hipSuccess;
 }
 
+bool launch_rmsnorm_slice(const float* x,
+                          const float* w,
+                          float* out,
+                          int n_tokens,
+                          int d,
+                          int slice_off,
+                          int slice_len,
+                          float eps,
+                          hipStream_t stream) {
+    if (n_tokens <= 0 || slice_len == 0) return true;
+    if (d <= 0 || slice_off < 0 || slice_len < 0 || slice_off > d || slice_len > d - slice_off ||
+        !x || !w || !out) {
+        return false;
+    }
+    if (slice_off == 0 && slice_len == d) {
+        return launch_rmsnorm(x, w, out, n_tokens, d, eps, stream);
+    }
+    const std::size_t in_bytes = static_cast<std::size_t>(n_tokens) * d * sizeof(float);
+    const std::size_t out_bytes = static_cast<std::size_t>(n_tokens) * slice_len * sizeof(float);
+    const std::size_t w_bytes = static_cast<std::size_t>(d) * sizeof(float);
+    if (ranges_overlap(out, out_bytes, x, in_bytes) ||
+        ranges_overlap(out, out_bytes, w, w_bytes)) {
+        return false;
+    }
+    if ((d & 3) == 0 && (slice_off & 3) == 0 && (slice_len & 3) == 0 &&
+        ptr_aligned_16(x) && ptr_aligned_16(w) && ptr_aligned_16(out)) {
+        hipLaunchKernelGGL(rmsnorm_slice_vec4_kernel,
+                           dim3(n_tokens),
+                           dim3(256),
+                           0,
+                           stream,
+                           x,
+                           w,
+                           out,
+                           n_tokens,
+                           d,
+                           slice_off,
+                           slice_len,
+                           eps);
+        return hipGetLastError() == hipSuccess;
+    }
+    hipLaunchKernelGGL(rmsnorm_slice_kernel,
+                       dim3(n_tokens),
+                       dim3(256),
+                       0,
+                       stream,
+                       x,
+                       w,
+                       out,
+                       n_tokens,
+                       d,
+                       slice_off,
+                       slice_len,
+                       eps);
+    return hipGetLastError() == hipSuccess;
+}
+
 bool launch_layernorm(const float* x,
                       const float* w,
                       const float* b,
@@ -2181,7 +2306,9 @@ bool launch_argmax_confidence(const float* logits,
                        scratch.block_sum,
                        ArgmaxScratch::kBlocks,
                        scratch.out_id,
-                       scratch.out_prob);
+                       scratch.out_prob,
+                       scratch.out_max,
+                       scratch.out_sum);
     return hipGetLastError() == hipSuccess;
 }
 

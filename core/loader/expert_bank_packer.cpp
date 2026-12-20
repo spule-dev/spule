@@ -81,10 +81,16 @@ void ExpertBankGpu::release() noexcept {
 bool compute_expert_bank_layout(
     const Exl3ExpertGroupSpec& group,
     ExpertBankLayout& out,
-    std::string& err) {
+    std::string& err,
+    const ShardSpec& shard) {
     out = ExpertBankLayout{};
     if (group.experts.empty()) {
         err = "expert group is empty: " + group.layer_prefix + "." + group.proj_name;
+        return false;
+    }
+    if (shard.world_size == 0u || shard.rank >= shard.world_size) {
+        err = "invalid expert bank shard rank/world_size in " + group.layer_prefix + "." +
+              group.proj_name;
         return false;
     }
 
@@ -94,14 +100,42 @@ bool compute_expert_bank_layout(
         return false;
     }
 
+    const bool do_shard = (shard.world_size > 1u && shard.mode != ShardMode::Replicated);
+    const uint32_t full_in = first.input_dim;
+    const uint32_t full_out = first.output_dim;
+    uint32_t local_in = full_in;
+    uint32_t local_out = full_out;
+    if (do_shard && shard.mode == ShardMode::RowParallel) {
+        if ((full_in % shard.world_size) != 0u || ((full_in / shard.world_size) % 128u) != 0u) {
+            err = "RowParallel expert input_dim not divisible by 128 * world_size in " +
+                  group.layer_prefix + "." + group.proj_name;
+            return false;
+        }
+        local_in = full_in / shard.world_size;
+    } else if (do_shard && shard.mode == ShardMode::ColumnParallel) {
+        if ((full_out % shard.world_size) != 0u || ((full_out / shard.world_size) % 128u) != 0u) {
+            err = "ColumnParallel expert output_dim not divisible by 128 * world_size in " +
+                  group.layer_prefix + "." + group.proj_name;
+            return false;
+        }
+        local_out = full_out / shard.world_size;
+    }
+
     out.num_experts = static_cast<uint32_t>(group.experts.size());
-    out.input_dim = first.input_dim;
-    out.output_dim = first.output_dim;
+    out.input_dim = local_in;
+    out.output_dim = local_out;
     out.shared_suh = true;
     out.uniform_bits = true;
     out.min_bits = first.bits;
     out.max_bits = first.bits;
     out.descriptors.reserve(group.experts.size());
+
+    const uint64_t suh_slice_byte_off =
+        (do_shard && shard.mode == ShardMode::RowParallel)
+            ? (static_cast<uint64_t>(shard.rank) * local_in * sizeof(uint16_t))
+            : 0u;
+    const uint64_t local_suh_bytes = static_cast<uint64_t>(local_in) * sizeof(uint16_t);
+    const uint8_t* first_suh_slice = first.suh->data + suh_slice_byte_off;
 
     uint64_t trellis_cursor = 0;
     uint32_t suh_cursor = 0;
@@ -126,7 +160,7 @@ bool compute_expert_bank_layout(
                   group.proj_name;
             return false;
         }
-        if (ex.input_dim != out.input_dim || ex.output_dim != out.output_dim) {
+        if (ex.input_dim != full_in || ex.output_dim != full_out) {
             err = "heterogeneous expert dimensions in " + group.layer_prefix + "." +
                   group.proj_name;
             return false;
@@ -143,8 +177,14 @@ bool compute_expert_bank_layout(
                   group.proj_name;
             return false;
         }
+        const uint64_t local_trellis_bytes =
+            static_cast<uint64_t>(local_in / 16u) *
+            static_cast<uint64_t>(local_out / 16u) *
+            static_cast<uint64_t>(ex.bits * 16u) * sizeof(uint16_t);
 
-        if (e > 0 && std::memcmp(ex.suh->data, first.suh->data, static_cast<size_t>(exp_suh_bytes)) != 0) {
+        if (e > 0 &&
+            std::memcmp(ex.suh->data + suh_slice_byte_off, first_suh_slice,
+                        static_cast<size_t>(local_suh_bytes)) != 0) {
             out.shared_suh = false;
         }
         if (ex.bits != first.bits) {
@@ -167,15 +207,15 @@ bool compute_expert_bank_layout(
         desc.reserved = 0;
         out.descriptors.push_back(desc);
 
-        if (trellis_cursor > std::numeric_limits<uint64_t>::max() - ex.trellis->nbytes ||
-            suh_cursor > std::numeric_limits<uint32_t>::max() - ex.input_dim ||
-            svh_cursor > std::numeric_limits<uint32_t>::max() - ex.output_dim) {
+        if (trellis_cursor > std::numeric_limits<uint64_t>::max() - local_trellis_bytes ||
+            suh_cursor > std::numeric_limits<uint32_t>::max() - local_in ||
+            svh_cursor > std::numeric_limits<uint32_t>::max() - local_out) {
             err = "expert bank cursor overflow in " + group.layer_prefix + "." + group.proj_name;
             return false;
         }
-        trellis_cursor += static_cast<uint64_t>(ex.trellis->nbytes);
-        suh_cursor += ex.input_dim;
-        svh_cursor += ex.output_dim;
+        trellis_cursor += local_trellis_bytes;
+        suh_cursor += local_in;
+        svh_cursor += local_out;
     }
 
     if (!align_up_checked(trellis_cursor, kTrellisAlign, out.total_trellis_bytes)) {
@@ -191,14 +231,16 @@ bool pack_expert_bank_to_gpu(
     const Exl3ExpertGroupSpec& group,
     hipStream_t stream,
     ExpertBankGpu& out,
-    std::string& err) {
+    std::string& err,
+    const ShardSpec& shard) {
     out.release();
 
     ExpertBankLayout layout;
-    if (!compute_expert_bank_layout(group, layout, err)) {
+    if (!compute_expert_bank_layout(group, layout, err, shard)) {
         return false;
     }
 
+    const bool do_shard = (shard.world_size > 1u && shard.mode != ShardMode::Replicated);
     const size_t desc_bytes = layout.descriptors.size() * sizeof(ExpertDescriptor);
 
     auto fail_hip = [&](const char* what, hipError_t rc) {
@@ -217,30 +259,72 @@ bool pack_expert_bank_to_gpu(
     rc = hipMalloc(&out.d_descriptors, desc_bytes);
     if (rc != hipSuccess) return fail_hip("hipMalloc(d_descriptors)", rc);
 
+    const size_t local_suh_bytes = static_cast<size_t>(layout.input_dim) * sizeof(uint16_t);
+    const size_t local_svh_bytes = static_cast<size_t>(layout.output_dim) * sizeof(uint16_t);
+    const size_t suh_off_bytes =
+        (do_shard && shard.mode == ShardMode::RowParallel)
+            ? (static_cast<size_t>(shard.rank) * local_suh_bytes)
+            : 0u;
+    const size_t svh_off_bytes =
+        (do_shard && shard.mode == ShardMode::ColumnParallel)
+            ? (static_cast<size_t>(shard.rank) * local_svh_bytes)
+            : 0u;
+
     for (size_t e = 0; e < group.experts.size(); ++e) {
         const Exl3LinearSpec& ex = group.experts[e];
         const ExpertDescriptor& desc = layout.descriptors[e];
 
-        rc = hipMemcpyAsync(
-            out.d_trellis + desc.trellis_byte_offset,
-            ex.trellis->data,
-            ex.trellis->nbytes,
-            hipMemcpyHostToDevice,
-            stream);
-        if (rc != hipSuccess) return fail_hip("hipMemcpyAsync(trellis)", rc);
+        if (!do_shard) {
+            rc = hipMemcpyAsync(
+                out.d_trellis + desc.trellis_byte_offset,
+                ex.trellis->data,
+                ex.trellis->nbytes,
+                hipMemcpyHostToDevice,
+                stream);
+            if (rc != hipSuccess) return fail_hip("hipMemcpyAsync(trellis)", rc);
+        } else if (shard.mode == ShardMode::RowParallel) {
+            const size_t shard_bytes = ex.trellis->nbytes / shard.world_size;
+            rc = hipMemcpyAsync(
+                out.d_trellis + desc.trellis_byte_offset,
+                ex.trellis->data + static_cast<size_t>(shard.rank) * shard_bytes,
+                shard_bytes,
+                hipMemcpyHostToDevice,
+                stream);
+            if (rc != hipSuccess) return fail_hip("hipMemcpyAsync(trellis row-shard)", rc);
+        } else {
+            // ColumnParallel: slice columns [rank * local_N/16 .. (rank+1) * local_N/16) directly
+            // from mmap into contiguous GPU trellis buffer via 2D DMA without host bounce buffer.
+            const size_t spitch =
+                static_cast<size_t>(ex.output_dim / 16u) * static_cast<size_t>(ex.bits * 16u) *
+                sizeof(uint16_t);
+            const size_t dpitch =
+                static_cast<size_t>(layout.output_dim / 16u) * static_cast<size_t>(ex.bits * 16u) *
+                sizeof(uint16_t);
+            const size_t height = static_cast<size_t>(ex.input_dim / 16u);
+            rc = hipMemcpy2DAsync(
+                out.d_trellis + desc.trellis_byte_offset,
+                dpitch,
+                ex.trellis->data + static_cast<size_t>(shard.rank) * dpitch,
+                spitch,
+                dpitch,
+                height,
+                hipMemcpyHostToDevice,
+                stream);
+            if (rc != hipSuccess) return fail_hip("hipMemcpy2DAsync(trellis col-shard)", rc);
+        }
 
         rc = hipMemcpyAsync(
             out.d_suh + desc.suh_elem_offset,
-            ex.suh->data,
-            ex.suh->nbytes,
+            ex.suh->data + suh_off_bytes,
+            local_suh_bytes,
             hipMemcpyHostToDevice,
             stream);
         if (rc != hipSuccess) return fail_hip("hipMemcpyAsync(suh)", rc);
 
         rc = hipMemcpyAsync(
             out.d_svh + desc.svh_elem_offset,
-            ex.svh->data,
-            ex.svh->nbytes,
+            ex.svh->data + svh_off_bytes,
+            local_svh_bytes,
             hipMemcpyHostToDevice,
             stream);
         if (rc != hipSuccess) return fail_hip("hipMemcpyAsync(svh)", rc);

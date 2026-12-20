@@ -35,7 +35,7 @@ const char* prof_cat_name(int cat) {
     static constexpr const char* kNames[] = {
         "embed_hc", "gdp_dense", "gdp_rec", "mqa_dense", "mqa_idx_attn",
         "dense_ffn", "moe_router_shared", "moe_routed", "lm_head",
-        "mtp_draft", "mtp_cache"
+        "mtp_draft", "mtp_cache", "rdma"
     };
     return (cat >= 0 && cat < static_cast<int>(sizeof(kNames) / sizeof(kNames[0])))
                ? kNames[cat]
@@ -488,6 +488,21 @@ void NemoChonkEngine::telem_print_and_reset() {
         eff_bw,
         floor_ms_st,
         fixed_pct);
+    if (tp_size_ > 1u && comm_ != nullptr) {
+        const auto cs = comm_->stats();
+        std::printf(
+            "telemetry[tp=%u rank=%u %s wire=%s]: eff_bw_agg=%.1fGB/s "
+            "ar_calls=%llu (%.1f/st) ar_wait=%.2fms/st ar_KB=%.1fKB/st "
+            "hc_calls=%llu hc_ms=%.2fms/st\n",
+            tp_size_, tp_rank_, comm_->backend_name(), rdma_wire_bf16_ ? "bf16" : "fp32",
+            eff_bw * static_cast<double>(tp_size_),
+            static_cast<unsigned long long>(cs.all_reduce_calls),
+            static_cast<double>(cs.all_reduce_calls) / steps,
+            cs.all_reduce_wait_ms / steps,
+            static_cast<double>(cs.all_reduce_bytes) / (steps * 1024.0),
+            static_cast<unsigned long long>(cs.host_collective_calls),
+            cs.host_collective_ms / steps);
+    }
 
     std::printf("telemetry[by_verify_n]:");
     for (int n = 1; n <= kMaxVerifyTokens; ++n) {
@@ -564,7 +579,29 @@ bool NemoChonkEngine::alloc_mqa_cache(MqaCacheBuf& c, std::string& err) {
     return true;
 }
 
-SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err) {
+SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
+                                  std::string& err,
+                                  dist::Comm* comm) {
+    if (comm == nullptr) {
+        owned_noop_comm_ = dist::make_noop_comm();
+        comm_ = owned_noop_comm_.get();
+    } else {
+        owned_noop_comm_.reset();
+        comm_ = comm;
+    }
+    tp_rank_ = comm_->rank();
+    tp_size_ = comm_->world_size();
+    rdma_wire_bf16_ = comm_->wire_bf16();
+    if (tp_size_ != 1u && tp_size_ != 2u) {
+        err = "NemoChonkEngine supports world_size 1 or 2, got " + std::to_string(tp_size_);
+        return SPULE_ERR_INVALID_ARG;
+    }
+    if (tp_rank_ >= tp_size_) {
+        err = "invalid tp rank " + std::to_string(tp_rank_) + " for world_size " +
+              std::to_string(tp_size_);
+        return SPULE_ERR_INVALID_ARG;
+    }
+
     if (!loader::load_hf_config(cfg.model_path, cfg_, err)) {
         return SPULE_ERR_IO;
     }
@@ -622,6 +659,9 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
         if (env_ng[0] != '\0' && std::strcmp(env_ng, "0") != 0) {
             use_graphs_ = false;
         }
+    }
+    if (tp_size_ > 1u && !comm_->supports_graph_capture()) {
+        use_graphs_ = false;
     }
     use_aux_stream_ = !profile_enabled_;
     if (const char* env_na = std::getenv("SPULE_NO_AUX_STREAM")) {
@@ -700,9 +740,67 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
         err = "unsupported MQA/DSA geometry in config.json";
         return SPULE_ERR_UNSUPPORTED_MODEL;
     }
-    gdp_channels_ = cfg_.num_qk_heads * cfg_.qk_head_dim +
-                    cfg_.num_qk_heads * cfg_.num_householder * cfg_.qk_head_dim +
-                    cfg_.num_v_heads * cfg_.num_householder * cfg_.v_head_dim;
+    if (tp_size_ > 1u) {
+        auto check_sharded_128 = [&](uint32_t dim, const char* name) -> bool {
+            if ((dim % tp_size_) != 0u || ((dim / tp_size_) % 128u) != 0u) {
+                err = std::string("TP=") + std::to_string(tp_size_) +
+                      " requires " + name + " (" + std::to_string(dim) +
+                      ") divisible by " + std::to_string(128u * tp_size_);
+                return false;
+            }
+            return true;
+        };
+        if (!check_sharded_128(cfg_.vocab_size, "vocab_size")) {
+            return SPULE_ERR_UNSUPPORTED_MODEL;
+        }
+        if (init_gdp > 0) {
+            if ((cfg_.num_qk_heads % tp_size_) != 0u ||
+                !check_sharded_128(cfg_.num_qk_heads * cfg_.qk_head_dim, "gdp_q_dim") ||
+                !check_sharded_128(cfg_.num_v_heads * cfg_.v_head_dim, "gdp_v_dim")) {
+                if (err.empty()) err = "TP requires num_qk_heads divisible by world_size";
+                return SPULE_ERR_UNSUPPORTED_MODEL;
+            }
+        }
+        if (init_mqa > 0 || expect_mtp) {
+            if ((cfg_.num_attention_heads % tp_size_) != 0u ||
+                !check_sharded_128(cfg_.num_attention_heads * cfg_.head_dim, "mqa_q_dim")) {
+                if (err.empty()) err = "TP requires num_attention_heads divisible by world_size";
+                return SPULE_ERR_UNSUPPORTED_MODEL;
+            }
+        }
+        bool has_dense_ffn = false;
+        bool has_moe_ffn = false;
+        for (const auto& sp : parsed_specs) {
+            if (sp.ffn == loader::FfnType::Dense) has_dense_ffn = true;
+            if (sp.ffn == loader::FfnType::Moe) has_moe_ffn = true;
+        }
+        if (expect_mtp) {
+            if (cfg_.mtp_is_moe) has_moe_ffn = true;
+            else has_dense_ffn = true;
+            if (!check_sharded_128(cfg_.hidden_size * 2u, "mtp_fc_in")) {
+                return SPULE_ERR_UNSUPPORTED_MODEL;
+            }
+        }
+        if (has_dense_ffn && !check_sharded_128(cfg_.intermediate_size, "intermediate_size")) {
+            return SPULE_ERR_UNSUPPORTED_MODEL;
+        }
+        if (has_moe_ffn &&
+            (!check_sharded_128(cfg_.moe_expert_hidden_dim, "moe_expert_hidden_dim") ||
+             !check_sharded_128(cfg_.moe_expert_latent_dim, "moe_expert_latent_dim"))) {
+            return SPULE_ERR_UNSUPPORTED_MODEL;
+        }
+    }
+    local_gdp_heads_ = cfg_.num_qk_heads / tp_size_;
+    local_mqa_heads_ = cfg_.num_attention_heads / tp_size_;
+    local_n_ff_ = cfg_.intermediate_size / tp_size_;
+    local_moe_h_ = cfg_.moe_expert_hidden_dim / tp_size_;
+    local_routed_up_in_ = cfg_.moe_expert_latent_dim / tp_size_;
+    local_mtp_fc_in_ = (cfg_.hidden_size * 2u) / tp_size_;
+    local_vocab_ = cfg_.vocab_size / tp_size_;
+    vocab_offset_ = tp_rank_ * local_vocab_;
+    gdp_channels_ = local_gdp_heads_ * cfg_.qk_head_dim +
+                    local_gdp_heads_ * cfg_.num_householder * cfg_.qk_head_dim +
+                    local_gdp_heads_ * cfg_.num_householder * cfg_.v_head_dim;
 
     loader::SafetensorsArchive archive;
     if (!archive.open(cfg.model_path, err)) {
@@ -756,13 +854,19 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
         exp_map.emplace(std::make_pair(g.layer_prefix, g.proj_name), &g);
     }
 
-    auto prepare_dense = [&](const std::string& prefix, strix_weights& out) -> bool {
+    const loader::ShardSpec shard_rep{loader::ShardMode::Replicated, 0u, 1u};
+    const loader::ShardSpec shard_col{loader::ShardMode::ColumnParallel, tp_rank_, tp_size_};
+    const loader::ShardSpec shard_row{loader::ShardMode::RowParallel, tp_rank_, tp_size_};
+
+    auto prepare_dense = [&](const std::string& prefix,
+                             strix_weights& out,
+                             const loader::ShardSpec& shard = {}) -> bool {
         auto it = dense_map.find(prefix);
         if (it == dense_map.end()) {
             err = "missing EXL3 linear tensor: " + prefix;
             return false;
         }
-        if (!loader::prepare_dense_exl3_linear(strix_ctx_, *it->second, stream_, &out, err)) {
+        if (!loader::prepare_dense_exl3_linear(strix_ctx_, *it->second, stream_, &out, err, shard)) {
             return false;
         }
         owned_strix_weights_.push_back(out);
@@ -774,7 +878,11 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
         return true;
     };
 
-    auto upload_f32_vec = [&](const std::string& name, size_t expected, float*& d_out) -> bool {
+    auto upload_f32_vec_slice = [&](const std::string& name,
+                                    size_t full_expected,
+                                    size_t slice_off,
+                                    size_t slice_len,
+                                    float*& d_out) -> bool {
         auto it = comp_map.find(name);
         if (it == comp_map.end()) {
             err = "missing companion tensor: " + name;
@@ -784,19 +892,68 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
         if (!decode_view_to_f32(*it->second, host, err)) {
             return false;
         }
-        if (host.size() != expected) {
-            err = "shape mismatch for " + name + " (expected " + std::to_string(expected) +
+        if (host.size() != full_expected || slice_off > full_expected ||
+            slice_len > full_expected - slice_off) {
+            err = "shape mismatch for " + name + " (expected " + std::to_string(full_expected) +
                   ", got " + std::to_string(host.size()) + ")";
             return false;
         }
-        if (!alloc_dev(d_out, expected, true, err)) return false;
-        if (hipMemcpyAsync(d_out, host.data(), expected * sizeof(float),
+        if (!alloc_dev(d_out, slice_len, true, err)) return false;
+        if (hipMemcpyAsync(d_out, host.data() + slice_off, slice_len * sizeof(float),
                            hipMemcpyHostToDevice, stream_) != hipSuccess) {
             err = "H2D copy failed for " + name;
             return false;
         }
         if (hipStreamSynchronize(stream_) != hipSuccess) {
             err = "hipStreamSynchronize failed for " + name;
+            return false;
+        }
+        return true;
+    };
+
+    auto upload_f32_vec = [&](const std::string& name, size_t expected, float*& d_out) -> bool {
+        return upload_f32_vec_slice(name, expected, 0u, expected, d_out);
+    };
+
+    auto upload_gdp_conv1d = [&](const std::string& name,
+                                 size_t q_full,
+                                 size_t k_full,
+                                 size_t v_full,
+                                 size_t conv_k,
+                                 float*& d_out) -> bool {
+        const size_t full_ch = q_full + k_full + v_full;
+        if (tp_size_ == 1u) {
+            return upload_f32_vec(name, full_ch * conv_k, d_out);
+        }
+        auto it = comp_map.find(name);
+        if (it == comp_map.end()) {
+            err = "missing companion tensor: " + name;
+            return false;
+        }
+        std::vector<float> host;
+        if (!decode_view_to_f32(*it->second, host, err)) return false;
+        if (host.size() != full_ch * conv_k) {
+            err = "shape mismatch for " + name;
+            return false;
+        }
+        const size_t q_loc = q_full / tp_size_;
+        const size_t k_loc = k_full / tp_size_;
+        const size_t v_loc = v_full / tp_size_;
+        const size_t loc_ch = q_loc + k_loc + v_loc;
+        std::vector<float> sliced(loc_ch * conv_k);
+        float* dst = sliced.data();
+        std::memcpy(dst, host.data() + (tp_rank_ * q_loc) * conv_k, q_loc * conv_k * sizeof(float));
+        dst += q_loc * conv_k;
+        std::memcpy(dst, host.data() + (q_full + tp_rank_ * k_loc) * conv_k,
+                    k_loc * conv_k * sizeof(float));
+        dst += k_loc * conv_k;
+        std::memcpy(dst, host.data() + (q_full + k_full + tp_rank_ * v_loc) * conv_k,
+                    v_loc * conv_k * sizeof(float));
+        if (!alloc_dev(d_out, sliced.size(), true, err)) return false;
+        if (hipMemcpyAsync(d_out, sliced.data(), sliced.size() * sizeof(float),
+                           hipMemcpyHostToDevice, stream_) != hipSuccess ||
+            hipStreamSynchronize(stream_) != hipSuccess) {
+            err = "H2D copy failed for sliced " + name;
             return false;
         }
         return true;
@@ -858,27 +1015,35 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
         return true;
     };
 
-    auto upload_f16_mat_pair = [&](const std::string& name_a,
-                                   size_t rows_a,
-                                   const std::string& name_b,
-                                   size_t rows_b,
-                                   size_t cols,
-                                   uint16_t*& d_ab) -> bool {
+    auto upload_f16_mat_pair_sliced = [&](const std::string& name_a,
+                                          size_t full_rows_a,
+                                          size_t row_off_a,
+                                          size_t local_rows_a,
+                                          const std::string& name_b,
+                                          size_t full_rows_b,
+                                          size_t row_off_b,
+                                          size_t local_rows_b,
+                                          size_t cols,
+                                          uint16_t*& d_ab) -> bool {
         auto it_a = comp_map.find(name_a);
         auto it_b = comp_map.find(name_b);
         if (it_a == comp_map.end() || it_b == comp_map.end()) {
             err = "missing F16 matrix pair tensor: " + name_a + " / " + name_b;
             return false;
         }
-        if (rows_a == 0 || rows_b == 0 || cols == 0 ||
-            rows_a > std::numeric_limits<size_t>::max() / cols ||
-            rows_b > std::numeric_limits<size_t>::max() / cols) {
+        if (full_rows_a == 0 || full_rows_b == 0 || local_rows_a == 0 || local_rows_b == 0 ||
+            cols == 0 || row_off_a + local_rows_a > full_rows_a ||
+            row_off_b + local_rows_b > full_rows_b ||
+            full_rows_a > std::numeric_limits<size_t>::max() / cols ||
+            full_rows_b > std::numeric_limits<size_t>::max() / cols) {
             err = "invalid matrix pair dimensions for " + name_a + " / " + name_b;
             return false;
         }
-        const size_t elems_a = rows_a * cols;
-        const size_t elems_b = rows_b * cols;
-        if (elems_a > std::numeric_limits<size_t>::max() - elems_b) {
+        const size_t full_elems_a = full_rows_a * cols;
+        const size_t full_elems_b = full_rows_b * cols;
+        const size_t loc_elems_a = local_rows_a * cols;
+        const size_t loc_elems_b = local_rows_b * cols;
+        if (loc_elems_a > std::numeric_limits<size_t>::max() - loc_elems_b) {
             err = "matrix pair element count overflow for " + name_a + " / " + name_b;
             return false;
         }
@@ -904,15 +1069,17 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
             }
             return true;
         };
-        if (!validate_part(tva, rows_a, elems_a, name_a) ||
-            !validate_part(tvb, rows_b, elems_b, name_b)) {
+        if (!validate_part(tva, full_rows_a, full_elems_a, name_a) ||
+            !validate_part(tvb, full_rows_b, full_elems_b, name_b)) {
             return false;
         }
-        if (!alloc_dev(d_ab, elems_a + elems_b, true, err)) return false;
-        auto upload_part = [&](const loader::TensorView& tv, size_t elems, uint16_t* dst,
+        if (!alloc_dev(d_ab, loc_elems_a + loc_elems_b, true, err)) return false;
+        auto upload_part = [&](const loader::TensorView& tv, size_t full_elems,
+                               size_t off_elems, size_t loc_elems, uint16_t* dst,
                                const std::string& nm) -> bool {
             if (tv.dtype == loader::DType::F16) {
-                if (hipMemcpyAsync(dst, tv.data, elems * sizeof(uint16_t),
+                if (hipMemcpyAsync(dst, tv.data + off_elems * sizeof(uint16_t),
+                                   loc_elems * sizeof(uint16_t),
                                    hipMemcpyHostToDevice, stream_) != hipSuccess) {
                     err = "H2D copy failed for " + nm;
                     return false;
@@ -920,10 +1087,10 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
                 return true;
             }
             std::vector<float> f32;
-            if (!decode_view_to_f32(tv, f32, err) || f32.size() != elems) return false;
-            std::vector<uint16_t> f16(elems);
-            for (size_t i = 0; i < elems; ++i) f16[i] = f32_to_fp16(f32[i]);
-            if (hipMemcpyAsync(dst, f16.data(), elems * sizeof(uint16_t),
+            if (!decode_view_to_f32(tv, f32, err) || f32.size() != full_elems) return false;
+            std::vector<uint16_t> f16(loc_elems);
+            for (size_t i = 0; i < loc_elems; ++i) f16[i] = f32_to_fp16(f32[off_elems + i]);
+            if (hipMemcpyAsync(dst, f16.data(), loc_elems * sizeof(uint16_t),
                                hipMemcpyHostToDevice, stream_) != hipSuccess ||
                 hipStreamSynchronize(stream_) != hipSuccess) {
                 err = "H2D copy failed for converted " + nm;
@@ -931,15 +1098,19 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
             }
             return true;
         };
-        if (!upload_part(tva, elems_a, d_ab, name_a) ||
-            !upload_part(tvb, elems_b, d_ab + elems_a, name_b)) {
+        if (!upload_part(tva, full_elems_a, row_off_a * cols, loc_elems_a, d_ab, name_a) ||
+            !upload_part(tvb, full_elems_b, row_off_b * cols, loc_elems_b, d_ab + loc_elems_a, name_b)) {
             d_ab = nullptr;
             return false;
         }
         return true;
     };
 
-    auto upload_gdp_a_neg_exp = [&](const std::string& name, size_t n_heads, float*& d_out) -> bool {
+    auto upload_gdp_a_neg_exp = [&](const std::string& name,
+                                    size_t full_heads,
+                                    size_t head_off,
+                                    size_t local_heads,
+                                    float*& d_out) -> bool {
         auto it = comp_map.find(name);
         if (it == comp_map.end()) {
             err = "missing GDP A_log tensor: " + name;
@@ -947,15 +1118,15 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
         }
         std::vector<float> host;
         if (!decode_view_to_f32(*it->second, host, err)) return false;
-        if (host.size() != n_heads) {
+        if (host.size() != full_heads || head_off + local_heads > full_heads) {
             err = "GDP A_log size mismatch for " + name;
             return false;
         }
-        for (float& v : host) {
-            v = -std::exp(v);
+        for (size_t i = 0; i < local_heads; ++i) {
+            host[head_off + i] = -std::exp(host[head_off + i]);
         }
-        if (!alloc_dev(d_out, n_heads, true, err)) return false;
-        if (hipMemcpyAsync(d_out, host.data(), n_heads * sizeof(float),
+        if (!alloc_dev(d_out, local_heads, true, err)) return false;
+        if (hipMemcpyAsync(d_out, host.data() + head_off, local_heads * sizeof(float),
                            hipMemcpyHostToDevice, stream_) != hipSuccess) {
             err = "H2D copy failed for " + name;
             return false;
@@ -1043,10 +1214,10 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
         const size_t D = cfg_.hidden_size;
         const size_t idx_h = cfg_.dsa_n_heads;
         const size_t idx_d = cfg_.dsa_head_dim;
-        return prepare_dense(pfx + ".mixer.q_proj", w.q_proj) &&
-               prepare_dense(pfx + ".mixer.k_proj", w.k_proj) &&
-               prepare_dense(pfx + ".mixer.v_proj", w.v_proj) &&
-               prepare_dense(pfx + ".mixer.o_proj", w.o_proj) &&
+        return prepare_dense(pfx + ".mixer.q_proj", w.q_proj, shard_col) &&
+               prepare_dense(pfx + ".mixer.k_proj", w.k_proj, shard_rep) &&
+               prepare_dense(pfx + ".mixer.v_proj", w.v_proj, shard_rep) &&
+               prepare_dense(pfx + ".mixer.o_proj", w.o_proj, shard_row) &&
                upload_f32_vec(pfx + ".mixer.indexer_q_input_norm.weight", D, w.idx_q_in_norm_w) &&
                upload_f32_vec(pfx + ".mixer.indexer_q_input_norm.bias", D, w.idx_q_in_norm_b) &&
                upload_f32_vec(pfx + ".mixer.indexer_k_norm.weight", idx_d, w.idx_k_norm_w) &&
@@ -1070,10 +1241,10 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
             !upload_f16_mat(ffn_pfx + ".gate.weight", E, D, w.gate_f16) ||
             !upload_f32_vec(ffn_pfx + ".router_biases", E, w.router_biases) ||
             !upload_f32_vec(ffn_pfx + ".routed_expert_norm.weight", latent, w.routed_norm) ||
-            !prepare_dense(ffn_pfx + ".routed_expert_down_proj", w.routed_down) ||
-            !prepare_dense(ffn_pfx + ".routed_expert_up_proj", w.routed_up) ||
-            !prepare_dense(ffn_pfx + ".shared_w1", w.shared_w1) ||
-            !prepare_dense(ffn_pfx + ".shared_w2", w.shared_w2)) {
+            !prepare_dense(ffn_pfx + ".routed_expert_down_proj", w.routed_down, shard_rep) ||
+            !prepare_dense(ffn_pfx + ".routed_expert_up_proj", w.routed_up, shard_row) ||
+            !prepare_dense(ffn_pfx + ".shared_w1", w.shared_w1, shard_col) ||
+            !prepare_dense(ffn_pfx + ".shared_w2", w.shared_w2, shard_row)) {
             return false;
         }
         auto it1 = exp_map.find({ffn_pfx, "w1"});
@@ -1082,8 +1253,8 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
             err = "missing MoE expert banks under " + ffn_pfx;
             return false;
         }
-        if (!loader::pack_expert_bank_to_gpu(*it1->second, stream_, w.w1_bank, err) ||
-            !loader::pack_expert_bank_to_gpu(*it2->second, stream_, w.w2_bank, err)) {
+        if (!loader::pack_expert_bank_to_gpu(*it1->second, stream_, w.w1_bank, err, shard_col) ||
+            !loader::pack_expert_bank_to_gpu(*it2->second, stream_, w.w2_bank, err, shard_row)) {
             return false;
         }
         weight_bytes_ += w.w1_bank.layout.total_trellis_bytes +
@@ -1117,7 +1288,7 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
         return SPULE_ERR_IO;
     }
     const uint64_t wb_before_lm_head = weight_bytes_;
-    if (!prepare_dense("lm_head", lm_head_)) {
+    if (!prepare_dense("lm_head", lm_head_, shard_col)) {
         return SPULE_ERR_IO;
     }
     lm_head_bytes_ = weight_bytes_ - wb_before_lm_head;
@@ -1146,24 +1317,33 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
         if (L.spec.mixer == loader::MixerType::Gdp) {
             L.gdp_slot = static_cast<int>(n_gdp_++);
             gdp_layer_indices_.push_back(il);
-            const size_t H = cfg_.num_qk_heads;
+            const size_t H_full = cfg_.num_qk_heads;
+            const size_t H_loc = local_gdp_heads_;
+            const size_t H_off = static_cast<size_t>(tp_rank_) * H_loc;
             const size_t P = cfg_.num_householder;
             const size_t D = cfg_.hidden_size;
-            const size_t dv_tot = cfg_.num_v_heads * cfg_.v_head_dim;
-            if (!prepare_dense(pfx + ".mixer.q_proj", L.gdp.q_proj) ||
-                !prepare_dense(pfx + ".mixer.k_proj", L.gdp.k_proj) ||
-                !prepare_dense(pfx + ".mixer.v_proj", L.gdp.v_proj) ||
-                !prepare_dense(pfx + ".mixer.o_gate_proj", L.gdp.o_gate_proj) ||
-                !prepare_dense(pfx + ".mixer.o_proj", L.gdp.o_proj) ||
-                !upload_f16_mat_pair(pfx + ".mixer.decay_proj.weight", H,
-                                     pfx + ".mixer.beta_proj.weight", H * P, D,
-                                     L.gdp.decay_beta_f16) ||
-                !upload_f32_vec(pfx + ".mixer.conv1d.weight",
-                                static_cast<size_t>(gdp_channels_) * cfg_.conv_kernel_size,
-                                L.gdp.conv1d_w) ||
-                !upload_gdp_a_neg_exp(pfx + ".mixer.A_log", H, L.gdp.ssm_a) ||
-                !upload_f32_vec(pfx + ".mixer.dt_bias", H, L.gdp.dt_bias) ||
-                !upload_f32_vec(pfx + ".mixer.o_norm.weight", dv_tot, L.gdp.o_norm)) {
+            const size_t dv_full = cfg_.num_v_heads * cfg_.v_head_dim;
+            const size_t dv_loc = H_loc * cfg_.v_head_dim;
+            const size_t q_full = H_full * cfg_.qk_head_dim;
+            const size_t k_full = H_full * P * cfg_.qk_head_dim;
+            const size_t v_full = cfg_.num_v_heads * P * cfg_.v_head_dim;
+            if (!prepare_dense(pfx + ".mixer.q_proj", L.gdp.q_proj, shard_col) ||
+                !prepare_dense(pfx + ".mixer.k_proj", L.gdp.k_proj, shard_col) ||
+                !prepare_dense(pfx + ".mixer.v_proj", L.gdp.v_proj, shard_col) ||
+                !prepare_dense(pfx + ".mixer.o_gate_proj", L.gdp.o_gate_proj, shard_col) ||
+                !prepare_dense(pfx + ".mixer.o_proj", L.gdp.o_proj, shard_row) ||
+                !upload_f16_mat_pair_sliced(pfx + ".mixer.decay_proj.weight",
+                                            H_full, H_off, H_loc,
+                                            pfx + ".mixer.beta_proj.weight",
+                                            H_full * P, H_off * P, H_loc * P,
+                                            D, L.gdp.decay_beta_f16) ||
+                !upload_gdp_conv1d(pfx + ".mixer.conv1d.weight",
+                                   q_full, k_full, v_full, cfg_.conv_kernel_size,
+                                   L.gdp.conv1d_w) ||
+                !upload_gdp_a_neg_exp(pfx + ".mixer.A_log", H_full, H_off, H_loc, L.gdp.ssm_a) ||
+                !upload_f32_vec_slice(pfx + ".mixer.dt_bias", H_full, H_off, H_loc, L.gdp.dt_bias) ||
+                !upload_f32_vec_slice(pfx + ".mixer.o_norm.weight",
+                                      dv_full, H_off * cfg_.v_head_dim, dv_loc, L.gdp.o_norm)) {
                 return SPULE_ERR_IO;
             }
         } else {
@@ -1178,8 +1358,8 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
             if (!upload_hc_connection(pfx + ".ffn_connection",
                                       L.ffn_read_w, L.ffn_write_w, L.ffn_mix) ||
                 !upload_f32_vec(pfx + ".ffn_norm.weight", cfg_.hidden_size, L.ffn_norm) ||
-                !prepare_dense(pfx + ".ffn.w1", L.dense_w1) ||
-                !prepare_dense(pfx + ".ffn.w2", L.dense_w2)) {
+                !prepare_dense(pfx + ".ffn.w1", L.dense_w1, shard_col) ||
+                !prepare_dense(pfx + ".ffn.w2", L.dense_w2, shard_row)) {
                 return SPULE_ERR_IO;
             }
         } else if (L.spec.ffn == loader::FfnType::Moe) {
@@ -1214,7 +1394,7 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
         const std::string mpfx = "mtp.layers.0";
         if (!upload_f32_vec("mtp.pre_fc_norm_embedding.weight", cfg_.hidden_size, mtp_.pre_fc_norm_embed) ||
             !upload_f32_vec("mtp.pre_fc_norm_hidden.weight", cfg_.hidden_size, mtp_.pre_fc_norm_hidden) ||
-            !prepare_dense("mtp.fc", mtp_.fc) ||
+            !prepare_dense("mtp.fc", mtp_.fc, shard_row) ||
             !upload_f32_vec(mpfx + ".attention_norm.weight", cfg_.hidden_size, mtp_.attn_norm) ||
             !load_mqa_weights(mpfx, mtp_.mqa) ||
             !upload_f32_vec(mpfx + ".ffn_norm.weight", cfg_.hidden_size, mtp_.ffn_norm) ||
@@ -1227,8 +1407,8 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
                 return SPULE_ERR_IO;
             }
         } else {
-            if (!prepare_dense(mpfx + ".ffn.w1", mtp_.dense_w1) ||
-                !prepare_dense(mpfx + ".ffn.w2", mtp_.dense_w2)) {
+            if (!prepare_dense(mpfx + ".ffn.w1", mtp_.dense_w1, shard_col) ||
+                !prepare_dense(mpfx + ".ffn.w2", mtp_.dense_w2, shard_row)) {
                 return SPULE_ERR_IO;
             }
         }
@@ -1301,15 +1481,15 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg, std::string& err
 bool NemoChonkEngine::alloc_scratch(std::string& err) {
     const size_t N = prefill_chunk_;
     const size_t D = cfg_.hidden_size;
-    const size_t H_gdp = cfg_.num_qk_heads;
+    const size_t H_gdp = local_gdp_heads_;
     const size_t P = cfg_.num_householder;
     const size_t d_q = H_gdp * cfg_.qk_head_dim;
     const size_t d_k = H_gdp * P * cfg_.qk_head_dim;
-    const size_t d_v = cfg_.num_v_heads * P * cfg_.v_head_dim;
-    const size_t d_g = cfg_.num_v_heads * cfg_.v_head_dim;
-    const size_t mqa_q_dim = static_cast<size_t>(cfg_.num_attention_heads) * cfg_.head_dim;
+    const size_t d_v = H_gdp * P * cfg_.v_head_dim;
+    const size_t d_g = H_gdp * cfg_.v_head_dim;
+    const size_t mqa_q_dim = static_cast<size_t>(local_mqa_heads_) * cfg_.head_dim;
     const size_t mqa_kv_dim = static_cast<size_t>(cfg_.num_key_value_heads) * cfg_.head_dim;
-    const size_t max_ff = std::max(cfg_.intermediate_size, cfg_.moe_expert_hidden_dim);
+    const size_t max_ff = std::max(local_n_ff_, local_moe_h_);
 
     if (!alloc_dev(d_tokens_, N, false, err) ||
         !alloc_dev(d_streams_, N * 3u * D, false, err) ||
@@ -1369,14 +1549,15 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
         !alloc_dev(d_moe_ids_, N * cfg_.num_experts_per_tok, false, err) ||
         !alloc_dev(d_moe_w_, N * cfg_.num_experts_per_tok, false, err) ||
         !alloc_dev(d_latent_in_, N * cfg_.moe_expert_latent_dim, false, err) ||
-        !alloc_dev(d_latent_out_, N * cfg_.moe_expert_latent_dim, false, err)) {
+        !alloc_dev(d_latent_out_, N * cfg_.moe_expert_latent_dim, false, err) ||
+        (tp_size_ > 1u && !alloc_dev(d_latent_shard_, N * local_routed_up_in_, false, err))) {
         return false;
     }
     moe_ws_bytes_ = kernels::exl3_moe_workspace_bytes(
         static_cast<uint32_t>(N),
         cfg_.num_experts_per_tok,
         cfg_.moe_expert_latent_dim,
-        cfg_.moe_expert_hidden_dim);
+        local_moe_h_);
     uint8_t* moe_ws_u8 = nullptr;
     if (!alloc_dev(moe_ws_u8, moe_ws_bytes_, false, err)) return false;
     d_moe_ws_ = moe_ws_u8;
@@ -1392,12 +1573,14 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
 
     // Logits & argmax
     const size_t logit_rows = mtp_.present ? static_cast<size_t>(kMaxVerifyTokens) : 1u;
-    if (!alloc_dev(d_logits_, logit_rows * cfg_.vocab_size, false, err) ||
+    if (!alloc_dev(d_logits_, logit_rows * local_vocab_, false, err) ||
         !alloc_dev(argmax_scratch_.block_max, kernels::ArgmaxScratch::kBlocks, false, err) ||
         !alloc_dev(argmax_scratch_.block_idx, kernels::ArgmaxScratch::kBlocks, false, err) ||
         !alloc_dev(argmax_scratch_.block_sum, kernels::ArgmaxScratch::kBlocks, false, err) ||
         !alloc_dev(argmax_scratch_.out_id, static_cast<size_t>(kMaxVerifyTokens), false, err) ||
-        !alloc_dev(argmax_scratch_.out_prob, static_cast<size_t>(kMaxVerifyTokens), false, err)) {
+        !alloc_dev(argmax_scratch_.out_prob, static_cast<size_t>(kMaxVerifyTokens), false, err) ||
+        !alloc_dev(argmax_scratch_.out_max, static_cast<size_t>(kMaxVerifyTokens), false, err) ||
+        !alloc_dev(argmax_scratch_.out_sum, static_cast<size_t>(kMaxVerifyTokens), false, err)) {
         return false;
     }
 
@@ -1405,9 +1588,9 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
     if (mtp_.present) {
         const size_t conv_per_tok = static_cast<size_t>(cfg_.conv_kernel_size - 1u) * gdp_channels_;
         const size_t ssm_per_tok =
-            static_cast<size_t>(cfg_.num_qk_heads) * cfg_.qk_head_dim * cfg_.v_head_dim;
+            static_cast<size_t>(local_gdp_heads_) * cfg_.qk_head_dim * cfg_.v_head_dim;
         const size_t replay_toks = static_cast<size_t>(kMaxVerifyTokens - 2);
-        if (!alloc_dev(d_mtp_concat_, N * 2u * D, false, err) ||
+        if (!alloc_dev(d_mtp_concat_, N * static_cast<size_t>(local_mtp_fc_in_), false, err) ||
             !alloc_dev(d_mtp_x_, N * D, false, err) ||
             !alloc_dev(d_mtp_res_, N * D, false, err) ||
             !alloc_dev(d_mtp_h_a_, D, false, err) ||
@@ -1468,10 +1651,13 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
     const int gi_gdp = static_cast<int>(d_g);
     const int q_mqa = static_cast<int>(mqa_q_dim);
     const int kv_mqa = static_cast<int>(mqa_kv_dim);
-    const int n_ff_d = static_cast<int>(cfg_.intermediate_size);
+    const int n_ff_d = static_cast<int>(local_n_ff_);
     const int latent_i = static_cast<int>(cfg_.moe_expert_latent_dim);
-    const int moe_h_i = static_cast<int>(cfg_.moe_expert_hidden_dim);
-    const int vocab_i = static_cast<int>(cfg_.vocab_size);
+    const int routed_up_in_i = static_cast<int>(local_routed_up_in_);
+    const float* routed_up_src = (tp_size_ > 1u) ? d_latent_shard_ : d_latent_out_;
+    const int moe_h_i = static_cast<int>(local_moe_h_);
+    const int vocab_i = static_cast<int>(local_vocab_);
+    const int mtp_fc_in_i = static_cast<int>(local_mtp_fc_in_);
     int ws_rows[kMaxVerifyTokens + 3];
     int n_ws_rows = 0;
     for (int r = 1; r <= kMaxVerifyTokens; ++r) ws_rows[n_ws_rows++] = r;
@@ -1507,7 +1693,7 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
                 }
             } else if (L.spec.ffn == loader::FfnType::Moe) {
                 if (!query_ws(L.moe.routed_down, d_shortcut_, d_latent_in_, r, Di, latent_i) ||
-                    !query_ws(L.moe.routed_up, d_latent_out_, d_upd_, r, latent_i, Di) ||
+                    !query_ws(L.moe.routed_up, routed_up_src, d_upd_, r, routed_up_in_i, Di) ||
                     !query_ws(L.moe.shared_w1, d_cur_, d_ffn_mid_, r, Di, moe_h_i) ||
                     !query_ws(L.moe.shared_w2, d_ffn_mid_, d_upd_, r, moe_h_i, Di)) {
                     return false;
@@ -1515,7 +1701,7 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
             }
         }
         if (mtp_.present) {
-            if (!query_ws(mtp_.fc, d_mtp_concat_, d_mtp_x_, r, 2 * Di, Di) ||
+            if (!query_ws(mtp_.fc, d_mtp_concat_, d_mtp_x_, r, mtp_fc_in_i, Di) ||
                 !query_ws(mtp_.mqa.q_proj, d_cur_, d_mqa_q_, r, Di, q_mqa) ||
                 !query_ws(mtp_.mqa.k_proj, d_cur_, d_mqa_k_, r, Di, kv_mqa) ||
                 !query_ws(mtp_.mqa.v_proj, d_cur_, d_mqa_v_, r, Di, kv_mqa) ||
@@ -1524,7 +1710,7 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
             }
             if (mtp_.is_moe) {
                 if (!query_ws(mtp_.moe.routed_down, d_shortcut_, d_latent_in_, r, Di, latent_i) ||
-                    !query_ws(mtp_.moe.routed_up, d_latent_out_, d_upd_, r, latent_i, Di) ||
+                    !query_ws(mtp_.moe.routed_up, routed_up_src, d_upd_, r, routed_up_in_i, Di) ||
                     !query_ws(mtp_.moe.shared_w1, d_cur_, d_ffn_mid_, r, Di, moe_h_i) ||
                     !query_ws(mtp_.moe.shared_w2, d_ffn_mid_, d_upd_, r, moe_h_i, Di)) {
                     return false;
@@ -1849,8 +2035,28 @@ bool NemoChonkEngine::launch_gdp_group(const TrunkLayer& L, int n_tokens, int d_
     return true;
 }
 
+bool NemoChonkEngine::all_reduce_pair_checked(float* a,
+                                              size_t na,
+                                              float* b,
+                                              size_t nb,
+                                              const char* tag,
+                                              std::string& err) {
+    if (tp_size_ <= 1u || (na == 0u && nb == 0u)) return true;
+    prof_begin(PROF_RDMA);
+    const SpuleStatus st =
+        comm_->all_reduce_f32_pair(a, na, b, nb, rdma_wire_bf16_, static_cast<void*>(stream_));
+    prof_end();
+    if (st != SPULE_OK) {
+        err = std::string("all_reduce_f32_pair failed at ") + tag +
+              " (status=" + std::to_string(static_cast<int>(st)) + ")";
+        return false;
+    }
+    return true;
+}
+
 bool NemoChonkEngine::run_trunk_layer_post_mixer(size_t il, int n_tokens, std::string& err,
-                                                 bool routed_on_aux, bool* aux_joined) {
+                                                 bool routed_on_aux, bool* aux_joined,
+                                                 bool routed_ready) {
     const TrunkLayer& L = layers_[il];
     const int D = static_cast<int>(cfg_.hidden_size);
     const float rms_eps = static_cast<float>(cfg_.rms_norm_eps);
@@ -1904,7 +2110,7 @@ bool NemoChonkEngine::run_trunk_layer_post_mixer(size_t il, int n_tokens, std::s
 
     if (L.spec.ffn == loader::FfnType::Dense) {
         prof_begin(PROF_DENSE_FFN);
-        const int n_ff = static_cast<int>(cfg_.intermediate_size);
+        const int n_ff = static_cast<int>(local_n_ff_);
         if (!run_dense_exl3(L.dense_w1, d_cur_, d_ffn_mid_, n_tokens, D, n_ff, err)) {
             prof_end();
             return false;
@@ -1921,11 +2127,16 @@ bool NemoChonkEngine::run_trunk_layer_post_mixer(size_t il, int n_tokens, std::s
             return false;
         }
         prof_end();
-    } else if (routed_on_aux) {
-        // Routed MoE branch already ran concurrently on aux_stream_ (ev_join_ recorded).
-        // Finish shared expert on stream_, join routed branch, then accumulate routed_up.
+        if (!all_reduce_pair_checked(d_upd_, static_cast<size_t>(n_tokens) * D,
+                                     nullptr, 0u, "trunk_dense_ffn", err)) {
+            return false;
+        }
+    } else if (routed_on_aux || routed_ready) {
+        // Routed MoE branch either ran concurrently on aux_stream_ (TP=1: ev_join_ recorded)
+        // or already finished + reduced d_latent_out_ (TP>1 coalesced ME layer).
         const int latent = static_cast<int>(cfg_.moe_expert_latent_dim);
-        const int moe_h = static_cast<int>(cfg_.moe_expert_hidden_dim);
+        const int routed_up_in = static_cast<int>(local_routed_up_in_);
+        const int moe_h = static_cast<int>(local_moe_h_);
         prof_begin(PROF_MOE_ROUTER_SHARED);
         DensePrologue relu_pro{};
         relu_pro.kind = strix_trellis::FusedInputPrologue::kReluSqr;
@@ -1942,17 +2153,35 @@ bool NemoChonkEngine::run_trunk_layer_post_mixer(size_t il, int n_tokens, std::s
             if (err.empty()) err = "MoE shared expert failed";
             return false;
         }
-        if (hipStreamWaitEvent(stream_, ev_join_, 0) != hipSuccess) {
-            prof_end();
-            err = "GDP+MoE aux-stream join failed";
-            return false;
+        if (routed_on_aux) {
+            if (hipStreamWaitEvent(stream_, ev_join_, 0) != hipSuccess) {
+                prof_end();
+                err = "GDP+MoE aux-stream join failed";
+                return false;
+            }
+            if (aux_joined) *aux_joined = true;
         }
-        if (aux_joined) *aux_joined = true;
-        if (!run_dense_exl3(L.moe.routed_up, d_latent_out_, d_upd_, n_tokens, latent, D, err, true, 1.0f)) {
+        const float* routed_src = d_latent_out_;
+        if (tp_size_ > 1u) {
+            if (!kernels::launch_rmsnorm_slice(
+                    d_latent_out_, L.moe.routed_norm, d_latent_shard_,
+                    n_tokens, latent, static_cast<int>(tp_rank_ * local_routed_up_in_),
+                    routed_up_in, rms_eps, stream_)) {
+                prof_end();
+                err = "TP routed_expert_norm slice failed";
+                return false;
+            }
+            routed_src = d_latent_shard_;
+        }
+        if (!run_dense_exl3(L.moe.routed_up, routed_src, d_upd_, n_tokens, routed_up_in, D, err, true, 1.0f)) {
             prof_end();
             return false;
         }
         prof_end();
+        if (!all_reduce_pair_checked(d_upd_, static_cast<size_t>(n_tokens) * D,
+                                     nullptr, 0u, "trunk_moe_out", err)) {
+            return false;
+        }
     } else {
         if (!run_moe_block(L.moe, d_cur_, d_shortcut_, d_upd_, n_tokens, err, L.moe_slot)) {
             return false;
@@ -1976,14 +2205,14 @@ bool NemoChonkEngine::run_trunk_segment(
     float* d_hidden_out,
     std::string& err) {
     const int D = static_cast<int>(cfg_.hidden_size);
-    const int H_gdp = static_cast<int>(cfg_.num_qk_heads);
+    const int H_gdp = static_cast<int>(local_gdp_heads_);
     const int P = static_cast<int>(cfg_.num_householder);
     const int d_state = static_cast<int>(cfg_.qk_head_dim);
     const int v_hd = static_cast<int>(cfg_.v_head_dim);
     const int q_dim = H_gdp * d_state;
     const int k_dim = H_gdp * P * d_state;
-    const int v_dim = static_cast<int>(cfg_.num_v_heads) * P * v_hd;
-    const int g_dim = static_cast<int>(cfg_.num_v_heads) * v_hd;
+    const int v_dim = H_gdp * P * v_hd;
+    const int g_dim = H_gdp * v_hd;
     const float rms_eps = static_cast<float>(cfg_.rms_norm_eps);
     const float decay_min = static_cast<float>(cfg_.gdp_decay_lower_bound);
     const size_t conv_step_stride =
@@ -2062,7 +2291,8 @@ bool NemoChonkEngine::run_trunk_segment(
                 return false;
             }
             aux_guard.active = true;
-            if (!launch_moe_routed_branch(L.moe, d_shortcut_, n_tokens, L.moe_slot, true, err)) {
+            if (!launch_moe_routed_branch(L.moe, d_shortcut_, n_tokens, L.moe_slot, true, err,
+                                          tp_size_ == 1u)) {
                 return false;
             }
             if (hipEventRecord(ev_join_, aux_stream_) != hipSuccess) {
@@ -2223,8 +2453,35 @@ bool NemoChonkEngine::run_trunk_segment(
         prof_end();
 
         bool aux_joined = false;
-        const bool post_ok =
-            run_trunk_layer_post_mixer(il, n_tokens, err, parallel_moe, &aux_joined);
+        bool post_ok = false;
+        if (tp_size_ > 1u && L.spec.ffn == loader::FfnType::Moe) {
+            if (parallel_moe) {
+                if (hipStreamWaitEvent(stream_, ev_join_, 0) != hipSuccess) {
+                    err = "GDP+MoE TP aux-stream join failed";
+                    return false;
+                }
+                aux_guard.disarm();
+                aux_joined = true;
+            } else {
+                if (!launch_moe_routed_branch(L.moe, d_shortcut_, n_tokens, L.moe_slot, false, err,
+                                              false)) {
+                    return false;
+                }
+            }
+            const size_t latent = static_cast<size_t>(cfg_.moe_expert_latent_dim);
+            if (!all_reduce_pair_checked(d_upd_, static_cast<size_t>(n_tokens) * D,
+                                         d_latent_out_, static_cast<size_t>(n_tokens) * latent,
+                                         "trunk_gdp_moe_pair", err)) {
+                return false;
+            }
+            post_ok = run_trunk_layer_post_mixer(il, n_tokens, err, false, nullptr, true);
+        } else {
+            if (!all_reduce_pair_checked(d_upd_, static_cast<size_t>(n_tokens) * D,
+                                         nullptr, 0u, "trunk_gdp_o_proj", err)) {
+                return false;
+            }
+            post_ok = run_trunk_layer_post_mixer(il, n_tokens, err, parallel_moe, &aux_joined, false);
+        }
         if (aux_joined) aux_guard.disarm();
         if (!post_ok) return false;
     }
@@ -2252,7 +2509,7 @@ bool NemoChonkEngine::run_trunk_segment(
                 ? d_cur_
                 : (d_cur_ + static_cast<size_t>(n_tokens - 1) * D);
             const bool ok = run_dense_exl3(lm_head_, h_src, d_logits_out,
-                                           n_out, D, static_cast<int>(cfg_.vocab_size), err,
+                                           n_out, D, static_cast<int>(local_vocab_), err,
                                            d_logits_out != session.d_last_logits);
             prof_end();
             if (!ok) return false;
@@ -2267,20 +2524,23 @@ bool NemoChonkEngine::ensure_decode_plans(int n_tokens, bool all_logits, std::st
         return false;
     }
     const int D = static_cast<int>(cfg_.hidden_size);
-    const int H_gdp = static_cast<int>(cfg_.num_qk_heads);
+    const int H_gdp = static_cast<int>(local_gdp_heads_);
     const int P = static_cast<int>(cfg_.num_householder);
     const int d_state = static_cast<int>(cfg_.qk_head_dim);
     const int v_hd = static_cast<int>(cfg_.v_head_dim);
     const int q_dim = H_gdp * d_state;
     const int k_dim = H_gdp * P * d_state;
-    const int v_dim = static_cast<int>(cfg_.num_v_heads) * P * v_hd;
-    const int g_dim = static_cast<int>(cfg_.num_v_heads) * v_hd;
-    const int q_mqa = static_cast<int>(cfg_.num_attention_heads) * static_cast<int>(cfg_.head_dim);
+    const int v_dim = H_gdp * P * v_hd;
+    const int g_dim = H_gdp * v_hd;
+    const int q_mqa = static_cast<int>(local_mqa_heads_) * static_cast<int>(cfg_.head_dim);
     const int kv_mqa = static_cast<int>(cfg_.num_key_value_heads) * static_cast<int>(cfg_.head_dim);
-    const int n_ff = static_cast<int>(cfg_.intermediate_size);
+    const int n_ff = static_cast<int>(local_n_ff_);
     const int latent = static_cast<int>(cfg_.moe_expert_latent_dim);
-    const int moe_h = static_cast<int>(cfg_.moe_expert_hidden_dim);
-    const int vocab = static_cast<int>(cfg_.vocab_size);
+    const int routed_up_in = static_cast<int>(local_routed_up_in_);
+    const float* routed_up_src = (tp_size_ > 1u) ? d_latent_shard_ : d_latent_out_;
+    const int moe_h = static_cast<int>(local_moe_h_);
+    const int vocab = static_cast<int>(local_vocab_);
+    const int mtp_fc_in = static_cast<int>(local_mtp_fc_in_);
 
     auto ensure_plan = [&](strix_weights w, const float* d_in, float* d_out,
                            int rows, int in_dim, int out_dim, float beta = 0.0f,
@@ -2367,11 +2627,15 @@ bool NemoChonkEngine::ensure_decode_plans(int n_tokens, bool all_logits, std::st
                 return false;
             }
         } else if (L.spec.ffn == loader::FfnType::Moe) {
-            const bool shared_on_aux = aux_ok && !gdp_parallel_moe;
+            const bool coalesced_tp_me =
+                (tp_size_ > 1u && L.spec.mixer == loader::MixerType::Gdp);
+            const bool shared_on_aux = aux_ok && !gdp_parallel_moe && !coalesced_tp_me;
+            const float routed_up_beta = (aux_ok || coalesced_tp_me) ? 1.0f : 0.0f;
+            const float shared_w2_beta = (aux_ok || coalesced_tp_me) ? 0.0f : 1.0f;
             if (!ensure_plan(L.moe.routed_down, d_shortcut_, d_latent_in_, n_tokens, D, latent, 0.0f, gdp_parallel_moe) ||
-                !ensure_plan(L.moe.routed_up, d_latent_out_, d_upd_, n_tokens, latent, D, aux_ok ? 1.0f : 0.0f) ||
+                !ensure_plan(L.moe.routed_up, routed_up_src, d_upd_, n_tokens, routed_up_in, D, routed_up_beta) ||
                 !ensure_plan(L.moe.shared_w1, d_cur_, d_ffn_mid_, n_tokens, D, moe_h, 0.0f, shared_on_aux) ||
-                !ensure_plan(L.moe.shared_w2, d_ffn_mid_, d_upd_, n_tokens, moe_h, D, aux_ok ? 0.0f : 1.0f, shared_on_aux)) {
+                !ensure_plan(L.moe.shared_w2, d_ffn_mid_, d_upd_, n_tokens, moe_h, D, shared_w2_beta, shared_on_aux)) {
                 return false;
             }
         }
@@ -2383,7 +2647,9 @@ bool NemoChonkEngine::ensure_decode_plans(int n_tokens, bool all_logits, std::st
                 !ensure_prologue_counters(L.gdp.o_proj, n_tokens, err)) {
                 return false;
             }
-            if (aux_ok && L.spec.ffn == loader::FfnType::Moe &&
+            const bool shared_beta0 =
+                aux_ok || (tp_size_ > 1u && L.spec.mixer == loader::MixerType::Gdp);
+            if (shared_beta0 && L.spec.ffn == loader::FfnType::Moe &&
                 !ensure_prologue_counters(L.moe.shared_w2, n_tokens, err)) {
                 return false;
             }
@@ -2395,7 +2661,7 @@ bool NemoChonkEngine::ensure_decode_plans(int n_tokens, bool all_logits, std::st
         return false;
     }
     if (n_tokens == 1 && mtp_.present) {
-        if (!ensure_plan(mtp_.fc, d_mtp_concat_, d_mtp_x_, 1, 2 * D, D) ||
+        if (!ensure_plan(mtp_.fc, d_mtp_concat_, d_mtp_x_, 1, mtp_fc_in, D) ||
             !ensure_plan(mtp_.mqa.q_proj, d_cur_, d_mqa_q_, 1, D, q_mqa, 0.0f, aux_ok) ||
             !ensure_plan(mtp_.mqa.k_proj, d_cur_, d_mqa_k_, 1, D, kv_mqa) ||
             !ensure_plan(mtp_.mqa.v_proj, d_cur_, d_mqa_v_, 1, D, kv_mqa) ||
@@ -2404,7 +2670,7 @@ bool NemoChonkEngine::ensure_decode_plans(int n_tokens, bool all_logits, std::st
         }
         if (mtp_.is_moe) {
             if (!ensure_plan(mtp_.moe.routed_down, d_shortcut_, d_latent_in_, 1, D, latent) ||
-                !ensure_plan(mtp_.moe.routed_up, d_latent_out_, d_upd_, 1, latent, D, aux_ok ? 1.0f : 0.0f) ||
+                !ensure_plan(mtp_.moe.routed_up, routed_up_src, d_upd_, 1, routed_up_in, D, aux_ok ? 1.0f : 0.0f) ||
                 !ensure_plan(mtp_.moe.shared_w1, d_cur_, d_ffn_mid_, 1, D, moe_h, 0.0f, aux_ok) ||
                 !ensure_plan(mtp_.moe.shared_w2, d_ffn_mid_, d_upd_, 1, moe_h, D, aux_ok ? 0.0f : 1.0f, aux_ok)) {
                 return false;
@@ -2428,7 +2694,7 @@ bool NemoChonkEngine::ensure_decode_plans(int n_tokens, bool all_logits, std::st
     } else if (n_tokens >= 2 && mtp_.present &&
                n_tokens <= static_cast<int>(
                    std::min<uint32_t>(mtp_drafts_, static_cast<uint32_t>(kMaxVerifyTokens - 1)))) {
-        if (!ensure_plan(mtp_.fc, d_mtp_concat_, d_mtp_x_, n_tokens, 2 * D, D) ||
+        if (!ensure_plan(mtp_.fc, d_mtp_concat_, d_mtp_x_, n_tokens, mtp_fc_in, D) ||
             !ensure_plan(mtp_.mqa.k_proj, d_cur_, d_mqa_k_, n_tokens, D, kv_mqa) ||
             !ensure_plan(mtp_.mqa.v_proj, d_cur_, d_mqa_v_, n_tokens, D, kv_mqa)) {
             return false;
@@ -2567,21 +2833,38 @@ bool NemoChonkEngine::forward_trunk_decode(
 
 bool NemoChonkEngine::run_mtp_front(const float* d_h_in, std::string& err) {
     const int D = static_cast<int>(cfg_.hidden_size);
-    const int q_dim = static_cast<int>(cfg_.num_attention_heads) * static_cast<int>(cfg_.head_dim);
+    const int q_dim = static_cast<int>(local_mqa_heads_) * static_cast<int>(cfg_.head_dim);
     const int kv_dim = static_cast<int>(cfg_.num_key_value_heads) * static_cast<int>(cfg_.head_dim);
     const int idx_d = static_cast<int>(cfg_.dsa_head_dim);
     const float rms_eps = static_cast<float>(cfg_.rms_norm_eps);
     const float dsa_eps = static_cast<float>(cfg_.dsa_norm_eps);
     const bool use_aux = aux_stream_enabled();
 
-    if (kernels::launch_exl3_embed_lookup(embed_, d_tokens_, 1u, d_cur_, stream_) != hipSuccess ||
-        !kernels::launch_mtp_concat_norms(
-            d_cur_, mtp_.pre_fc_norm_embed, d_h_in, mtp_.pre_fc_norm_hidden,
-            d_mtp_concat_, 1, D, rms_eps, stream_)) {
-        err = "MTP front embed/concat failed";
-        return false;
+    if (tp_size_ == 1u) {
+        if (kernels::launch_exl3_embed_lookup(embed_, d_tokens_, 1u, d_cur_, stream_) != hipSuccess ||
+            !kernels::launch_mtp_concat_norms(
+                d_cur_, mtp_.pre_fc_norm_embed, d_h_in, mtp_.pre_fc_norm_hidden,
+                d_mtp_concat_, 1, D, rms_eps, stream_)) {
+            err = "MTP front embed/concat failed";
+            return false;
+        }
+    } else if (tp_rank_ == 0u) {
+        if (kernels::launch_exl3_embed_lookup(embed_, d_tokens_, 1u, d_cur_, stream_) != hipSuccess ||
+            !kernels::launch_rmsnorm(d_cur_, mtp_.pre_fc_norm_embed, d_mtp_concat_, 1, D, rms_eps,
+                                     stream_)) {
+            err = "MTP front rank0 embed/norm failed";
+            return false;
+        }
+    } else {
+        if (!kernels::launch_rmsnorm(d_h_in, mtp_.pre_fc_norm_hidden, d_mtp_concat_, 1, D, rms_eps,
+                                     stream_)) {
+            err = "MTP front rank1 hidden norm failed";
+            return false;
+        }
     }
-    if (!run_dense_exl3(mtp_.fc, d_mtp_concat_, d_mtp_x_, 1, 2 * D, D, err)) {
+    if (!run_dense_exl3(mtp_.fc, d_mtp_concat_, d_mtp_x_, 1, static_cast<int>(local_mtp_fc_in_), D,
+                        err) ||
+        !all_reduce_pair_checked(d_mtp_x_, static_cast<size_t>(D), nullptr, 0u, "mtp_fc", err)) {
         return false;
     }
     if (!kernels::launch_rmsnorm(d_mtp_x_, mtp_.attn_norm, d_cur_, 1, D, rms_eps, stream_)) {
@@ -2678,12 +2961,13 @@ bool NemoChonkEngine::ensure_mtp_front_graph(
 
 bool NemoChonkEngine::run_mtp_tail(int slot, std::string& err) {
     const int D = static_cast<int>(cfg_.hidden_size);
-    const int q_mqa = static_cast<int>(cfg_.num_attention_heads) * static_cast<int>(cfg_.head_dim);
+    const int q_mqa = static_cast<int>(local_mqa_heads_) * static_cast<int>(cfg_.head_dim);
     const float rms_eps = static_cast<float>(cfg_.rms_norm_eps);
     const float clamp_scale = static_cast<float>(cfg_.squared_relu_tanh_clamp_scale);
     float* d_h_out = (slot == 0) ? d_mtp_h_a_ : d_mtp_h_b_;
 
-    if (!run_dense_exl3(mtp_.mqa.o_proj, d_mqa_out_, d_upd_, 1, q_mqa, D, err)) {
+    if (!run_dense_exl3(mtp_.mqa.o_proj, d_mqa_out_, d_upd_, 1, q_mqa, D, err) ||
+        !all_reduce_pair_checked(d_upd_, static_cast<size_t>(D), nullptr, 0u, "mtp_mqa_o_proj", err)) {
         return false;
     }
     if (mtp_.is_moe) {
@@ -2702,10 +2986,11 @@ bool NemoChonkEngine::run_mtp_tail(int slot, std::string& err) {
             err = "MTP post-attention add+rmsnorm failed";
             return false;
         }
-        const int n_ff = static_cast<int>(cfg_.intermediate_size);
+        const int n_ff = static_cast<int>(local_n_ff_);
         if (!run_dense_exl3(mtp_.dense_w1, d_cur_, d_ffn_mid_, 1, D, n_ff, err) ||
             !kernels::launch_clamped_relu_sqr(d_ffn_mid_, d_ffn_mid_, n_ff, clamp_scale, stream_) ||
-            !run_dense_exl3(mtp_.dense_w2, d_ffn_mid_, d_upd_, 1, n_ff, D, err)) {
+            !run_dense_exl3(mtp_.dense_w2, d_ffn_mid_, d_upd_, 1, n_ff, D, err) ||
+            !all_reduce_pair_checked(d_upd_, static_cast<size_t>(D), nullptr, 0u, "mtp_dense_ffn", err)) {
             return false;
         }
     }
@@ -2716,16 +3001,17 @@ bool NemoChonkEngine::run_mtp_tail(int slot, std::string& err) {
     }
     if (q1s_head_.ready()) {
         if (!kernels::launch_exl3_q1s_draft_head(
-                q1s_head_, d_h_out, argmax_scratch_.out_id, argmax_scratch_.out_prob, stream_)) {
+                q1s_head_, d_h_out, argmax_scratch_.out_id, argmax_scratch_.out_prob, stream_,
+                argmax_scratch_.out_max, argmax_scratch_.out_sum)) {
             err = "MTP launch_exl3_q1s_draft_head failed";
             return false;
         }
     } else {
-        if (!run_dense_exl3(lm_head_, d_h_out, d_logits_, 1, D, static_cast<int>(cfg_.vocab_size), err)) {
+        if (!run_dense_exl3(lm_head_, d_h_out, d_logits_, 1, D, static_cast<int>(local_vocab_), err)) {
             return false;
         }
         if (!kernels::launch_argmax_confidence(
-                d_logits_, static_cast<int>(cfg_.vocab_size), argmax_scratch_, stream_)) {
+                d_logits_, static_cast<int>(local_vocab_), argmax_scratch_, stream_)) {
             err = "MTP launch_argmax_confidence failed";
             return false;
         }
@@ -2789,7 +3075,7 @@ bool NemoChonkEngine::run_mqa_block(
     std::string& err,
     bool allow_aux) {
     const int D = static_cast<int>(cfg_.hidden_size);
-    const int n_heads = static_cast<int>(cfg_.num_attention_heads);
+    const int n_heads = static_cast<int>(local_mqa_heads_);
     const int head_dim = static_cast<int>(cfg_.head_dim);
     const int q_dim = n_heads * head_dim;
     const int kv_dim = static_cast<int>(cfg_.num_key_value_heads) * head_dim;
@@ -2940,7 +3226,9 @@ bool NemoChonkEngine::run_mqa_block(
     prof_begin(PROF_MQA_DENSE);
     const bool o_ok = run_dense_exl3(w.o_proj, d_mqa_out_, d_out, n_tokens, q_dim, D, err);
     prof_end();
-    return o_ok;
+    if (!o_ok) return false;
+    return all_reduce_pair_checked(d_out, static_cast<size_t>(n_tokens) * D,
+                                   nullptr, 0u, "mqa_o_proj", err);
 }
 
 bool NemoChonkEngine::launch_moe_routed_branch(
@@ -2949,7 +3237,8 @@ bool NemoChonkEngine::launch_moe_routed_branch(
     int n_tokens,
     int moe_slot,
     bool on_aux,
-    std::string& err) {
+    std::string& err,
+    bool apply_routed_norm) {
     const int D = static_cast<int>(cfg_.hidden_size);
     const int E = static_cast<int>(cfg_.num_routed_experts);
     const int top_k = static_cast<int>(cfg_.num_experts_per_tok);
@@ -3013,14 +3302,16 @@ bool NemoChonkEngine::launch_moe_routed_branch(
         err = std::string("launch_exl3_moe failed: ") + hipGetErrorString(moe_rc);
         return false;
     }
-    if (!on_aux) prof_begin(PROF_MOE_ROUTER_SHARED);
-    if (!kernels::launch_rmsnorm(d_latent_out_, w.routed_norm, d_latent_out_,
-                                 n_tokens, latent, rms_eps, s)) {
+    if (apply_routed_norm) {
+        if (!on_aux) prof_begin(PROF_MOE_ROUTER_SHARED);
+        if (!kernels::launch_rmsnorm(d_latent_out_, w.routed_norm, d_latent_out_,
+                                     n_tokens, latent, rms_eps, s)) {
+            if (!on_aux) prof_end();
+            err = "routed_expert_norm failed";
+            return false;
+        }
         if (!on_aux) prof_end();
-        err = "routed_expert_norm failed";
-        return false;
     }
-    if (!on_aux) prof_end();
     return true;
 }
 
@@ -3035,7 +3326,9 @@ bool NemoChonkEngine::run_moe_block(
     bool allow_aux) {
     const int D = static_cast<int>(cfg_.hidden_size);
     const int latent = static_cast<int>(cfg_.moe_expert_latent_dim);
-    const int moe_h = static_cast<int>(cfg_.moe_expert_hidden_dim);
+    const int routed_up_in = static_cast<int>(local_routed_up_in_);
+    const int moe_h = static_cast<int>(local_moe_h_);
+    const float rms_eps = static_cast<float>(cfg_.rms_norm_eps);
     const float clamp_scale = static_cast<float>(cfg_.squared_relu_tanh_clamp_scale);
 
     const bool use_aux = allow_aux && aux_stream_enabled() &&
@@ -3044,7 +3337,7 @@ bool NemoChonkEngine::run_moe_block(
 
     if (use_aux) {
         // Concurrent 2-stream HIP-Graph DAG: shared expert branch on aux_stream_ overlaps
-        // router, top-k, bucket-sort, routed_down, routed experts, and norms on stream_.
+        // router, top-k, bucket-sort, routed_down, routed experts, latent AllReduce, and norms on stream_.
         if (hipEventRecord(ev_fork_, stream_) != hipSuccess ||
             hipStreamWaitEvent(aux_stream_, ev_fork_, 0) != hipSuccess) {
             err = "MoE aux-stream fork failed";
@@ -3073,8 +3366,28 @@ bool NemoChonkEngine::run_moe_block(
     }
 
     // 1. Routed Shortcut MoE branch reads pre-attention shortcut input.
-    if (!launch_moe_routed_branch(w, d_shortcut_in, n_tokens, moe_slot, false, err)) {
+    if (!launch_moe_routed_branch(w, d_shortcut_in, n_tokens, moe_slot, false, err,
+                                  tp_size_ == 1u)) {
         return false;
+    }
+
+    const float* routed_src = d_latent_out_;
+    if (tp_size_ > 1u) {
+        if (!all_reduce_pair_checked(d_latent_out_, static_cast<size_t>(n_tokens) * latent,
+                                     nullptr, 0u, "moe_latent", err)) {
+            return false;
+        }
+        prof_begin(PROF_MOE_ROUTER_SHARED);
+        if (!kernels::launch_rmsnorm_slice(
+                d_latent_out_, w.routed_norm, d_latent_shard_,
+                n_tokens, latent, static_cast<int>(tp_rank_ * local_routed_up_in_),
+                routed_up_in, rms_eps, stream_)) {
+            prof_end();
+            err = "TP routed_expert_norm slice failed";
+            return false;
+        }
+        prof_end();
+        routed_src = d_latent_shard_;
     }
 
     prof_begin(PROF_MOE_ROUTER_SHARED);
@@ -3085,15 +3398,16 @@ bool NemoChonkEngine::run_moe_block(
             return false;
         }
         aux_guard.disarm();
-        if (!run_dense_exl3(w.routed_up, d_latent_out_, d_out, n_tokens, latent, D, err, true, 1.0f)) {
+        if (!run_dense_exl3(w.routed_up, routed_src, d_out, n_tokens, routed_up_in, D, err, true, 1.0f)) {
             prof_end();
             return false;
         }
         prof_end();
-        return true;
+        return all_reduce_pair_checked(d_out, static_cast<size_t>(n_tokens) * D,
+                                       nullptr, 0u, "moe_out", err);
     }
 
-    if (!run_dense_exl3(w.routed_up, d_latent_out_, d_out, n_tokens, latent, D, err)) {
+    if (!run_dense_exl3(w.routed_up, routed_src, d_out, n_tokens, routed_up_in, D, err)) {
         prof_end();
         return false;
     }
@@ -3114,7 +3428,8 @@ bool NemoChonkEngine::run_moe_block(
         return false;
     }
     prof_end();
-    return true;
+    return all_reduce_pair_checked(d_out, static_cast<size_t>(n_tokens) * D,
+                                   nullptr, 0u, "moe_out", err);
 }
 
 bool NemoChonkEngine::forward_trunk_chunk(
@@ -3128,14 +3443,14 @@ bool NemoChonkEngine::forward_trunk_chunk(
     float* d_hidden_out,
     std::string& err) {
     const int D = static_cast<int>(cfg_.hidden_size);
-    const int H_gdp = static_cast<int>(cfg_.num_qk_heads);
+    const int H_gdp = static_cast<int>(local_gdp_heads_);
     const int P = static_cast<int>(cfg_.num_householder);
     const int d_state = static_cast<int>(cfg_.qk_head_dim);
     const int v_hd = static_cast<int>(cfg_.v_head_dim);
     const int q_dim = H_gdp * d_state;
     const int k_dim = H_gdp * P * d_state;
-    const int v_dim = static_cast<int>(cfg_.num_v_heads) * P * v_hd;
-    const int g_dim = static_cast<int>(cfg_.num_v_heads) * v_hd;
+    const int v_dim = H_gdp * P * v_hd;
+    const int g_dim = H_gdp * v_hd;
     const float rms_eps = static_cast<float>(cfg_.rms_norm_eps);
     const float clamp_scale = static_cast<float>(cfg_.squared_relu_tanh_clamp_scale);
     const float decay_min = static_cast<float>(cfg_.gdp_decay_lower_bound);
@@ -3283,6 +3598,25 @@ bool NemoChonkEngine::forward_trunk_chunk(
             if (!o_ok) {
                 return false;
             }
+            if (tp_size_ > 1u) {
+                if (L.spec.ffn == loader::FfnType::Moe) {
+                    if (!launch_moe_routed_branch(L.moe, d_shortcut_, n_tokens, L.moe_slot, false,
+                                                  err, false)) {
+                        return false;
+                    }
+                    const size_t latent = static_cast<size_t>(cfg_.moe_expert_latent_dim);
+                    if (!all_reduce_pair_checked(d_upd_, static_cast<size_t>(n_tokens) * D,
+                                                 d_latent_out_, static_cast<size_t>(n_tokens) * latent,
+                                                 "prefill_gdp_moe_pair", err)) {
+                        return false;
+                    }
+                } else {
+                    if (!all_reduce_pair_checked(d_upd_, static_cast<size_t>(n_tokens) * D,
+                                                 nullptr, 0u, "prefill_gdp_o_proj", err)) {
+                        return false;
+                    }
+                }
+            }
         } else {
             if (!run_mqa_block(L.mqa, d_cur_, session.mqa_cache[L.mqa_slot],
                                d_upd_, pos0, n_tokens, static_cast<int>(cfg_.dsa_topk),
@@ -3311,7 +3645,7 @@ bool NemoChonkEngine::forward_trunk_chunk(
 
         if (L.spec.ffn == loader::FfnType::Dense) {
             prof_begin(PROF_DENSE_FFN);
-            const int n_ff = static_cast<int>(cfg_.intermediate_size);
+            const int n_ff = static_cast<int>(local_n_ff_);
             if (!run_dense_exl3(L.dense_w1, d_cur_, d_ffn_mid_, n_tokens, D, n_ff, err)) {
                 prof_end();
                 return false;
@@ -3328,6 +3662,34 @@ bool NemoChonkEngine::forward_trunk_chunk(
                 return false;
             }
             prof_end();
+            if (!all_reduce_pair_checked(d_upd_, static_cast<size_t>(n_tokens) * D,
+                                         nullptr, 0u, "prefill_dense_ffn", err)) {
+                return false;
+            }
+        } else if (tp_size_ > 1u && L.spec.mixer == loader::MixerType::Gdp) {
+            // d_latent_out_ was already computed & reduced with GDP o_proj above.
+            const int latent = static_cast<int>(cfg_.moe_expert_latent_dim);
+            const int routed_up_in = static_cast<int>(local_routed_up_in_);
+            const int moe_h = static_cast<int>(local_moe_h_);
+            prof_begin(PROF_MOE_ROUTER_SHARED);
+            if (!kernels::launch_rmsnorm_slice(
+                    d_latent_out_, L.moe.routed_norm, d_latent_shard_,
+                    n_tokens, latent, static_cast<int>(tp_rank_ * local_routed_up_in_),
+                    routed_up_in, rms_eps, stream_) ||
+                !run_dense_exl3(L.moe.routed_up, d_latent_shard_, d_upd_, n_tokens, routed_up_in, D, err) ||
+                !run_dense_exl3(L.moe.shared_w1, d_cur_, d_ffn_mid_, n_tokens, D, moe_h, err) ||
+                !kernels::launch_clamped_relu_sqr(
+                    d_ffn_mid_, d_ffn_mid_, static_cast<size_t>(n_tokens) * moe_h, clamp_scale, stream_) ||
+                !run_dense_exl3(L.moe.shared_w2, d_ffn_mid_, d_upd_, n_tokens, moe_h, D, err, true, 1.0f)) {
+                prof_end();
+                if (err.empty()) err = "prefill TP MoE post-reduce failed";
+                return false;
+            }
+            prof_end();
+            if (!all_reduce_pair_checked(d_upd_, static_cast<size_t>(n_tokens) * D,
+                                         nullptr, 0u, "prefill_moe_out", err)) {
+                return false;
+            }
         } else {
             if (!run_moe_block(L.moe, d_cur_, d_shortcut_, d_upd_, n_tokens, err, L.moe_slot, false)) {
                 return false;
@@ -3364,7 +3726,7 @@ bool NemoChonkEngine::forward_trunk_chunk(
             ? d_cur_
             : (d_cur_ + static_cast<size_t>(n_tokens - 1) * D);
         const bool ok = run_dense_exl3(lm_head_, h_src, d_logits_out,
-                                       n_out, D, static_cast<int>(cfg_.vocab_size), err,
+                                       n_out, D, static_cast<int>(local_vocab_), err,
                                        d_logits_out != session.d_last_logits);
         prof_end();
         if (!ok) {
@@ -3386,9 +3748,9 @@ bool NemoChonkEngine::restore_gdp_step(
     }
     const size_t conv_elems = static_cast<size_t>(cfg_.conv_kernel_size - 1u) * gdp_channels_;
     const size_t ssm_elems =
-        static_cast<size_t>(cfg_.num_qk_heads) * cfg_.qk_head_dim * cfg_.v_head_dim;
+        static_cast<size_t>(local_gdp_heads_) * cfg_.qk_head_dim * cfg_.v_head_dim;
     const size_t replay_toks = static_cast<size_t>(kMaxVerifyTokens - 2);
-    const int H_gdp = static_cast<int>(cfg_.num_qk_heads);
+    const int H_gdp = static_cast<int>(local_gdp_heads_);
     const int P = static_cast<int>(cfg_.num_householder);
     const int d_state = static_cast<int>(cfg_.qk_head_dim);
     const int v_hd = static_cast<int>(cfg_.v_head_dim);
@@ -3438,17 +3800,38 @@ bool NemoChonkEngine::forward_mtp_cache_only(
         return ok;
     };
 
-    if (hipMemcpyAsync(d_tokens_, host_tokens, static_cast<size_t>(n_tokens) * sizeof(uint32_t),
-                       hipMemcpyHostToDevice, stream_) != hipSuccess ||
-        kernels::launch_exl3_embed_lookup(
-            embed_, d_tokens_, static_cast<uint32_t>(n_tokens), d_cur_, stream_) != hipSuccess ||
-        !kernels::launch_mtp_concat_norms(
-            d_cur_, mtp_.pre_fc_norm_embed, d_h_in, mtp_.pre_fc_norm_hidden,
-            d_mtp_concat_, n_tokens, D, rms_eps, stream_)) {
-        err = "MTP cache-only embed/concat failed";
-        return finish(false);
+    if (tp_size_ == 1u) {
+        if (hipMemcpyAsync(d_tokens_, host_tokens, static_cast<size_t>(n_tokens) * sizeof(uint32_t),
+                           hipMemcpyHostToDevice, stream_) != hipSuccess ||
+            kernels::launch_exl3_embed_lookup(
+                embed_, d_tokens_, static_cast<uint32_t>(n_tokens), d_cur_, stream_) != hipSuccess ||
+            !kernels::launch_mtp_concat_norms(
+                d_cur_, mtp_.pre_fc_norm_embed, d_h_in, mtp_.pre_fc_norm_hidden,
+                d_mtp_concat_, n_tokens, D, rms_eps, stream_)) {
+            err = "MTP cache-only embed/concat failed";
+            return finish(false);
+        }
+    } else if (tp_rank_ == 0u) {
+        if (hipMemcpyAsync(d_tokens_, host_tokens, static_cast<size_t>(n_tokens) * sizeof(uint32_t),
+                           hipMemcpyHostToDevice, stream_) != hipSuccess ||
+            kernels::launch_exl3_embed_lookup(
+                embed_, d_tokens_, static_cast<uint32_t>(n_tokens), d_cur_, stream_) != hipSuccess ||
+            !kernels::launch_rmsnorm(d_cur_, mtp_.pre_fc_norm_embed, d_mtp_concat_, n_tokens, D,
+                                     rms_eps, stream_)) {
+            err = "MTP cache-only rank0 embed/norm failed";
+            return finish(false);
+        }
+    } else {
+        if (!kernels::launch_rmsnorm(d_h_in, mtp_.pre_fc_norm_hidden, d_mtp_concat_, n_tokens, D,
+                                     rms_eps, stream_)) {
+            err = "MTP cache-only rank1 hidden norm failed";
+            return finish(false);
+        }
     }
-    if (!run_dense_exl3(mtp_.fc, d_mtp_concat_, d_mtp_x_, n_tokens, 2 * D, D, err)) {
+    if (!run_dense_exl3(mtp_.fc, d_mtp_concat_, d_mtp_x_, n_tokens,
+                        static_cast<int>(local_mtp_fc_in_), D, err) ||
+        !all_reduce_pair_checked(d_mtp_x_, static_cast<size_t>(n_tokens) * D,
+                                 nullptr, 0u, "mtp_cache_fc", err)) {
         return finish(false);
     }
     if (!kernels::launch_rmsnorm(d_mtp_x_, mtp_.attn_norm, d_cur_, n_tokens, D, rms_eps, stream_)) {
@@ -3479,7 +3862,7 @@ bool NemoChonkEngine::forward_mtp_greedy(
         return false;
     }
     const int D = static_cast<int>(cfg_.hidden_size);
-    const int n_heads = static_cast<int>(cfg_.num_attention_heads);
+    const int n_heads = static_cast<int>(local_mqa_heads_);
     const int head_dim = static_cast<int>(cfg_.head_dim);
     const int idx_h = static_cast<int>(cfg_.dsa_n_heads);
     const int idx_d = static_cast<int>(cfg_.dsa_head_dim);
@@ -3597,38 +3980,105 @@ bool NemoChonkEngine::forward_mtp_greedy(
     return finish(true);
 }
 
-bool NemoChonkEngine::read_argmax_conf(uint32_t* out_token, float* out_prob, std::string& err) {
-    int32_t best = 0;
-    float prob = 0.0f;
-    if (hipMemcpyAsync(&best, argmax_scratch_.out_id, sizeof(int32_t),
+bool NemoChonkEngine::read_argmax_conf_batch(
+    int n_rows,
+    uint32_t* out_tokens,
+    float* out_probs,
+    std::string& err) {
+    if (n_rows <= 0 || n_rows > kMaxVerifyTokens || out_tokens == nullptr) {
+        err = "read_argmax_conf_batch invalid args";
+        return false;
+    }
+    int32_t local_ids[kMaxVerifyTokens] = {};
+    float local_probs[kMaxVerifyTokens] = {};
+    float local_max[kMaxVerifyTokens] = {};
+    float local_sum[kMaxVerifyTokens] = {};
+    const bool need_merge = (tp_size_ > 1u);
+    if (hipMemcpyAsync(local_ids, argmax_scratch_.out_id,
+                       static_cast<size_t>(n_rows) * sizeof(int32_t),
                        hipMemcpyDeviceToHost, stream_) != hipSuccess ||
-        (out_prob != nullptr &&
-         hipMemcpyAsync(&prob, argmax_scratch_.out_prob, sizeof(float),
+        ((!need_merge && out_probs != nullptr) &&
+         hipMemcpyAsync(local_probs, argmax_scratch_.out_prob,
+                        static_cast<size_t>(n_rows) * sizeof(float),
                         hipMemcpyDeviceToHost, stream_) != hipSuccess) ||
+        (need_merge &&
+         (hipMemcpyAsync(local_max, argmax_scratch_.out_max,
+                         static_cast<size_t>(n_rows) * sizeof(float),
+                         hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+          hipMemcpyAsync(local_sum, argmax_scratch_.out_sum,
+                         static_cast<size_t>(n_rows) * sizeof(float),
+                         hipMemcpyDeviceToHost, stream_) != hipSuccess)) ||
         hipStreamSynchronize(stream_) != hipSuccess) {
         err = "argmax_conf D2H copy failed";
         return false;
     }
-    *out_token = static_cast<uint32_t>(std::max<int32_t>(0, best));
-    if (out_prob != nullptr) *out_prob = prob;
+    if (need_merge && comm_->check_device_error() != SPULE_OK) {
+        err = "RDMA doorbell device error detected during argmax sync";
+        return false;
+    }
+    if (!need_merge) {
+        for (int i = 0; i < n_rows; ++i) {
+            out_tokens[i] = static_cast<uint32_t>(std::max<int32_t>(0, local_ids[i]));
+            if (out_probs != nullptr) out_probs[i] = local_probs[i];
+        }
+        return true;
+    }
+
+    struct ShardArgmax {
+        uint32_t global_id;
+        float max_val;
+        float sum_exp;
+        uint32_t pad;
+    };
+    ShardArgmax mine[kMaxVerifyTokens];
+    ShardArgmax gathered[2 * kMaxVerifyTokens];
+    for (int i = 0; i < n_rows; ++i) {
+        const uint32_t lid = static_cast<uint32_t>(std::max<int32_t>(0, local_ids[i]));
+        mine[i] = ShardArgmax{vocab_offset_ + lid, local_max[i], local_sum[i], 0u};
+    }
+    const SpuleStatus st = comm_->all_gather_host(
+        mine, gathered, static_cast<size_t>(n_rows) * sizeof(ShardArgmax));
+    if (st != SPULE_OK) {
+        err = "distributed argmax all_gather_host failed";
+        return false;
+    }
+    for (int i = 0; i < n_rows; ++i) {
+        const ShardArgmax& r0 = gathered[i];
+        const ShardArgmax& r1 = gathered[n_rows + i];
+        const bool v0 = (r0.sum_exp > 0.0f) && !std::isnan(r0.max_val);
+        const bool v1 = (r1.sum_exp > 0.0f) && !std::isnan(r1.max_val);
+        const bool r1_wins =
+            v1 && (!v0 || r1.max_val > r0.max_val ||
+                   (r1.max_val == r0.max_val && r1.global_id < r0.global_id));
+        const ShardArgmax& win = r1_wins ? r1 : r0;
+        const ShardArgmax& lose = r1_wins ? r0 : r1;
+        out_tokens[i] = (v0 || v1) ? win.global_id : 0u;
+        if (out_probs != nullptr) {
+            float z = (v0 || v1) ? win.sum_exp : 0.0f;
+            const bool lose_valid = r1_wins ? v0 : v1;
+            if (lose_valid && std::isfinite(win.max_val) && std::isfinite(lose.max_val)) {
+                const float diff = lose.max_val - win.max_val;
+                if (diff > -80.0f) {
+                    z += lose.sum_exp * std::exp(diff);
+                }
+            }
+            out_probs[i] = (z > 0.0f && std::isfinite(z)) ? std::min(1.0f, 1.0f / z) : 0.0f;
+        }
+    }
     return true;
+}
+
+bool NemoChonkEngine::read_argmax_conf(uint32_t* out_token, float* out_prob, std::string& err) {
+    return read_argmax_conf_batch(1, out_token, out_prob, err);
 }
 
 bool NemoChonkEngine::argmax_gpu(const float* d_logits, uint32_t* out_token, std::string& err) {
     if (!kernels::launch_argmax_confidence(
-            d_logits, static_cast<int>(cfg_.vocab_size), argmax_scratch_, stream_)) {
+            d_logits, static_cast<int>(local_vocab_), argmax_scratch_, stream_)) {
         err = "launch_argmax_confidence failed";
         return false;
     }
-    int32_t best = 0;
-    if (hipMemcpyAsync(&best, argmax_scratch_.out_id, sizeof(int32_t),
-                       hipMemcpyDeviceToHost, stream_) != hipSuccess ||
-        hipStreamSynchronize(stream_) != hipSuccess) {
-        err = "argmax D2H copy failed";
-        return false;
-    }
-    *out_token = static_cast<uint32_t>(std::max<int32_t>(0, best));
-    return true;
+    return read_argmax_conf_batch(1, out_token, nullptr, err);
 }
 
 bool NemoChonkEngine::sample_logits(
@@ -3641,12 +4091,17 @@ bool NemoChonkEngine::sample_logits(
         return argmax_gpu(d_logits, out_token, err);
     }
 
-    const size_t vocab = cfg_.vocab_size;
-    std::vector<float> logits(vocab);
-    if (hipMemcpyAsync(logits.data(), d_logits, vocab * sizeof(float),
+    const size_t local_v = local_vocab_;
+    const size_t full_v = cfg_.vocab_size;
+    std::vector<float> local_logits(local_v);
+    if (hipMemcpyAsync(local_logits.data(), d_logits, local_v * sizeof(float),
                        hipMemcpyDeviceToHost, stream_) != hipSuccess ||
         hipStreamSynchronize(stream_) != hipSuccess) {
         err = "logits D2H copy failed";
+        return false;
+    }
+    if (tp_size_ > 1u && comm_->check_device_error() != SPULE_OK) {
+        err = "RDMA doorbell device error detected during sample_logits";
         return false;
     }
 
@@ -3655,87 +4110,131 @@ bool NemoChonkEngine::sample_logits(
             ? std::min<size_t>(params.repeat_last_n, session.recent_tokens.size())
             : session.recent_tokens.size();
         const size_t start = session.recent_tokens.size() - win;
-        std::vector<uint8_t> seen(vocab, 0);
+        std::vector<uint8_t> seen(local_v, 0);
         for (size_t i = start; i < session.recent_tokens.size(); ++i) {
             const uint32_t tok = session.recent_tokens[i];
-            if (tok < vocab && !seen[tok]) {
-                seen[tok] = 1;
-                float& lv = logits[tok];
-                lv = (lv > 0.0f) ? (lv / params.repeat_penalty) : (lv * params.repeat_penalty);
+            if (tok >= vocab_offset_ && tok < vocab_offset_ + local_v) {
+                const size_t loc = tok - vocab_offset_;
+                if (!seen[loc]) {
+                    seen[loc] = 1;
+                    float& lv = local_logits[loc];
+                    lv = (lv > 0.0f) ? (lv / params.repeat_penalty) : (lv * params.repeat_penalty);
+                }
             }
         }
     }
 
     if (params.temperature <= 0.0f) {
-        uint32_t best = 0;
-        float best_v = logits[0];
-        for (size_t i = 1; i < vocab; ++i) {
-            if (logits[i] > best_v) {
-                best_v = logits[i];
-                best = static_cast<uint32_t>(i);
+        uint32_t best = vocab_offset_;
+        float best_v = local_logits[0];
+        for (size_t i = 1; i < local_v; ++i) {
+            if (local_logits[i] > best_v) {
+                best_v = local_logits[i];
+                best = vocab_offset_ + static_cast<uint32_t>(i);
             }
+        }
+        if (tp_size_ > 1u) {
+            struct ShardMax {
+                uint32_t id;
+                float val;
+            };
+            ShardMax mine{best, best_v};
+            ShardMax both[2];
+            if (comm_->all_gather_host(&mine, both, sizeof(ShardMax)) != SPULE_OK) {
+                err = "distributed greedy repeat_penalty all_gather_host failed";
+                return false;
+            }
+            const bool r1_wins =
+                !std::isnan(both[1].val) &&
+                (std::isnan(both[0].val) || both[1].val > both[0].val ||
+                 (both[1].val == both[0].val && both[1].id < both[0].id));
+            best = r1_wins ? both[1].id : both[0].id;
         }
         *out_token = best;
         return true;
     }
 
-    if (!session.rng_seeded && params.seed != 0) {
-        session.rng_state = params.seed;
-        session.rng_seeded = true;
+    std::vector<float> full_logits;
+    const std::vector<float>* logits_ptr = &local_logits;
+    if (tp_size_ > 1u) {
+        full_logits.resize(full_v);
+        if (comm_->all_gather_host(local_logits.data(), full_logits.data(),
+                                   local_v * sizeof(float)) != SPULE_OK) {
+            err = "distributed stochastic sampling all_gather_host failed";
+            return false;
+        }
+        logits_ptr = &full_logits;
     }
 
-    const float inv_t = 1.0f / params.temperature;
-    std::vector<int32_t> order(vocab);
-    std::iota(order.begin(), order.end(), 0);
-    auto cmp_logit = [&](int32_t a, int32_t b) {
-        const float va = std::isnan(logits[a]) ? -std::numeric_limits<float>::infinity() : logits[a];
-        const float vb = std::isnan(logits[b]) ? -std::numeric_limits<float>::infinity() : logits[b];
-        if (va != vb) return va > vb;
-        return a < b;
-    };
-    size_t k = vocab;
-    if (params.top_k > 0 && params.top_k < vocab) {
-        k = params.top_k;
-        std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k), order.end(),
-                          cmp_logit);
-    } else {
-        std::sort(order.begin(), order.end(), cmp_logit);
-    }
+    uint32_t picked = 0u;
+    if (tp_size_ == 1u || tp_rank_ == 0u) {
+        const std::vector<float>& logits = *logits_ptr;
+        const size_t vocab = full_v;
+        if (!session.rng_seeded && params.seed != 0) {
+            session.rng_state = params.seed;
+            session.rng_seeded = true;
+        }
 
-    const float max_l = logits[order[0]] * inv_t;
-    if (!std::isfinite(max_l)) {
-        *out_token = static_cast<uint32_t>(order[0]);
-        return true;
-    }
-    std::vector<double> probs(k);
-    double sum = 0.0;
-    for (size_t i = 0; i < k; ++i) {
-        const double p = std::exp(static_cast<double>(logits[order[i]] * inv_t - max_l));
-        probs[i] = p;
-        sum += p;
-    }
-    const double p0 = (sum > 0.0) ? (probs[0] / sum) : 1.0;
-    size_t keep = 0;
-    double cum = 0.0;
-    for (size_t i = 0; i < k; ++i) {
-        const double pn = (sum > 0.0) ? (probs[i] / sum) : 0.0;
-        if (params.min_p > 0.0f && i > 0 && pn < static_cast<double>(params.min_p) * p0) {
-            break;
+        const float inv_t = 1.0f / params.temperature;
+        std::vector<int32_t> order(vocab);
+        std::iota(order.begin(), order.end(), 0);
+        auto cmp_logit = [&](int32_t a, int32_t b) {
+            const float va = std::isnan(logits[a]) ? -std::numeric_limits<float>::infinity() : logits[a];
+            const float vb = std::isnan(logits[b]) ? -std::numeric_limits<float>::infinity() : logits[b];
+            if (va != vb) return va > vb;
+            return a < b;
+        };
+        size_t k = vocab;
+        if (params.top_k > 0 && params.top_k < vocab) {
+            k = params.top_k;
+            std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k),
+                              order.end(), cmp_logit);
+        } else {
+            std::sort(order.begin(), order.end(), cmp_logit);
         }
-        cum += pn;
-        keep = i + 1;
-        if (params.top_p > 0.0f && params.top_p < 1.0f && cum >= static_cast<double>(params.top_p)) {
-            break;
+
+        const float max_l = logits[order[0]] * inv_t;
+        if (!std::isfinite(max_l)) {
+            picked = static_cast<uint32_t>(order[0]);
+        } else {
+            std::vector<double> probs(k);
+            double sum = 0.0;
+            for (size_t i = 0; i < k; ++i) {
+                const double p = std::exp(static_cast<double>(logits[order[i]] * inv_t - max_l));
+                probs[i] = p;
+                sum += p;
+            }
+            const double p0 = (sum > 0.0) ? (probs[0] / sum) : 1.0;
+            size_t keep = 0;
+            double cum = 0.0;
+            for (size_t i = 0; i < k; ++i) {
+                const double pn = (sum > 0.0) ? (probs[i] / sum) : 0.0;
+                if (params.min_p > 0.0f && i > 0 && pn < static_cast<double>(params.min_p) * p0) {
+                    break;
+                }
+                cum += pn;
+                keep = i + 1;
+                if (params.top_p > 0.0f && params.top_p < 1.0f &&
+                    cum >= static_cast<double>(params.top_p)) {
+                    break;
+                }
+            }
+            const double r = rand_uniform01(session.rng_state) * cum;
+            double acc = 0.0;
+            picked = static_cast<uint32_t>(order[0]);
+            for (size_t i = 0; i < keep; ++i) {
+                acc += (sum > 0.0) ? (probs[i] / sum) : 0.0;
+                if (acc >= r) {
+                    picked = static_cast<uint32_t>(order[i]);
+                    break;
+                }
+            }
         }
     }
-    const double r = rand_uniform01(session.rng_state) * cum;
-    double acc = 0.0;
-    uint32_t picked = static_cast<uint32_t>(order[0]);
-    for (size_t i = 0; i < keep; ++i) {
-        acc += (sum > 0.0) ? (probs[i] / sum) : 0.0;
-        if (acc >= r) {
-            picked = static_cast<uint32_t>(order[i]);
-            break;
+    if (tp_size_ > 1u) {
+        if (comm_->broadcast_host(&picked, sizeof(uint32_t), 0u) != SPULE_OK) {
+            err = "distributed sampling broadcast_host failed";
+            return false;
         }
     }
     *out_token = picked;
@@ -3756,7 +4255,7 @@ SpuleStatus NemoChonkEngine::create_session(
 
     const size_t conv_elems = static_cast<size_t>(cfg_.conv_kernel_size - 1u) * gdp_channels_;
     const size_t ssm_elems =
-        static_cast<size_t>(cfg_.num_qk_heads) * cfg_.qk_head_dim * cfg_.v_head_dim;
+        static_cast<size_t>(local_gdp_heads_) * cfg_.qk_head_dim * cfg_.v_head_dim;
     s->gdp_conv_state.assign(n_gdp_, nullptr);
     s->gdp_ssm_state.assign(n_gdp_, nullptr);
     for (uint32_t g = 0; g < n_gdp_; ++g) {
@@ -3783,7 +4282,7 @@ SpuleStatus NemoChonkEngine::create_session(
         }
     }
     if (hipMalloc(&s->d_last_hidden, static_cast<size_t>(cfg_.hidden_size) * sizeof(float)) != hipSuccess ||
-        hipMalloc(&s->d_last_logits, static_cast<size_t>(cfg_.vocab_size) * sizeof(float)) != hipSuccess) {
+        hipMalloc(&s->d_last_logits, static_cast<size_t>(local_vocab_) * sizeof(float)) != hipSuccess) {
         sync_stream();
         err = "out of memory allocating session tail buffers";
         return SPULE_ERR_OUT_OF_MEMORY;
@@ -3843,7 +4342,7 @@ SpuleStatus NemoChonkEngine::fork_session(
     const size_t conv_bytes =
         static_cast<size_t>(cfg_.conv_kernel_size - 1u) * gdp_channels_ * sizeof(float);
     const size_t ssm_bytes =
-        static_cast<size_t>(cfg_.num_qk_heads) * cfg_.qk_head_dim * cfg_.v_head_dim * sizeof(float);
+        static_cast<size_t>(local_gdp_heads_) * cfg_.qk_head_dim * cfg_.v_head_dim * sizeof(float);
 
     if (src.pos > 0) {
         for (uint32_t g = 0; g < n_gdp_; ++g) {
@@ -3897,7 +4396,7 @@ SpuleStatus NemoChonkEngine::fork_session(
     }
     if (src.has_pending_logits) {
         if (hipMemcpyAsync(dst->d_last_logits, src.d_last_logits,
-                           static_cast<size_t>(cfg_.vocab_size) * sizeof(float),
+                           static_cast<size_t>(local_vocab_) * sizeof(float),
                            hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
             sync_stream();
             err = "fork last_logits copy failed";
@@ -3931,7 +4430,7 @@ SpuleStatus NemoChonkEngine::reset_session(NemoChonkSession& session, std::strin
     const size_t conv_bytes =
         static_cast<size_t>(cfg_.conv_kernel_size - 1u) * gdp_channels_ * sizeof(float);
     const size_t ssm_bytes =
-        static_cast<size_t>(cfg_.num_qk_heads) * cfg_.qk_head_dim * cfg_.v_head_dim * sizeof(float);
+        static_cast<size_t>(local_gdp_heads_) * cfg_.qk_head_dim * cfg_.v_head_dim * sizeof(float);
     for (uint32_t g = 0; g < n_gdp_; ++g) {
         if (hipMemsetAsync(session.gdp_conv_state[g], 0, conv_bytes, stream_) != hipSuccess ||
             hipMemsetAsync(session.gdp_ssm_state[g], 0, ssm_bytes, stream_) != hipSuccess) {
@@ -4028,6 +4527,13 @@ SpuleStatus NemoChonkEngine::prefill(
         prof_reset_totals();
     }
     session.has_pending_logits = false;
+    if (comm_) comm_->set_cancel_flag(cancel);
+    struct PrefillCancelGuard {
+        dist::Comm* c = nullptr;
+        ~PrefillCancelGuard() noexcept {
+            if (c) c->set_cancel_flag(nullptr);
+        }
+    } cancel_guard{comm_};
     auto fail_hip = [&]() -> SpuleStatus {
         sync_stream();
         engine_poisoned_ = true;
@@ -4077,6 +4583,13 @@ SpuleStatus NemoChonkEngine::prefill(
         err = "hipStreamSynchronize failed after prefill";
         return fail_hip();
     }
+    if (tp_size_ > 1u && comm_->check_device_error() != SPULE_OK) {
+        err = "RDMA doorbell device error detected after prefill";
+        return fail_hip();
+    }
+    if (comm_ && telemetry_level_ > 0) {
+        comm_->reset_stats();
+    }
     const auto t1 = std::chrono::steady_clock::now();
     if (profile_enabled_) {
         prof_print("prefill", 1u, static_cast<uint32_t>(total));
@@ -4123,6 +4636,14 @@ SpuleStatus NemoChonkEngine::decode_step(
         err = "decode_step called before prefill";
         return SPULE_ERR_INVALID_ARG;
     }
+
+    if (comm_) comm_->set_cancel_flag(cancel);
+    struct DecodeCancelGuard {
+        dist::Comm* c = nullptr;
+        ~DecodeCancelGuard() noexcept {
+            if (c) c->set_cancel_flag(nullptr);
+        }
+    } cancel_guard{comm_};
 
     auto fail_hip = [&]() -> SpuleStatus {
         sync_stream();
@@ -4301,31 +4822,25 @@ SpuleStatus NemoChonkEngine::decode_step(
         return fail_hip();
     }
 
-    uint32_t target_tok[kMaxVerifyTokens];
-    int32_t best_ids[kMaxVerifyTokens] = {};
+    uint32_t target_tok[kMaxVerifyTokens] = {};
     for (int i = 0; i < n_verify; ++i) {
         kernels::ArgmaxScratch sc = argmax_scratch_;
         sc.out_id = argmax_scratch_.out_id + i;
         sc.out_prob = argmax_scratch_.out_prob + i;
+        sc.out_max = argmax_scratch_.out_max + i;
+        sc.out_sum = argmax_scratch_.out_sum + i;
         if (!kernels::launch_argmax_confidence(
-                d_logits_ + static_cast<size_t>(i) * cfg_.vocab_size,
-                static_cast<int>(cfg_.vocab_size), sc, stream_)) {
+                d_logits_ + static_cast<size_t>(i) * local_vocab_,
+                static_cast<int>(local_vocab_), sc, stream_)) {
             err = "launch_argmax_confidence failed";
             return fail_hip();
         }
     }
-    if (hipMemcpyAsync(best_ids, argmax_scratch_.out_id,
-                       static_cast<size_t>(n_verify) * sizeof(int32_t),
-                       hipMemcpyDeviceToHost, stream_) != hipSuccess ||
-        hipStreamSynchronize(stream_) != hipSuccess) {
-        err = "batched argmax D2H copy failed";
+    if (!read_argmax_conf_batch(n_verify, target_tok, nullptr, err)) {
         return fail_hip();
     }
     const auto tv1 = std::chrono::steady_clock::now();
     const double verify_ms = ms_between(td1, tv1);
-    for (int i = 0; i < n_verify; ++i) {
-        target_tok[i] = static_cast<uint32_t>(std::max<int32_t>(0, best_ids[i]));
-    }
 
     uint32_t accepted = 0;
     while (accepted < k_drafted && target_tok[accepted] == verify_tokens[accepted + 1u]) {
@@ -4364,6 +4879,10 @@ SpuleStatus NemoChonkEngine::decode_step(
     }
     if (hipStreamSynchronize(stream_) != hipSuccess) {
         err = "hipStreamSynchronize failed after MTP verify";
+        return fail_hip();
+    }
+    if (tp_size_ > 1u && comm_->check_device_error() != SPULE_OK) {
+        err = "RDMA doorbell device error detected after MTP verify";
         return fail_hip();
     }
     const auto tp1 = std::chrono::steady_clock::now();

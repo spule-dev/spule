@@ -15,6 +15,18 @@
 
 namespace spule::loader {
 
+enum class ShardMode : uint8_t {
+    Replicated = 0,
+    ColumnParallel = 1,  // split output_dim N across world_size
+    RowParallel = 2,     // split input_dim I across world_size
+};
+
+struct ShardSpec {
+    ShardMode mode = ShardMode::Replicated;
+    uint32_t rank = 0;
+    uint32_t world_size = 1;
+};
+
 struct Exl3LinearSpec {
     std::string prefix;
     uint32_t input_dim = 0;   // I (columns)
@@ -70,7 +82,8 @@ bool prepare_dense_exl3_linear(
     const Exl3LinearSpec& spec,
     hipStream_t stream,
     strix_weights* out,
-    std::string& err);
+    std::string& err,
+    const ShardSpec& shard = {});
 
 }  // namespace spule::loader
 

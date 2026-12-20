@@ -402,24 +402,97 @@ bool prepare_dense_exl3_linear(
     const Exl3LinearSpec& spec,
     hipStream_t stream,
     strix_weights* out,
-    std::string& err) {
+    std::string& err,
+    const ShardSpec& shard) {
     if (!ctx || !out || !spec.trellis || !spec.suh || !spec.svh) {
         err = "invalid arguments to prepare_dense_exl3_linear";
         return false;
     }
+    if (shard.world_size == 0u || shard.rank >= shard.world_size) {
+        err = "invalid shard rank/world_size for " + spec.prefix;
+        return false;
+    }
+
+    const bool do_shard = (shard.world_size > 1u && shard.mode != ShardMode::Replicated);
+    uint32_t local_in = spec.input_dim;
+    uint32_t local_out = spec.output_dim;
+    std::vector<uint8_t> trellis_buf;
+    const uint8_t* trellis_ptr = spec.trellis->data;
+    uint64_t trellis_bytes = static_cast<uint64_t>(spec.trellis->nbytes);
+    const uint8_t* suh_ptr = spec.suh->data;
+    uint64_t suh_bytes = static_cast<uint64_t>(spec.suh->nbytes);
+    const uint8_t* svh_ptr = spec.svh->data;
+    uint64_t svh_bytes = static_cast<uint64_t>(spec.svh->nbytes);
+    size_t bias_offset_elems = 0u;
+    bool include_bias = (spec.bias != nullptr);
+
+    if (do_shard && shard.mode == ShardMode::RowParallel) {
+        if ((spec.input_dim % shard.world_size) != 0u) {
+            err = "RowParallel input_dim not divisible by world_size for " + spec.prefix;
+            return false;
+        }
+        local_in = spec.input_dim / shard.world_size;
+        if ((local_in % 128u) != 0u) {
+            err = "RowParallel local input_dim must be a multiple of 128 for " + spec.prefix;
+            return false;
+        }
+        if ((spec.trellis->nbytes % shard.world_size) != 0u) {
+            err = "RowParallel trellis byte size not divisible by world_size for " + spec.prefix;
+            return false;
+        }
+        trellis_bytes = static_cast<uint64_t>(spec.trellis->nbytes / shard.world_size);
+        trellis_ptr = spec.trellis->data + static_cast<size_t>(shard.rank) * trellis_bytes;
+        suh_bytes = static_cast<uint64_t>(local_in) * sizeof(uint16_t);
+        suh_ptr = spec.suh->data + static_cast<size_t>(shard.rank) * suh_bytes;
+        include_bias = (spec.bias != nullptr && shard.rank == 0u);
+    } else if (do_shard && shard.mode == ShardMode::ColumnParallel) {
+        if ((spec.output_dim % shard.world_size) != 0u) {
+            err = "ColumnParallel output_dim not divisible by world_size for " + spec.prefix;
+            return false;
+        }
+        local_out = spec.output_dim / shard.world_size;
+        if ((local_out % 128u) != 0u) {
+            err = "ColumnParallel local output_dim must be a multiple of 128 for " + spec.prefix;
+            return false;
+        }
+        const size_t n_ti = static_cast<size_t>(spec.input_dim) / 16u;
+        const size_t full_row_bytes =
+            static_cast<size_t>(spec.output_dim / 16u) * static_cast<size_t>(spec.bits * 16u) *
+            sizeof(uint16_t);
+        const size_t local_row_bytes =
+            static_cast<size_t>(local_out / 16u) * static_cast<size_t>(spec.bits * 16u) *
+            sizeof(uint16_t);
+        if (spec.trellis->nbytes != n_ti * full_row_bytes) {
+            err = "ColumnParallel trellis byte size mismatch for " + spec.prefix;
+            return false;
+        }
+        trellis_bytes = static_cast<uint64_t>(n_ti) * static_cast<uint64_t>(local_row_bytes);
+        trellis_buf.resize(static_cast<size_t>(trellis_bytes));
+        const size_t col_byte_off = static_cast<size_t>(shard.rank) * local_row_bytes;
+        for (size_t ti = 0; ti < n_ti; ++ti) {
+            std::memcpy(
+                trellis_buf.data() + ti * local_row_bytes,
+                spec.trellis->data + ti * full_row_bytes + col_byte_off,
+                local_row_bytes);
+        }
+        trellis_ptr = trellis_buf.data();
+        svh_bytes = static_cast<uint64_t>(local_out) * sizeof(uint16_t);
+        svh_ptr = spec.svh->data + static_cast<size_t>(shard.rank) * svh_bytes;
+        bias_offset_elems = static_cast<size_t>(shard.rank) * static_cast<size_t>(local_out);
+    }
 
     std::vector<float> bias_f32;
     strix_host_region bias_region{};
-    if (spec.bias != nullptr) {
+    if (include_bias && spec.bias != nullptr) {
         if (spec.bias->dtype == DType::F32) {
-            bias_region.data = spec.bias->data;
-            bias_region.bytes = static_cast<uint64_t>(spec.bias->nbytes);
+            bias_region.data = spec.bias->data + bias_offset_elems * sizeof(float);
+            bias_region.bytes = static_cast<uint64_t>(local_out) * sizeof(float);
         } else {
-            const size_t n = spec.output_dim;
+            const size_t n = local_out;
             bias_f32.resize(n);
             for (size_t i = 0; i < n; ++i) {
                 uint16_t bits = 0;
-                std::memcpy(&bits, spec.bias->data + i * 2u, 2u);
+                std::memcpy(&bits, spec.bias->data + (bias_offset_elems + i) * 2u, 2u);
                 bias_f32[i] = (spec.bias->dtype == DType::F16) ? fp16_to_f32(bits)
                                                                : bf16_to_f32(bits);
             }
@@ -433,13 +506,13 @@ bool prepare_dense_exl3_linear(
     desc.abi_version = STRIX_TRELLIS_ABI_VERSION;
     desc.transport_version = STRIX_TRELLIS_TRANSPORT_VERSION;
     desc.bits_x2 = static_cast<uint32_t>(spec.bits) * 2u;
-    desc.rows = spec.output_dim;
-    desc.columns = spec.input_dim;
+    desc.rows = local_out;
+    desc.columns = local_in;
     desc.codebook = spec.codebook;
     desc.marker = spec.marker;
-    desc.trellis = {spec.trellis->data, static_cast<uint64_t>(spec.trellis->nbytes)};
-    desc.suh = {spec.suh->data, static_cast<uint64_t>(spec.suh->nbytes)};
-    desc.svh = {spec.svh->data, static_cast<uint64_t>(spec.svh->nbytes)};
+    desc.trellis = {trellis_ptr, trellis_bytes};
+    desc.suh = {suh_ptr, suh_bytes};
+    desc.svh = {svh_ptr, svh_bytes};
     desc.bias = bias_region;
 
     strix_stream st{};
@@ -452,6 +525,15 @@ bool prepare_dense_exl3_linear(
         err = "strix_weights_prepare_parts failed for " + spec.prefix + ": " +
               strix_status_string(rc);
         return false;
+    }
+    if (!trellis_buf.empty() || !bias_f32.empty()) {
+        // Ensure async H2D copies from temporary host buffers finish before vector destruction.
+        if (hipStreamSynchronize(stream) != hipSuccess) {
+            (void)strix_weights_destroy(*out);
+            *out = nullptr;
+            err = "hipStreamSynchronize failed after sharded prepare for " + spec.prefix;
+            return false;
+        }
     }
     return true;
 }

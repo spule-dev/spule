@@ -119,6 +119,7 @@ target_link_libraries(spule_trellis_obj
 
 add_library(spule_core STATIC
   $<TARGET_OBJECTS:spule_trellis_obj>
+  core/dist/local_comm.cpp
   core/dist/noop_comm.cpp
   core/dist/rdma_comm.cpp
   core/engine/hip_probe.hip
@@ -254,6 +255,20 @@ if(SPULE_BUILD_TESTS)
   )
   add_test(NAME nemochonk_ops COMMAND spule_test_nemochonk_ops)
   set_tests_properties(nemochonk_ops PROPERTIES LABELS gpu TIMEOUT 600)
+
+  add_executable(spule_test_tp2_parity tests/gpu/test_tp2_parity.hip)
+  target_include_directories(spule_test_tp2_parity
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/core"
+      "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/include"
+  )
+  target_link_libraries(spule_test_tp2_parity PRIVATE spule_core)
+  target_compile_options(spule_test_tp2_parity PRIVATE -O3 -ffp-contract=off -Wno-unused-command-line-argument)
+  set_target_properties(spule_test_tp2_parity PROPERTIES
+    BUILD_RPATH "${_spule_rpath}"
+  )
+  add_test(NAME tp2_parity COMMAND spule_test_tp2_parity)
+  set_tests_properties(tp2_parity PROPERTIES LABELS gpu TIMEOUT 600)
 
   if(SPULE_HAVE_RDMA)
     add_executable(spule_test_rdma tests/rdma/test_rdma_comm.hip)

@@ -58,13 +58,15 @@ struct ExpertBankGpu {
 bool compute_expert_bank_layout(
     const Exl3ExpertGroupSpec& group,
     ExpertBankLayout& out,
-    std::string& err);
+    std::string& err,
+    const ShardSpec& shard = {});
 
 bool pack_expert_bank_to_gpu(
     const Exl3ExpertGroupSpec& group,
     hipStream_t stream,
     ExpertBankGpu& out,
-    std::string& err);
+    std::string& err,
+    const ShardSpec& shard = {});
 
 }  // namespace spule::loader
 

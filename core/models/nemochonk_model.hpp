@@ -14,6 +14,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include "dist/comm.hpp"
 #include "kernels/common_ops.hpp"
 #include "kernels/exl3_embed.hpp"
 #include "kernels/exl3_q1s_head.hpp"
@@ -171,10 +172,14 @@ public:
     NemoChonkEngine(const NemoChonkEngine&) = delete;
     NemoChonkEngine& operator=(const NemoChonkEngine&) = delete;
 
-    SpuleStatus load(const SpuleEngineConfig& cfg, std::string& err);
+    SpuleStatus load(const SpuleEngineConfig& cfg,
+                     std::string& err,
+                     dist::Comm* comm = nullptr);
 
     const loader::HfModelConfig& config() const noexcept { return cfg_; }
     uint32_t max_context() const noexcept { return max_context_; }
+    uint32_t tp_rank() const noexcept { return tp_rank_; }
+    uint32_t tp_size() const noexcept { return tp_size_; }
     uint64_t weight_bytes() const noexcept { return weight_bytes_; }
     uint64_t pool_bytes() const noexcept { return pool_bytes_; }
     bool has_mtp() const noexcept { return mtp_.present; }
@@ -268,11 +273,19 @@ private:
                         float beta = 0.0f,
                         bool on_aux = false);
 
+    bool all_reduce_pair_checked(float* a,
+                                 size_t na,
+                                 float* b,
+                                 size_t nb,
+                                 const char* tag,
+                                 std::string& err);
+
     bool run_trunk_layer_post_mixer(size_t il,
                                     int n_tokens,
                                     std::string& err,
                                     bool routed_on_aux = false,
-                                    bool* aux_joined = nullptr);
+                                    bool* aux_joined = nullptr,
+                                    bool routed_ready = false);
 
     bool run_trunk_segment(NemoChonkSession& session,
                            size_t seg_idx,
@@ -322,7 +335,8 @@ private:
                                   int n_tokens,
                                   int moe_slot,
                                   bool on_aux,
-                                  std::string& err);
+                                  std::string& err,
+                                  bool apply_routed_norm = true);
 
     bool run_moe_block(const MoeLayerWeights& w,
                        const float* d_shared_in,
@@ -372,6 +386,10 @@ private:
 
     bool argmax_gpu(const float* d_logits, uint32_t* out_token, std::string& err);
     bool read_argmax_conf(uint32_t* out_token, float* out_prob, std::string& err);
+    bool read_argmax_conf_batch(int n_rows,
+                                uint32_t* out_tokens,
+                                float* out_probs,
+                                std::string& err);
 
     template <typename T>
     bool alloc_dev(T*& ptr, size_t count, bool track_weight, std::string& err);
@@ -391,6 +409,7 @@ private:
         PROF_LM_HEAD,
         PROF_MTP_DRAFT,
         PROF_MTP_CACHE,
+        PROF_RDMA,
         PROF_COUNT
     };
     struct ProfEventPair {
@@ -439,6 +458,19 @@ private:
     void telem_print_and_reset();
 
     loader::HfModelConfig cfg_;
+    std::unique_ptr<dist::Comm> owned_noop_comm_;
+    dist::Comm* comm_ = nullptr;
+    uint32_t tp_rank_ = 0;
+    uint32_t tp_size_ = 1;
+    bool rdma_wire_bf16_ = true;
+    uint32_t local_gdp_heads_ = 0;
+    uint32_t local_mqa_heads_ = 0;
+    uint32_t local_n_ff_ = 0;
+    uint32_t local_moe_h_ = 0;
+    uint32_t local_routed_up_in_ = 0;
+    uint32_t local_mtp_fc_in_ = 0;
+    uint32_t local_vocab_ = 0;
+    uint32_t vocab_offset_ = 0;
     uint32_t max_context_ = 4096;
     uint32_t prefill_chunk_ = kMaxPrefillChunk;
     uint32_t n_gdp_ = 0;
@@ -544,6 +576,7 @@ private:
     float* d_moe_w_ = nullptr;
     float* d_latent_in_ = nullptr;
     float* d_latent_out_ = nullptr;
+    float* d_latent_shard_ = nullptr;
     void* d_moe_ws_ = nullptr;
     size_t moe_ws_bytes_ = 0;
 

@@ -132,6 +132,18 @@ bool launch_rmsnorm(const float* x,
                     float eps,
                     hipStream_t stream);
 
+// Full-vector RMSNorm over [n_tokens, d] writing only contiguous slice
+// [slice_off .. slice_off + slice_len) into out[n_tokens, slice_len].
+bool launch_rmsnorm_slice(const float* x,
+                          const float* w,
+                          float* out,
+                          int n_tokens,
+                          int d,
+                          int slice_off,
+                          int slice_len,
+                          float eps,
+                          hipStream_t stream);
+
 // Standard LayerNorm (with weight + optional bias): out = (x - mean) * rsqrt(var + eps) * w + b.
 bool launch_layernorm(const float* x,
                       const float* w,
@@ -222,6 +234,8 @@ struct ArgmaxScratch {
     float* block_sum{nullptr};       // [kBlocks]
     std::int32_t* out_id{nullptr};   // [1]
     float* out_prob{nullptr};        // [1]
+    float* out_max{nullptr};         // optional [1] max logit (for TP>1 merge)
+    float* out_sum{nullptr};         // optional [1] sum(exp(v - max)) (for TP>1 merge)
 };
 
 bool launch_argmax_confidence(const float* logits,

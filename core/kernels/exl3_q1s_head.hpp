@@ -87,7 +87,9 @@ bool launch_exl3_q1s_draft_head(const Exl3Q1sHead& head,
                                 const float* d_h,
                                 int32_t* d_out_id,
                                 float* d_out_prob,
-                                hipStream_t stream);
+                                hipStream_t stream,
+                                float* d_out_max = nullptr,
+                                float* d_out_sum = nullptr);
 
 }  // namespace spule::kernels
 

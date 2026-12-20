@@ -598,7 +598,9 @@ __global__ __launch_bounds__(128) void q1s_reduce_final_kernel(
     int n_bg,
     int total_groups,
     int32_t* __restrict__ d_out_id,
-    float* __restrict__ d_out_prob) {
+    float* __restrict__ d_out_prob,
+    float* __restrict__ d_out_max,
+    float* __restrict__ d_out_sum) {
     static_assert(Exl3Q1sHead::kRescoreGroups <= 128,
                   "q1s_reduce_final_kernel shared arrays support at most 128 rescored groups");
     __shared__ float sm[128];
@@ -672,8 +674,15 @@ __global__ __launch_bounds__(128) void q1s_reduce_final_kernel(
                 z_total += s_bg[0] * bg_scale;
             }
         }
-        *d_out_id = (z_total > 0.0f && gidx != INT_MAX) ? gidx : 0;
+        const bool valid = (z_total > 0.0f && gidx != INT_MAX);
+        *d_out_id = valid ? gidx : 0;
         *d_out_prob = (z_total > 0.0f && isfinite(z_total)) ? fminf(1.0f, 1.0f / z_total) : 0.0f;
+        if (d_out_max != nullptr) {
+            *d_out_max = valid ? gmax : -INFINITY;
+        }
+        if (d_out_sum != nullptr) {
+            *d_out_sum = (z_total > 0.0f && isfinite(z_total)) ? z_total : 0.0f;
+        }
     }
 }
 
@@ -817,7 +826,9 @@ bool launch_exl3_q1s_draft_head(const Exl3Q1sHead& head,
                                 const float* d_h,
                                 int32_t* d_out_id,
                                 float* d_out_prob,
-                                hipStream_t stream) {
+                                hipStream_t stream,
+                                float* d_out_max,
+                                float* d_out_sum) {
     if (!head.ready() || !d_h || !d_out_id || !d_out_prob) {
         return false;
     }
@@ -880,7 +891,7 @@ bool launch_exl3_q1s_draft_head(const Exl3Q1sHead& head,
 
     q1s_reduce_final_kernel<<<dim3(1), dim3(128), 0, stream>>>(
         head.d_blk_max, head.d_blk_idx, head.d_blk_sum,
-        head.n_top, head.n_bg, head.total_groups, d_out_id, d_out_prob);
+        head.n_top, head.n_bg, head.total_groups, d_out_id, d_out_prob, d_out_max, d_out_sum);
     return hipGetLastError() == hipSuccess;
 }
 
