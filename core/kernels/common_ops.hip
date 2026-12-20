@@ -42,8 +42,10 @@ __device__ __forceinline__ float block_sum_256(float v, float* s_wave) {
     return s_wave[0];
 }
 
-// ---------------- Pure-HIP FP16 Linear (Wave32 Coalesced) ----------------
-// Each wave computes one output row across TileT tokens, loading weights once.
+// ---------------- Pure-HIP FP16 Linear (Wave32 Coalesced + LDS-Staged) ----------------
+// Multi-row path stages chunks of 256 activations into bank-conflict-free LDS
+// float2[TileT][4][32] shared across all 4 waves, eliminating 4x redundant global
+// activation traffic while preserving exact FP32 fmaf accumulation.
 template <int TileT, int WavesPerBlock>
 __launch_bounds__(WavesPerBlock * 32, 4) __global__
     void f16_linear_vec_kernel(const uint16_t* __restrict__ w_f16,
@@ -53,11 +55,148 @@ __launch_bounds__(WavesPerBlock * 32, 4) __global__
                                int in_dim,
                                int out_dim,
                                bool add_to_y) {
-    const int wave = static_cast<int>(threadIdx.x) >> 5;
-    const int lane = static_cast<int>(threadIdx.x) & 31;
+    static_assert(TileT == 1 || TileT <= WavesPerBlock,
+                  "LDS activation staging assumes TileT <= WavesPerBlock");
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
     const int row = static_cast<int>(blockIdx.x) * WavesPerBlock + wave;
     const int t0 = static_cast<int>(blockIdx.y) * TileT;
-    if (row >= out_dim || t0 >= n_tokens) return;
+    if (t0 >= n_tokens) return;
+    const bool active_row = (row < out_dim);
+
+    const int in8 = in_dim >> 3;
+    const auto* w8 = active_row
+        ? reinterpret_cast<const uint4*>(w_f16 + static_cast<std::size_t>(row) * in_dim)
+        : nullptr;
+
+    float acc[TileT];
+#pragma unroll
+    for (int u = 0; u < TileT; ++u) {
+        acc[u] = 0.0f;
+    }
+
+    if constexpr (TileT == 1) {
+        if (!active_row) return;
+        const auto* x4 = reinterpret_cast<const float4*>(
+            x + static_cast<std::size_t>(t0) * in_dim);
+        for (int i8 = lane; i8 < in8; i8 += 32) {
+            const uint4 wv = w8[i8];
+            __half2 wh0, wh1, wh2, wh3;
+            std::memcpy(&wh0, &wv.x, 4);
+            std::memcpy(&wh1, &wv.y, 4);
+            std::memcpy(&wh2, &wv.z, 4);
+            std::memcpy(&wh3, &wv.w, 4);
+            const float2 wf0 = __half22float2(wh0);
+            const float2 wf1 = __half22float2(wh1);
+            const float2 wf2 = __half22float2(wh2);
+            const float2 wf3 = __half22float2(wh3);
+            const float4 xa = x4[i8 * 2 + 0];
+            const float4 xb = x4[i8 * 2 + 1];
+            float a = acc[0];
+            a = fmaf(wf0.x, xa.x, a);
+            a = fmaf(wf0.y, xa.y, a);
+            a = fmaf(wf1.x, xa.z, a);
+            a = fmaf(wf1.y, xa.w, a);
+            a = fmaf(wf2.x, xb.x, a);
+            a = fmaf(wf2.y, xb.y, a);
+            a = fmaf(wf3.x, xb.z, a);
+            a = fmaf(wf3.y, xb.w, a);
+            acc[0] = a;
+        }
+    } else {
+        // Bank-conflict-free LDS staging: s_x[u][pair0..3][lane] holds the 8 floats
+        // corresponding to w8[base8 + lane]. All 4 waves cooperatively load each
+        // 256-dim chunk once.
+        __shared__ float2 s_x[TileT][4][32];
+        for (int base8 = 0; base8 < in8; base8 += 32) {
+            const int i8 = base8 + lane;
+            const bool valid_k = (i8 < in8);
+            // Cooperative load: wave maps to token u (TileT <= WavesPerBlock == 4).
+            if (wave < TileT) {
+                const int t = t0 + wave;
+                if (t < n_tokens && valid_k) {
+                    const auto* x4 = reinterpret_cast<const float4*>(
+                        x + static_cast<std::size_t>(t) * in_dim);
+                    const float4 xa = x4[i8 * 2 + 0];
+                    const float4 xb = x4[i8 * 2 + 1];
+                    s_x[wave][0][lane] = make_float2(xa.x, xa.y);
+                    s_x[wave][1][lane] = make_float2(xa.z, xa.w);
+                    s_x[wave][2][lane] = make_float2(xb.x, xb.y);
+                    s_x[wave][3][lane] = make_float2(xb.z, xb.w);
+                }
+            }
+            // Overlap weight load with barrier? Issue after sync to keep registers minimal.
+            __syncthreads();
+
+            if (active_row && valid_k) {
+                const uint4 wv = w8[i8];
+                __half2 wh0, wh1, wh2, wh3;
+                std::memcpy(&wh0, &wv.x, 4);
+                std::memcpy(&wh1, &wv.y, 4);
+                std::memcpy(&wh2, &wv.z, 4);
+                std::memcpy(&wh3, &wv.w, 4);
+                const float2 wf0 = __half22float2(wh0);
+                const float2 wf1 = __half22float2(wh1);
+                const float2 wf2 = __half22float2(wh2);
+                const float2 wf3 = __half22float2(wh3);
+
+#pragma unroll
+                for (int u = 0; u < TileT; ++u) {
+                    if (t0 + u < n_tokens) {
+                        const float2 x0 = s_x[u][0][lane];
+                        const float2 x1 = s_x[u][1][lane];
+                        const float2 x2 = s_x[u][2][lane];
+                        const float2 x3 = s_x[u][3][lane];
+                        float a = acc[u];
+                        a = fmaf(wf0.x, x0.x, a);
+                        a = fmaf(wf0.y, x0.y, a);
+                        a = fmaf(wf1.x, x1.x, a);
+                        a = fmaf(wf1.y, x1.y, a);
+                        a = fmaf(wf2.x, x2.x, a);
+                        a = fmaf(wf2.y, x2.y, a);
+                        a = fmaf(wf3.x, x3.x, a);
+                        a = fmaf(wf3.y, x3.y, a);
+                        acc[u] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (!active_row) return;
+#pragma unroll
+    for (int u = 0; u < TileT; ++u) {
+        const float sum = wave32_sum(acc[u]);
+        const int t = t0 + u;
+        if (lane == 0 && t < n_tokens) {
+            float* dst = y + static_cast<std::size_t>(t) * out_dim + row;
+            *dst = add_to_y ? (*dst + sum) : sum;
+        }
+    }
+}
+
+// Block-cooperative (4 waves per output row) FP16 linear for narrow out_dim (<= 160),
+// saturating all 40 CUs on gfx1151 without atomics. Supports single or dual split outputs.
+template <int TileT, bool DualOut>
+__launch_bounds__(128, 4) __global__
+    void f16_linear_row_coop_kernel(const uint16_t* __restrict__ w_f16,
+                                    const float* __restrict__ x,
+                                    float* __restrict__ y_a,
+                                    float* __restrict__ y_b,
+                                    int n_tokens,
+                                    int in_dim,
+                                    int out_a,
+                                    int out_b,
+                                    bool add_to_y) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int row = static_cast<int>(blockIdx.x);
+    const int t0 = static_cast<int>(blockIdx.y) * TileT;
+    const int total_out = DualOut ? (out_a + out_b) : out_a;
+    if (row >= total_out || t0 >= n_tokens) return;
 
     const int in8 = in_dim >> 3;
     const auto* w8 = reinterpret_cast<const uint4*>(
@@ -69,7 +208,7 @@ __launch_bounds__(WavesPerBlock * 32, 4) __global__
         acc[u] = 0.0f;
     }
 
-    for (int i8 = lane; i8 < in8; i8 += 32) {
+    for (int i8 = tid; i8 < in8; i8 += 128) {
         const uint4 wv = w8[i8];
         __half2 wh0, wh1, wh2, wh3;
         std::memcpy(&wh0, &wv.x, 4);
@@ -103,13 +242,28 @@ __launch_bounds__(WavesPerBlock * 32, 4) __global__
         }
     }
 
+    __shared__ float s_red[TileT][4];
 #pragma unroll
     for (int u = 0; u < TileT; ++u) {
-        const float sum = wave32_sum(acc[u]);
-        const int t = t0 + u;
-        if (lane == 0 && t < n_tokens) {
-            float* dst = y + static_cast<std::size_t>(t) * out_dim + row;
-            *dst = add_to_y ? (*dst + sum) : sum;
+        const float wsum = wave32_sum(acc[u]);
+        if (lane == 0) s_red[u][wave] = wsum;
+    }
+    __syncthreads();
+
+    if (tid < TileT) {
+        const int t = t0 + tid;
+        if (t < n_tokens) {
+            const float sum = s_red[tid][0] + s_red[tid][1] + s_red[tid][2] + s_red[tid][3];
+            if constexpr (DualOut) {
+                if (row < out_a) {
+                    y_a[static_cast<std::size_t>(t) * out_a + row] = sum;
+                } else {
+                    y_b[static_cast<std::size_t>(t) * out_b + (row - out_a)] = sum;
+                }
+            } else {
+                float* dst = y_a + static_cast<std::size_t>(t) * out_a + row;
+                *dst = add_to_y ? (*dst + sum) : sum;
+            }
         }
     }
 }
@@ -1358,6 +1512,29 @@ bool launch_f16_linear(const uint16_t* d_w_f16,
         return hipGetLastError() == hipSuccess;
     }
     if (can_vec) {
+        // Narrow outputs (<= 160 rows, e.g. decay/beta/idx_wk) saturate all 40 CUs via
+        // 4-wave row-cooperative K-split without atomics.
+        if (out_dim <= 160 && in_dim >= 512) {
+            if (n_tokens == 1) {
+                hipLaunchKernelGGL((f16_linear_row_coop_kernel<1, false>),
+                                   dim3(out_dim, 1), dim3(128), 0, stream,
+                                   d_w_f16, d_x, d_y, nullptr,
+                                   n_tokens, in_dim, out_dim, 0, add_to_y);
+            } else if (n_tokens == 2) {
+                hipLaunchKernelGGL((f16_linear_row_coop_kernel<2, false>),
+                                   dim3(out_dim, 1), dim3(128), 0, stream,
+                                   d_w_f16, d_x, d_y, nullptr,
+                                   n_tokens, in_dim, out_dim, 0, add_to_y);
+            } else {
+                const int blocks_y = (n_tokens + 3) / 4;
+                hipLaunchKernelGGL((f16_linear_row_coop_kernel<4, false>),
+                                   dim3(out_dim, blocks_y), dim3(128), 0, stream,
+                                   d_w_f16, d_x, d_y, nullptr,
+                                   n_tokens, in_dim, out_dim, 0, add_to_y);
+            }
+            return hipGetLastError() == hipSuccess;
+        }
+
         constexpr int kWaves = 4;
         const int blocks_x = (out_dim + kWaves - 1) / kWaves;
         if (n_tokens == 1) {
@@ -1418,6 +1595,49 @@ bool launch_f16_linear(const uint16_t* d_w_f16,
                        out_dim,
                        add_to_y);
     return hipGetLastError() == hipSuccess;
+}
+
+bool launch_f16_linear_dual(const uint16_t* d_w_ab_f16,
+                            const float* d_x,
+                            float* d_y_a,
+                            float* d_y_b,
+                            int n_tokens,
+                            int in_dim,
+                            int out_a,
+                            int out_b,
+                            hipStream_t stream) {
+    if (n_tokens <= 0 || (out_a == 0 && out_b == 0)) return true;
+    if (in_dim <= 0 || out_a <= 0 || out_b <= 0 ||
+        out_a > std::numeric_limits<int>::max() - out_b ||
+        !d_w_ab_f16 || !d_x || !d_y_a || !d_y_b) {
+        return false;
+    }
+    const int total_out = out_a + out_b;
+    const bool can_vec =
+        (in_dim & 7) == 0 && ptr_aligned_16(d_w_ab_f16) && ptr_aligned_16(d_x);
+    if (can_vec && n_tokens < 16 && total_out <= 256 && in_dim >= 512) {
+        if (n_tokens == 1) {
+            hipLaunchKernelGGL((f16_linear_row_coop_kernel<1, true>),
+                               dim3(total_out, 1), dim3(128), 0, stream,
+                               d_w_ab_f16, d_x, d_y_a, d_y_b,
+                               n_tokens, in_dim, out_a, out_b, false);
+        } else if (n_tokens == 2) {
+            hipLaunchKernelGGL((f16_linear_row_coop_kernel<2, true>),
+                               dim3(total_out, 1), dim3(128), 0, stream,
+                               d_w_ab_f16, d_x, d_y_a, d_y_b,
+                               n_tokens, in_dim, out_a, out_b, false);
+        } else {
+            const int blocks_y = (n_tokens + 3) / 4;
+            hipLaunchKernelGGL((f16_linear_row_coop_kernel<4, true>),
+                               dim3(total_out, blocks_y), dim3(128), 0, stream,
+                               d_w_ab_f16, d_x, d_y_a, d_y_b,
+                               n_tokens, in_dim, out_a, out_b, false);
+        }
+        return hipGetLastError() == hipSuccess;
+    }
+    const uint16_t* d_w_b = d_w_ab_f16 + static_cast<std::size_t>(out_a) * in_dim;
+    return launch_f16_linear(d_w_ab_f16, d_x, d_y_a, n_tokens, in_dim, out_a, false, stream) &&
+           launch_f16_linear(d_w_b, d_x, d_y_b, n_tokens, in_dim, out_b, false, stream);
 }
 
 bool launch_hc_init_streams(const float* x,

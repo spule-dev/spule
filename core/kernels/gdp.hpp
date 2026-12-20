@@ -30,6 +30,8 @@ struct GdpChunkScratch {
 // conv_w: [channels, 4] F32 (contiguous per channel).
 // If step_conv_out != nullptr, saves post-token conv_state[t, 3, channels] for rollback
 // (skipping t == n_tokens - 1 when update_state == true, since conv_state already holds it).
+// If step_mixed_out != nullptr and n_tokens > 2, saves post-conv mixed_out for replay
+// tokens t in [1, n_tokens - 2] at layout [n_tokens - 2, channels].
 bool launch_gdp_conv1d_silu(const float* q_in,
                             const float* k_in,
                             const float* v_in,
@@ -43,7 +45,8 @@ bool launch_gdp_conv1d_silu(const float* q_in,
                             int conv_k,
                             bool update_state,
                             hipStream_t stream,
-                            float* step_conv_out = nullptr);
+                            float* step_conv_out = nullptr,
+                            float* step_mixed_out = nullptr);
 
 // Register-resident Householder Gated DeltaProduct recurrence (d_state == 128).
 // Uses HuggingFace axis order (head before Householder):
@@ -59,8 +62,11 @@ bool launch_gdp_conv1d_silu(const float* q_in,
 // If decay_min < 0.0f, clamps log-decay g to [decay_min, 0.0f].
 // If step_ssm_out != nullptr, saves post-token ssm_state[t, H, D, V] for O(1) rollback
 // (skipping t == n_tokens - 1 when update_state == true, since ssm_state already holds it).
-// If chunk_scratch != nullptr and n_tokens >= 16 (with step_ssm_out == nullptr,
-// n_householder == 3, v_head_dim == 64 on gfx11*), uses chunkwise-parallel WY + BF16 WMMA.
+// If snapshot_first_only == true (with step_ssm_out != nullptr), saves only the post-t=0
+// snapshot [H, D, V] and, when n_tokens > 2, optionally records step_alpha_out [n_tokens-2, H]
+// and step_beta_out [n_tokens-2, H, P] for tokens t in [1, n_tokens - 2] so rollback can replay.
+// If chunk_scratch != nullptr and n_tokens >= 16 (with step_ssm_out/step_alpha_out/step_beta_out
+// all nullptr, n_householder == 3, v_head_dim == 64 on gfx11*), uses chunkwise-parallel WY + WMMA.
 bool launch_gdp_recurrence(const float* mixed_qkv,
                            const float* alpha_proj,
                            const float* beta_proj,
@@ -77,7 +83,10 @@ bool launch_gdp_recurrence(const float* mixed_qkv,
                            bool update_state,
                            hipStream_t stream,
                            float* step_ssm_out = nullptr,
-                           const GdpChunkScratch* chunk_scratch = nullptr);
+                           const GdpChunkScratch* chunk_scratch = nullptr,
+                           bool snapshot_first_only = false,
+                           float* step_alpha_out = nullptr,
+                           float* step_beta_out = nullptr);
 
 // Fused: out = out * silu(gate), then per-head RMSNorm(v_head_dim, eps) * ssm_norm[H, V].
 bool launch_gdp_gate_rmsnorm(float* out,

@@ -45,8 +45,7 @@ struct GdpLayerWeights {
     strix_weights v_proj = nullptr;
     strix_weights o_gate_proj = nullptr;
     strix_weights o_proj = nullptr;
-    uint16_t* decay_proj_f16 = nullptr;
-    uint16_t* beta_proj_f16 = nullptr;
+    uint16_t* decay_beta_f16 = nullptr;  // [H + H*P, D] contiguous F16
     float* conv1d_w = nullptr;   // [channels, 4] F32
     float* ssm_a = nullptr;      // [n_heads] F32 (-expf(A_log))
     float* dt_bias = nullptr;    // [n_heads] F32
@@ -140,6 +139,7 @@ struct NemoChonkSession {
     float* d_last_logits = nullptr;  // [vocab_size]
 
     SessionGraphSet trunk_graphs[8];
+    hipGraphExec_t mtp_front_graph[3] = {nullptr, nullptr, nullptr};
     hipGraphExec_t mtp_tail_graph[2] = {nullptr, nullptr};
 
     uint32_t max_context = 0;
@@ -180,6 +180,7 @@ public:
     bool kv_fp8() const noexcept { return kv_fp8_; }
     uint32_t mtp_drafts() const noexcept { return mtp_drafts_; }
     void sync_stream() noexcept;
+    void on_session_destroy(const NemoChonkSession* session) noexcept;
 
     SpuleStatus create_session(std::unique_ptr<NemoChonkSession>& out, std::string& err);
     SpuleStatus fork_session(const NemoChonkSession& src,
@@ -213,8 +214,11 @@ private:
         const float* d_in = nullptr;
         float* d_out = nullptr;
         int rows = 0;
+        bool add_out = false;
+        bool on_aux = false;
         bool operator==(const LinearPlanKey& o) const noexcept {
-            return w == o.w && d_in == o.d_in && d_out == o.d_out && rows == o.rows;
+            return w == o.w && d_in == o.d_in && d_out == o.d_out &&
+                   rows == o.rows && add_out == o.add_out && on_aux == o.on_aux;
         }
     };
     struct LinearPlanKeyHash {
@@ -222,7 +226,10 @@ private:
             size_t h = reinterpret_cast<uintptr_t>(k.w);
             h ^= reinterpret_cast<uintptr_t>(k.d_in) * 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
             h ^= reinterpret_cast<uintptr_t>(k.d_out) * 0xBF58476D1CE4E5B9ull + (h << 6) + (h >> 2);
-            h ^= static_cast<size_t>(k.rows) * 0x94D049BB133111EBull + (h << 6) + (h >> 2);
+            const size_t flags = (static_cast<size_t>(k.rows) << 2) |
+                                 (static_cast<size_t>(k.add_out) << 1) |
+                                 static_cast<size_t>(k.on_aux);
+            h ^= flags * 0x94D049BB133111EBull + (h << 6) + (h >> 2);
             return h;
         }
     };
@@ -234,11 +241,15 @@ private:
                         int in_dim,
                         int out_dim,
                         std::string& err,
-                        bool allow_plan = true);
+                        bool allow_plan = true,
+                        float beta = 0.0f,
+                        bool on_aux = false);
 
     bool run_trunk_layer_post_mixer(size_t il,
                                     int n_tokens,
-                                    std::string& err);
+                                    std::string& err,
+                                    bool routed_on_aux = false,
+                                    bool* aux_joined = nullptr);
 
     bool run_trunk_segment(NemoChonkSession& session,
                            size_t seg_idx,
@@ -267,6 +278,8 @@ private:
                               float* d_hidden_out,
                               std::string& err);
 
+    bool run_mtp_front(const float* d_h_in, std::string& err);
+    bool ensure_mtp_front_graph(NemoChonkSession& session, int front_slot, std::string& err);
     bool run_mtp_tail(int slot, std::string& err);
     bool ensure_mtp_tail_graph(NemoChonkSession& session, int slot, std::string& err);
 
@@ -278,7 +291,15 @@ private:
                        int n_tokens,
                        int top_k,
                        bool cache_only,
-                       std::string& err);
+                       std::string& err,
+                       bool allow_aux = true);
+
+    bool launch_moe_routed_branch(const MoeLayerWeights& w,
+                                  const float* d_shortcut_in,
+                                  int n_tokens,
+                                  int moe_slot,
+                                  bool on_aux,
+                                  std::string& err);
 
     bool run_moe_block(const MoeLayerWeights& w,
                        const float* d_shared_in,
@@ -286,7 +307,12 @@ private:
                        float* d_out,
                        int n_tokens,
                        std::string& err,
-                       int moe_slot = -1);
+                       int moe_slot = -1,
+                       bool allow_aux = true);
+
+    bool aux_stream_enabled() const noexcept {
+        return use_aux_stream_ && aux_stream_ != nullptr && d_strix_ws_aux_ != nullptr;
+    }
 
     bool forward_trunk_chunk(NemoChonkSession& session,
                              const uint32_t* host_tokens,
@@ -423,16 +449,22 @@ private:
     uint32_t prof_dec_toks_ = 0;
 
     bool use_graphs_ = true;
+    bool use_aux_stream_ = true;
     bool use_q1s_draft_ = true;
     bool capturing_graph_ = false;
     bool engine_poisoned_ = false;
     std::vector<size_t> mqa_layer_indices_;
+    std::vector<size_t> gdp_layer_indices_;
     std::unordered_map<LinearPlanKey, strix_linear_plan, LinearPlanKeyHash> linear_plans_;
 
     bool mtp_adaptive_ = true;
     MtpCostParams mtp_cost_{};
 
     hipStream_t stream_ = nullptr;
+    hipStream_t aux_stream_ = nullptr;
+    hipEvent_t ev_fork_ = nullptr;
+    hipEvent_t ev_q_ready_ = nullptr;
+    hipEvent_t ev_join_ = nullptr;
     strix_context strix_ctx_ = nullptr;
     kernels::Exl3EmbedGpu embed_;
     float* d_final_read_w_ = nullptr;
@@ -451,7 +483,6 @@ private:
     float* d_cur_ = nullptr;
     float* d_upd_ = nullptr;
     float* d_shortcut_ = nullptr;
-    float* d_shared_out_ = nullptr;
     float* d_tmp_d_ = nullptr;
 
     // GDP scratch
@@ -489,9 +520,11 @@ private:
     void* d_moe_ws_ = nullptr;
     size_t moe_ws_bytes_ = 0;
 
-    // strix-trellis dynamic workspace
+    // strix-trellis dynamic workspace (primary + decode aux stream)
     void* d_strix_ws_ = nullptr;
     size_t strix_ws_bytes_ = 0;
+    void* d_strix_ws_aux_ = nullptr;
+    size_t strix_ws_aux_bytes_ = 0;
 
     // Logits & argmax
     float* d_logits_ = nullptr;
@@ -507,6 +540,9 @@ private:
     float* d_chunk_h_ = nullptr;
     float* d_step_conv_ = nullptr;
     float* d_step_ssm_ = nullptr;
+    float* d_step_mixed_ = nullptr;
+    float* d_step_alpha_ = nullptr;
+    float* d_step_beta_ = nullptr;
 };
 
 }  // namespace spule::models

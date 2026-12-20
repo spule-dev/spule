@@ -40,6 +40,19 @@ bool launch_f16_linear(const uint16_t* d_w_f16,
                        bool add_to_y,
                        hipStream_t stream);
 
+// Fused dual-output FP16 linear sharing d_x and contiguous [out_a + out_b, in_dim] weights:
+//   d_y_a[t, 0..out_a-1] = d_x[t] @ d_w_ab[0..out_a-1]^T
+//   d_y_b[t, 0..out_b-1] = d_x[t] @ d_w_ab[out_a..out_a+out_b-1]^T
+bool launch_f16_linear_dual(const uint16_t* d_w_ab_f16,
+                            const float* d_x,
+                            float* d_y_a,
+                            float* d_y_b,
+                            int n_tokens,
+                            int in_dim,
+                            int out_a,
+                            int out_b,
+                            hipStream_t stream);
+
 // ---------------- 3-Stream Hyper-Connections & Norms ----------------
 
 // Replicates x [n_tokens, d] into streams [n_tokens, 3, d].

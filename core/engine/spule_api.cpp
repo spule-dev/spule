@@ -370,6 +370,7 @@ void spule_session_destroy(SpuleSession* session) {
     if (session->engine != nullptr) {
         std::lock_guard<std::mutex> lock(session->engine->mu);
         if (session->engine->nemochonk) {
+            session->engine->nemochonk->on_session_destroy(session->nemochonk.get());
             session->engine->nemochonk->sync_stream();
         }
         session->nemochonk.reset();

@@ -167,9 +167,10 @@ __global__ __launch_bounds__(32) void q1s_prep_h_kernel(
     }
 }
 
-// Anti-symmetric 4-bit nibble-LUT sign-sketch scorer (0 LDS bank conflicts).
-// Writes the exact max Q1S score for every 128-row output group.
-template <int Passes>
+// Direct 16-entry FP16 nibble-LUT sign-sketch scorer (eliminates anti-symmetric
+// sign-flip/branching in inner loop while keeping identical LDS footprint and
+// FP32 accumulation). Writes exact max Q1S score per 128-row output group.
+template <int Passes, bool ExactPasses>
 __global__ __launch_bounds__(256) void q1s_shortlist_kernel(
     const uint32_t* __restrict__ d_q1s_bits,
     const float* __restrict__ d_q1s_scales,
@@ -177,7 +178,7 @@ __global__ __launch_bounds__(256) void q1s_shortlist_kernel(
     float* __restrict__ d_group_max,
     int input,
     int total_groups) {
-    extern __shared__ float lut[];  // [Passes * 8 * 8 * 32]
+    extern __shared__ _Float16 lut[];  // [Passes * 8][8][32][2] (0-conflict half2 per lane)
 
     const int tid = static_cast<int>(threadIdx.x);
     const int wave = tid >> 5;
@@ -190,21 +191,21 @@ __global__ __launch_bounds__(256) void q1s_shortlist_kernel(
         const int ln = t & 31;
         const int w = p * 32 + ln;
         float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f, h3 = 0.0f;
-        if (w < words_per_row) {
+        if (ExactPasses || w < words_per_row) {
             const int c0 = w * 32 + k * 4;
             h0 = d_h_rot_f32[c0 + 0];
             h1 = d_h_rot_f32[c0 + 1];
             h2 = d_h_rot_f32[c0 + 2];
             h3 = d_h_rot_f32[c0 + 3];
         }
-        const int base = (p * 8 + k) * 8;
+        const int pk = p * 8 + k;
         #pragma unroll
-        for (int idx = 0; idx < 8; ++idx) {
-            float s = h3;
+        for (int idx = 0; idx < 16; ++idx) {
+            float s = (idx & 8) ? h3 : -h3;
             s += (idx & 1) ? h0 : -h0;
             s += (idx & 2) ? h1 : -h1;
             s += (idx & 4) ? h2 : -h2;
-            lut[(base + idx) * 32 + ln] = s;
+            lut[((pk * 8 + (idx >> 1)) * 32 + ln) * 2 + (idx & 1)] = _Float16(s);
         }
     }
     __syncthreads();
@@ -224,7 +225,7 @@ __global__ __launch_bounds__(256) void q1s_shortlist_kernel(
         #pragma unroll
         for (int p = 0; p < Passes; ++p) {
             const int wi = p * 32 + lane;
-            cur_w[p] = (wi < words_per_row) ? rp[wi] : 0u;
+            cur_w[p] = (ExactPasses || wi < words_per_row) ? rp[wi] : 0u;
         }
 
         float gmax = -INFINITY;
@@ -239,7 +240,7 @@ __global__ __launch_bounds__(256) void q1s_shortlist_kernel(
                     #pragma unroll
                     for (int p = 0; p < Passes; ++p) {
                         const int wi = p * 32 + lane;
-                        nxt_w[p] = (wi < words_per_row) ? rp_n[wi] : 0u;
+                        nxt_w[p] = (ExactPasses || wi < words_per_row) ? rp_n[wi] : 0u;
                     }
                 } else {
                     #pragma unroll
@@ -250,15 +251,13 @@ __global__ __launch_bounds__(256) void q1s_shortlist_kernel(
                 float acc = 0.0f;
                 #pragma unroll
                 for (int p = 0; p < Passes; ++p) {
-                    if (p * 32 + lane < words_per_row) {
+                    if (ExactPasses || p * 32 + lane < words_per_row) {
                         const uint32_t bits = cur_w[p];
+                        const _Float16* p_lut = lut + (p * 8 * 8 * 32 + lane) * 2;
                         #pragma unroll
                         for (int k = 0; k < 8; ++k) {
                             const uint32_t nib = (bits >> (k * 4)) & 15u;
-                            const uint32_t flip = (nib & 8u) ? 0u : 0x80000000u;
-                            const uint32_t idx = (nib & 8u) ? (nib & 7u) : ((~nib) & 7u);
-                            const float lv = lut[((p * 8 + k) * 8 + idx) * 32 + lane];
-                            acc += __uint_as_float(__float_as_uint(lv) ^ flip);
+                            acc += static_cast<float>(p_lut[(k * 8 + (nib >> 1)) * 64 + (nib & 1)]);
                         }
                     }
                 }
@@ -279,72 +278,156 @@ __global__ __launch_bounds__(256) void q1s_shortlist_kernel(
     }
 }
 
-// Select top-n_top exact highest-scoring groups plus n_bg evenly-spaced unused background groups.
+__device__ __forceinline__ uint32_t wave32_scan_inc_u32(uint32_t v, int lane) {
+    #pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const uint32_t n = __shfl_up(v, d, 32);
+        if (lane >= d) v += n;
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint32_t float_to_ordered_u32(float v) {
+    if (isnan(v)) v = -INFINITY;
+    if (v == 0.0f) v = 0.0f;  // normalize -0.0f to +0.0f
+    const uint32_t u = __float_as_uint(v);
+    return (u & 0x80000000u) ? (~u) : (u ^ 0x80000000u);
+}
+
+// Deterministic 4-pass 8-bit MSB radix-threshold top-n_top selection + n_bg evenly-spaced
+// unused background groups (~36 barriers total instead of 1,008).
 __global__ __launch_bounds__(256) void q1s_select_top_groups_kernel(
     const float* __restrict__ d_group_max,
     int32_t* __restrict__ d_top_groups,
     int total_groups,
     int n_top,
     int n_bg) {
-    __shared__ float s_sc[Exl3Q1sHead::kMaxGroups];
+    __shared__ uint32_t s_key[Exl3Q1sHead::kMaxGroups];
     __shared__ uint8_t s_used[Exl3Q1sHead::kMaxGroups];
-    __shared__ float s_red_sc[256];
-    __shared__ int32_t s_red_idx[256];
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_wgt[8];
+    __shared__ uint32_t s_weq[8];
+    __shared__ uint32_t s_cut_bucket;
+    __shared__ uint32_t s_cut_above;
 
     const int tid = static_cast<int>(threadIdx.x);
-    for (int i = tid; i < Exl3Q1sHead::kMaxGroups; i += 256) {
-        const float v = (i < total_groups) ? d_group_max[i] : -INFINITY;
-        s_sc[i] = isnan(v) ? -INFINITY : v;
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    if (total_groups <= 0 || n_top <= 0) {
+        return;
+    }
+    if (n_top >= total_groups) {
+        for (int i = tid; i < total_groups; i += 256) {
+            d_top_groups[i] = i;
+        }
+        for (int j = tid; j < n_bg; j += 256) {
+            d_top_groups[n_top + j] = -1;
+        }
+        return;
+    }
+
+    for (int i = tid; i < total_groups; i += 256) {
+        s_key[i] = float_to_ordered_u32(d_group_max[i]);
         s_used[i] = 0u;
     }
     __syncthreads();
 
-    for (int pass = 0; pass < n_top; ++pass) {
-        float best_sc = -INFINITY;
-        int32_t best_idx = -1;
-        for (int i = tid; i < total_groups; i += 256) {
-            if (!s_used[i]) {
-                const float sc = s_sc[i];
-                if (best_idx < 0 || sc > best_sc) {
-                    best_sc = sc;
-                    best_idx = i;
-                }
-            }
-        }
-        s_red_sc[tid] = best_sc;
-        s_red_idx[tid] = best_idx;
+    uint32_t prefix = 0u;
+    uint32_t mask = 0u;
+    uint32_t rem = static_cast<uint32_t>(n_top);
+
+    #pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const uint32_t shift = static_cast<uint32_t>(24 - pass * 8);
+        s_hist[tid] = 0u;
         __syncthreads();
 
-        for (unsigned off = 128; off > 0; off >>= 1) {
-            if (tid < static_cast<int>(off)) {
-                const float sc2 = s_red_sc[tid + off];
-                const int32_t i2 = s_red_idx[tid + off];
-                const float sc1 = s_red_sc[tid];
-                const int32_t i1 = s_red_idx[tid];
-                if (i2 >= 0 && (i1 < 0 || sc2 > sc1 || (sc2 == sc1 && i2 < i1))) {
-                    s_red_sc[tid] = sc2;
-                    s_red_idx[tid] = i2;
-                }
+        for (int i = tid; i < total_groups; i += 256) {
+            const uint32_t k = s_key[i];
+            if ((k & mask) == prefix) {
+                atomicAdd(&s_hist[(k >> shift) & 255u], 1u);
             }
-            __syncthreads();
         }
+        __syncthreads();
 
-        if (tid == 0) {
-            int32_t wg = s_red_idx[0];
-            if (wg < 0) {
-                for (int i = 0; i < total_groups; ++i) {
-                    if (!s_used[i]) {
-                        wg = i;
-                        break;
-                    }
-                }
-            }
-            if (wg >= 0) {
-                s_used[wg] = 1u;
-                s_sc[wg] = -INFINITY;
-            }
-            d_top_groups[pass] = wg;
+        // Reverse inclusive scan (bucket 255 down to 0) across 256 threads.
+        const uint32_t rb = static_cast<uint32_t>(255 - tid);
+        const uint32_t c = s_hist[rb];
+        const uint32_t w_inc = wave32_scan_inc_u32(c, lane);
+        if (lane == 31) s_wgt[wave] = w_inc;
+        __syncthreads();
+
+        if (wave == 0) {
+            const uint32_t wv = (lane < 8) ? s_wgt[lane] : 0u;
+            const uint32_t ws = wave32_scan_inc_u32(wv, lane);
+            if (lane < 8) s_wgt[lane] = ws;
         }
+        __syncthreads();
+
+        const uint32_t inc = ((wave > 0) ? s_wgt[wave - 1] : 0u) + w_inc;
+        const uint32_t above = inc - c;
+        if (above < rem && inc >= rem) {
+            s_cut_bucket = rb;
+            s_cut_above = above;
+        }
+        __syncthreads();
+
+        rem -= s_cut_above;
+        prefix |= (s_cut_bucket << shift);
+        mask |= (255u << shift);
+        __syncthreads();
+    }
+
+    const uint32_t thresh = prefix;
+    const uint32_t need_eq = rem;
+    const uint32_t eq_base_out = static_cast<uint32_t>(n_top) - need_eq;
+    uint32_t run_gt = 0u;
+    uint32_t run_eq = 0u;
+    const uint32_t lane_mask = (1u << lane) - 1u;
+
+    for (int base = 0; base < total_groups; base += 256) {
+        const int i = base + tid;
+        const bool in_range = (i < total_groups);
+        const uint32_t k = in_range ? s_key[i] : 0u;
+        const bool is_gt = in_range && (k > thresh);
+        const bool is_eq = in_range && (k == thresh);
+
+        const uint32_t m_gt = static_cast<uint32_t>(__ballot(is_gt));
+        const uint32_t m_eq = static_cast<uint32_t>(__ballot(is_eq));
+        if (lane == 0) {
+            s_wgt[wave] = __popc(m_gt);
+            s_weq[wave] = __popc(m_eq);
+        }
+        __syncthreads();
+
+        if (wave == 0) {
+            const uint32_t wg = (lane < 8) ? s_wgt[lane] : 0u;
+            const uint32_t we = (lane < 8) ? s_weq[lane] : 0u;
+            const uint32_t sg = wave32_scan_inc_u32(wg, lane);
+            const uint32_t se = wave32_scan_inc_u32(we, lane);
+            if (lane < 8) {
+                s_wgt[lane] = sg;
+                s_weq[lane] = se;
+            }
+        }
+        __syncthreads();
+
+        const uint32_t w_off_gt = (wave > 0) ? s_wgt[wave - 1] : 0u;
+        const uint32_t w_off_eq = (wave > 0) ? s_weq[wave - 1] : 0u;
+        if (is_gt) {
+            const uint32_t pos = run_gt + w_off_gt + __popc(m_gt & lane_mask);
+            d_top_groups[pos] = i;
+            s_used[i] = 1u;
+        } else if (is_eq) {
+            const uint32_t pos = run_eq + w_off_eq + __popc(m_eq & lane_mask);
+            if (pos < need_eq) {
+                d_top_groups[eq_base_out + pos] = i;
+                s_used[i] = 1u;
+            }
+        }
+        run_gt += s_wgt[7];
+        run_eq += s_weq[7];
         __syncthreads();
     }
 
@@ -744,32 +827,30 @@ bool launch_exl3_q1s_draft_head(const Exl3Q1sHead& head,
 
     const int words_per_row = head.input >> 5;
     const int passes = (words_per_row + 31) / 32;
+    const bool exact_passes = (words_per_row == passes * 32);
     const int n_wgs = std::min(Exl3Q1sHead::kShortlistWgs, (head.total_groups + 7) / 8);
-    const size_t lut_bytes = static_cast<size_t>(passes) * 8u * 8u * 32u * sizeof(float);
+    const size_t lut_bytes = static_cast<size_t>(passes) * 8u * 16u * 32u * sizeof(_Float16);
+    #define LAUNCH_Q1S_SHORTLIST(P) \
+        case P: \
+            if (exact_passes) { \
+                q1s_shortlist_kernel<P, true><<<dim3(static_cast<unsigned>(n_wgs)), dim3(256), lut_bytes, stream>>>( \
+                    head.d_q1s_bits, head.d_q1s_scales, head.d_h_rot_f32, head.d_group_max, \
+                    head.input, head.total_groups); \
+            } else { \
+                q1s_shortlist_kernel<P, false><<<dim3(static_cast<unsigned>(n_wgs)), dim3(256), lut_bytes, stream>>>( \
+                    head.d_q1s_bits, head.d_q1s_scales, head.d_h_rot_f32, head.d_group_max, \
+                    head.input, head.total_groups); \
+            } \
+            break
     switch (passes) {
-        case 1:
-            q1s_shortlist_kernel<1><<<dim3(static_cast<unsigned>(n_wgs)), dim3(256), lut_bytes, stream>>>(
-                head.d_q1s_bits, head.d_q1s_scales, head.d_h_rot_f32, head.d_group_max,
-                head.input, head.total_groups);
-            break;
-        case 2:
-            q1s_shortlist_kernel<2><<<dim3(static_cast<unsigned>(n_wgs)), dim3(256), lut_bytes, stream>>>(
-                head.d_q1s_bits, head.d_q1s_scales, head.d_h_rot_f32, head.d_group_max,
-                head.input, head.total_groups);
-            break;
-        case 3:
-            q1s_shortlist_kernel<3><<<dim3(static_cast<unsigned>(n_wgs)), dim3(256), lut_bytes, stream>>>(
-                head.d_q1s_bits, head.d_q1s_scales, head.d_h_rot_f32, head.d_group_max,
-                head.input, head.total_groups);
-            break;
-        case 4:
-            q1s_shortlist_kernel<4><<<dim3(static_cast<unsigned>(n_wgs)), dim3(256), lut_bytes, stream>>>(
-                head.d_q1s_bits, head.d_q1s_scales, head.d_h_rot_f32, head.d_group_max,
-                head.input, head.total_groups);
-            break;
+        LAUNCH_Q1S_SHORTLIST(1);
+        LAUNCH_Q1S_SHORTLIST(2);
+        LAUNCH_Q1S_SHORTLIST(3);
+        LAUNCH_Q1S_SHORTLIST(4);
         default:
             return false;
     }
+    #undef LAUNCH_Q1S_SHORTLIST
     if (hipGetLastError() != hipSuccess) return false;
 
     q1s_select_top_groups_kernel<<<dim3(1), dim3(256), 0, stream>>>(

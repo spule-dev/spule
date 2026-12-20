@@ -92,7 +92,8 @@ __global__ void gdp_conv1d_silu_kernel(const float* __restrict__ q_in,
                                        int v_dim,
                                        int conv_k,
                                        bool update_state,
-                                       float* __restrict__ step_conv_out) {
+                                       float* __restrict__ step_conv_out,
+                                       float* __restrict__ step_mixed_out) {
     const int channels = q_dim + k_dim + v_dim;
     const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= channels) return;
@@ -127,7 +128,11 @@ __global__ void gdp_conv1d_silu_kernel(const float* __restrict__ q_in,
     for (int t = 0; t < n_tokens; ++t) {
         const float x = src_base[static_cast<std::size_t>(t) * src_stride + src_col];
         const float acc = fmaf(w3, x, fmaf(w2, h2, fmaf(w1, h1, w0 * h0)));
-        mixed_out[static_cast<std::size_t>(t) * channels + c] = silu_f(acc);
+        const float y = silu_f(acc);
+        mixed_out[static_cast<std::size_t>(t) * channels + c] = y;
+        if (step_mixed_out != nullptr && t >= 1 && t + 1 < n_tokens) {
+            step_mixed_out[static_cast<std::size_t>(t - 1) * channels + c] = y;
+        }
         h0 = h1;
         h1 = h2;
         h2 = x;
@@ -166,7 +171,10 @@ __launch_bounds__(128, 4) __global__
                                int n_householder,
                                float decay_min,
                                bool update_state,
-                               float* __restrict__ step_ssm_out) {
+                               float* __restrict__ step_ssm_out,
+                               bool snapshot_first_only,
+                               float* __restrict__ step_alpha_out,
+                               float* __restrict__ step_beta_out) {
     const int hi = static_cast<int>(blockIdx.x);
     const int col_base = static_cast<int>(blockIdx.y) * kGdpColChunk;
     if (hi >= n_heads || col_base >= v_head_dim) return;
@@ -203,9 +211,10 @@ __launch_bounds__(128, 4) __global__
         }
     }
 
-    __shared__ float s_norm_red[4];
+    __shared__ float s_norm_red[2][4];
     __shared__ float s_wave_red[4][kGdpColChunk + 1];
     __shared__ float s_delta[kGdpColChunk];
+    int norm_buf = 0;
 
     const float a_val = ssm_a[hi];  // precomputed -expf(A_log[hi])
     const float dt_b_val = ssm_dt_b[hi];
@@ -213,19 +222,33 @@ __launch_bounds__(128, 4) __global__
     constexpr float kL2Eps = 1e-6f;
 
     auto block_l2_inv = [&](float val) -> float {
+        const int nb = norm_buf;
+        norm_buf ^= 1;
         const float wsum = wave32_sum(val * val);
-        if (lane == 0) s_norm_red[wave] = wsum;
+        if (lane == 0) s_norm_red[nb][wave] = wsum;
         __syncthreads();
-        const float total = s_norm_red[0] + s_norm_red[1] + s_norm_red[2] + s_norm_red[3];
-        __syncthreads();
+        const float total =
+            s_norm_red[nb][0] + s_norm_red[nb][1] + s_norm_red[nb][2] + s_norm_red[nb][3];
         return rsqrtf(total + kL2Eps);
     };
 
     for (int t = 0; t < n_tokens; ++t) {
         const float* mix_t = mixed_qkv + static_cast<std::size_t>(t) * channels;
+        const float alpha_raw = alpha_proj[static_cast<std::size_t>(t) * n_heads + hi];
+        if (step_alpha_out != nullptr && blockIdx.y == 0 && tid == 0 && t >= 1 && t + 1 < n_tokens) {
+            step_alpha_out[static_cast<std::size_t>(t - 1) * n_heads + hi] = alpha_raw;
+        }
+        if (step_beta_out != nullptr && blockIdx.y == 0 && t >= 1 && t + 1 < n_tokens) {
+            for (int s = tid; s < n_householder; s += 128) {
+                step_beta_out[static_cast<std::size_t>(t - 1) * (n_heads * n_householder) +
+                              hi * n_householder + s] =
+                    beta_proj[static_cast<std::size_t>(t) * (n_heads * n_householder) +
+                              hi * n_householder + s];
+            }
+        }
 
         // Decay applied once per token before the Householder substeps.
-        float g = softplus_f(alpha_proj[static_cast<std::size_t>(t) * n_heads + hi] + dt_b_val) * a_val;
+        float g = softplus_f(alpha_raw + dt_b_val) * a_val;
         if (decay_min < 0.0f) {
             g = fminf(fmaxf(g, decay_min), 0.0f);
         }
@@ -285,7 +308,11 @@ __launch_bounds__(128, 4) __global__
             out[static_cast<std::size_t>(t) * (n_heads * v_head_dim) + hi * v_head_dim +
                 col_base + tid] = o_val;
         }
-        if (step_ssm_out != nullptr && (!update_state || t + 1 < n_tokens)) {
+        const bool save_this_step =
+            step_ssm_out != nullptr &&
+            (snapshot_first_only ? (t == 0 && (!update_state || n_tokens > 1))
+                                 : (!update_state || t + 1 < n_tokens));
+        if (save_this_step) {
             const std::size_t per_tok = static_cast<std::size_t>(n_heads) * kGdpD * v_head_dim;
             float* dst_step = step_ssm_out + static_cast<std::size_t>(t) * per_tok +
                               static_cast<std::size_t>(hi) * kGdpD * v_head_dim +
@@ -922,7 +949,8 @@ bool launch_gdp_conv1d_silu(const float* q_in,
                             int conv_k,
                             bool update_state,
                             hipStream_t stream,
-                            float* step_conv_out) {
+                            float* step_conv_out,
+                            float* step_mixed_out) {
     if (n_tokens <= 0) return true;
     if (conv_k != 4) return false;
     const int channels = q_dim + k_dim + v_dim;
@@ -944,7 +972,8 @@ bool launch_gdp_conv1d_silu(const float* q_in,
                        v_dim,
                        conv_k,
                        update_state,
-                       step_conv_out);
+                       step_conv_out,
+                       step_mixed_out);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -964,12 +993,16 @@ bool launch_gdp_recurrence(const float* mixed_qkv,
                            bool update_state,
                            hipStream_t stream,
                            float* step_ssm_out,
-                           const GdpChunkScratch* chunk_scratch) {
+                           const GdpChunkScratch* chunk_scratch,
+                           bool snapshot_first_only,
+                           float* step_alpha_out,
+                           float* step_beta_out) {
     if (n_tokens <= 0) return true;
     if (d_state != kGdpD || (v_head_dim % kGdpColChunk) != 0) return false;
     const bool qkv_aligned = (reinterpret_cast<std::uintptr_t>(mixed_qkv) & 15u) == 0u;
     if (chunk_scratch != nullptr && chunk_scratch->u != nullptr &&
         n_tokens >= GdpChunkScratch::kChunkTokens && step_ssm_out == nullptr &&
+        step_alpha_out == nullptr && step_beta_out == nullptr &&
         n_householder == 3 && v_head_dim == 64 && qkv_aligned && is_rdna3_gdp_device()) {
         const int n_chunks =
             (n_tokens + GdpChunkScratch::kChunkTokens - 1) / GdpChunkScratch::kChunkTokens;
@@ -1029,7 +1062,10 @@ bool launch_gdp_recurrence(const float* mixed_qkv,
                            n_householder,
                            decay_min,
                            update_state,
-                           step_ssm_out);
+                           step_ssm_out,
+                           snapshot_first_only,
+                           step_alpha_out,
+                           step_beta_out);
     } else {
         hipLaunchKernelGGL((gdp_recurrence_kernel<false>),
                            grid,
@@ -1049,7 +1085,10 @@ bool launch_gdp_recurrence(const float* mixed_qkv,
                            n_householder,
                            decay_min,
                            update_state,
-                           step_ssm_out);
+                           step_ssm_out,
+                           snapshot_first_only,
+                           step_alpha_out,
+                           step_beta_out);
     }
     return hipGetLastError() == hipSuccess;
 }

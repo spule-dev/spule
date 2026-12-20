@@ -1,5 +1,6 @@
 // Independent optional original-F32 input fusion; no backend policy changes.
-// Modified by spule-dev (2026): added SaddrLane 2-phase prefetch, scalarized tile_n, and Rows=1..4 support.
+// Modified by spule-dev (2026): added SaddrLane 2-phase prefetch, scalarized tile_n, Rows=1..4 support,
+// and parallel multi-row completion epilogue.
 #include "gemv_fused.hpp"
 #include "hadamard.hpp"
 #include "packed_decoder.hpp"
@@ -148,42 +149,43 @@ __global__ void fused_input_kernel(const uint32_t* __restrict__ packed,
         __syncthreads();
         if(!last) return;
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE,"agent");
-        // output_transform for rows 0..Rows-1 of this group. Each of the 128 threads folds one column:
-        // the same sum as output_transform's (from +0, ascending splits), eight splits at a time.
-        __shared__ float folded[128];
+        // output_transform for rows 0..Rows-1 of this group. Reuse dead dynamic LDS cache[]
+        // (no extra static LDS so occupancy stays intact), then up to 4 waves run H128 + svh
+        // + store in parallel.
+        static_assert(!Complete || Rows <= 4, "parallel completion epilogue assumes Rows <= 4 waves");
+        float* folded=reinterpret_cast<float*>(cache);
         const int group_begin=group*128;
         const size_t stride=size_t(total_rows)*output;
+        #pragma unroll
         for(int r=0;r<Rows;++r) {
-            {
-                const float* column=partial+size_t(r)*output+group_begin+threadIdx.x;
-                float sum=0;
-                for(int s0=0;s0<splits;s0+=8) {
-                    float batch[8];
-                    #pragma unroll
-                    for(int k=0;k<8;++k) batch[k]=s0+k<splits ? column[size_t(s0+k)*stride] : 0.f;
-                    #pragma unroll
-                    for(int k=0;k<8;++k) if(s0+k<splits) sum+=batch[k];
-                }
-                folded[threadIdx.x]=sum;
-            }
-            __syncthreads();
-            if(wave==0) {
-                float values[4];
+            const float* column=partial+size_t(r)*output+group_begin+threadIdx.x;
+            float sum=0;
+            for(int s0=0;s0<splits;s0+=8) {
+                float batch[8];
                 #pragma unroll
-                for(int j=0;j<4;++j) values[j]=folded[lane+32*j];
-                hadamard128(values);
+                for(int k=0;k<8;++k) batch[k]=s0+k<splits ? column[size_t(s0+k)*stride] : 0.f;
                 #pragma unroll
-                for(int j=0;j<4;++j) {
-                    const int channel=group_begin+lane+32*j;
-                    const size_t yc=size_t(r)*size_t(output)+channel;
-                    float value=values[j]*__half2float(__ushort_as_half(done.svh[channel]));
-                    if(done.bias) value+=done.bias[channel];
-                    value*=done.alpha;
-                    if(done.beta!=0) value+=done.beta*done.output[yc];
-                    done.output[yc]=value;
-                }
+                for(int k=0;k<8;++k) if(s0+k<splits) sum+=batch[k];
             }
-            if(r+1<Rows) __syncthreads();
+            folded[r*128+threadIdx.x]=sum;
+        }
+        __syncthreads();
+        if(wave<Rows) {
+            const int r=wave;
+            float values[4];
+            #pragma unroll
+            for(int j=0;j<4;++j) values[j]=folded[r*128+lane+32*j];
+            hadamard128(values);
+            #pragma unroll
+            for(int j=0;j<4;++j) {
+                const int channel=group_begin+lane+32*j;
+                const size_t yc=size_t(r)*size_t(output)+channel;
+                float value=values[j]*__half2float(__ushort_as_half(done.svh[channel]));
+                if(done.bias) value+=done.bias[channel];
+                value*=done.alpha;
+                if(done.beta!=0) value+=done.beta*done.output[yc];
+                done.output[yc]=value;
+            }
         }
     }
 }
@@ -192,6 +194,8 @@ static hipError_t run(const DeviceWeights& w,const float* x,float* y,int total,i
     hipStream_t stream,_Float16* a,float* h) {
     // ceil(H/splits) blocks per row; caller ensures LDS <= 32768 for Rows > 1.
     size_t lds=size_t(Rows)*size_t((w.input/128+splits-1)/splits)*128*2;
+    const size_t fold_lds=size_t(Rows)*128u*sizeof(float);
+    if(lds<fold_lds) lds=fold_lds;
     if(lds>32768u) return hipErrorInvalidValue;
     fused_input_kernel<Bits,Mul1,Debug,false,Rows><<<dim3(w.output/64,splits),128,lds,stream>>>(
         w.trellis,x,w.suh,y,w.input,w.output,total,splits,w.codebook,a,h);
@@ -228,6 +232,8 @@ template<int Bits,bool Mul1,int Rows>
 static hipError_t run_complete(const DeviceWeights& w,const float* x,float* partial,int splits,
     hipStream_t stream,const FusedCompletion& done) {
     size_t lds=size_t(Rows)*size_t((w.input/128+splits-1)/splits)*128*2;
+    const size_t fold_lds=size_t(Rows)*128u*sizeof(float);
+    if(lds<fold_lds) lds=fold_lds;
     if(lds>32768u) return hipErrorInvalidValue;
     fused_input_kernel<Bits,Mul1,false,true,Rows><<<dim3(w.output/64,splits),128,lds,stream>>>(
         w.trellis,x,w.suh,partial,w.input,w.output,Rows,splits,w.codebook,nullptr,nullptr,done);

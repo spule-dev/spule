@@ -16,7 +16,7 @@ namespace spule::kernels {
 // Lossless MTP draft lm_head accelerator:
 // Builds a 128-byte-aligned 1-bit sign-sketch (Q1S bits + separate F32 mean-abs
 // row scales) once at load from an existing EXL3 mul1 lm_head (zero duplication
-// of trellis weights). At draft time runs an anti-symmetric 4-bit nibble-LUT
+// of trellis weights). At draft time runs a direct 16-entry FP16 4-bit nibble-LUT
 // shortlist with exact per-128-row-group max scoring (zero wave truncation),
 // selects the top-112 groups (14,336 rows) plus 8 evenly-spaced background
 // groups (1,024 rows) for unbiased tail-mass probability calibration, and

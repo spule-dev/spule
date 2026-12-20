@@ -157,6 +157,12 @@ bool test_f16_linear() {
     const Case cases[] = {
         {3072, 4, 1, false},
         {3072, 72, 4, false},
+        {3072, 128, 4, false},
+        {3072, 512, 1, false},
+        {3072, 512, 2, false},
+        {3072, 512, 3, false},
+        {3072, 512, 4, false},
+        {272, 165, 6, false},  // LDS vec tail: in_dim%256!=0, out_dim%4!=0, blocks_y>1
         {3072, 512, 16, false},
         {3072, 512, 64, false},
         {3072, 512, 64, true},
@@ -1576,6 +1582,172 @@ bool test_review_regressions() {
             }
         }
         std::printf("  reg_indexer_select_deterministic (kv=%d, N=%d, 10x exact): ok\n", kv_len, nt);
+    }
+
+    // (11) M4.0.5: launch_f16_linear_dual (N=1..4) vs CPU reference + null checks
+    {
+        const int in_dim = 3072, out_a = 16, out_b = 32;
+        std::vector<uint16_t> h_w(static_cast<size_t>(out_a + out_b) * in_dim);
+        for (auto& v : h_w) v = f32_to_f16_bits(rand_f32(rng, -0.05f, 0.05f));
+        DevBuf<uint16_t> d_w;
+        CHECK(d_w.upload(h_w));
+        for (int nt : {1, 2, 3, 4, 16}) {
+            std::vector<float> h_x(static_cast<size_t>(nt) * in_dim);
+            for (auto& v : h_x) v = rand_f32(rng, -1.0f, 1.0f);
+            std::vector<float> ref_a(static_cast<size_t>(nt) * out_a), ref_b(static_cast<size_t>(nt) * out_b);
+            for (int t = 0; t < nt; ++t) {
+                for (int o = 0; o < out_a + out_b; ++o) {
+                    double acc = 0.0;
+                    for (int k = 0; k < in_dim; ++k) {
+                        acc += static_cast<double>(f16_bits_to_f32(h_w[static_cast<size_t>(o) * in_dim + k])) *
+                               static_cast<double>(h_x[static_cast<size_t>(t) * in_dim + k]);
+                    }
+                    if (o < out_a) ref_a[static_cast<size_t>(t) * out_a + o] = static_cast<float>(acc);
+                    else ref_b[static_cast<size_t>(t) * out_b + (o - out_a)] = static_cast<float>(acc);
+                }
+            }
+            DevBuf<float> d_x, d_ya, d_yb;
+            CHECK(d_x.upload(h_x) && d_ya.alloc(ref_a.size()) && d_yb.alloc(ref_b.size()));
+            CHECK(launch_f16_linear_dual(d_w.ptr, d_x.ptr, d_ya.ptr, d_yb.ptr, nt, in_dim, out_a, out_b, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> got_a, got_b;
+            CHECK(d_ya.download(got_a) && d_yb.download(got_b));
+            const Metrics ma = compare_vec(got_a, ref_a);
+            const Metrics mb = compare_vec(got_b, ref_b);
+            CHECK(ma.finite && mb.finite && ma.max_abs < 1e-2 && mb.max_abs < 1e-2 &&
+                  ma.cos > 0.9999 && mb.cos > 0.9999);
+        }
+        // Fallback split path (in_dim % 8 != 0)
+        {
+            const int in_fb = 300;
+            std::vector<uint16_t> w_fb(static_cast<size_t>(out_a + out_b) * in_fb);
+            std::vector<float> x_fb(2u * in_fb);
+            for (auto& v : w_fb) v = f32_to_f16_bits(rand_f32(rng, -0.05f, 0.05f));
+            for (auto& v : x_fb) v = rand_f32(rng, -1.0f, 1.0f);
+            std::vector<float> ra(2u * out_a), rb(2u * out_b);
+            for (int t = 0; t < 2; ++t) {
+                for (int o = 0; o < out_a + out_b; ++o) {
+                    double acc = 0.0;
+                    for (int k = 0; k < in_fb; ++k) {
+                        acc += static_cast<double>(f16_bits_to_f32(w_fb[static_cast<size_t>(o) * in_fb + k])) *
+                               static_cast<double>(x_fb[static_cast<size_t>(t) * in_fb + k]);
+                    }
+                    if (o < out_a) ra[static_cast<size_t>(t) * out_a + o] = static_cast<float>(acc);
+                    else rb[static_cast<size_t>(t) * out_b + (o - out_a)] = static_cast<float>(acc);
+                }
+            }
+            DevBuf<uint16_t> dw_fb;
+            DevBuf<float> dx_fb, dya_fb, dyb_fb;
+            CHECK(dw_fb.upload(w_fb) && dx_fb.upload(x_fb) && dya_fb.alloc(ra.size()) && dyb_fb.alloc(rb.size()));
+            CHECK(launch_f16_linear_dual(dw_fb.ptr, dx_fb.ptr, dya_fb.ptr, dyb_fb.ptr, 2, in_fb, out_a, out_b, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> ga, gb;
+            CHECK(dya_fb.download(ga) && dyb_fb.download(gb));
+            CHECK(compare_vec(ga, ra).max_abs < 1e-2 && compare_vec(gb, rb).max_abs < 1e-2);
+        }
+        DevBuf<float> d_tmp;
+        CHECK(d_tmp.alloc(64));
+        CHECK(!launch_f16_linear_dual(nullptr, d_tmp.ptr, d_tmp.ptr, d_tmp.ptr, 1, in_dim, out_a, out_b, nullptr));
+        CHECK(!launch_f16_linear_dual(d_w.ptr, d_tmp.ptr, nullptr, d_tmp.ptr, 1, in_dim, out_a, out_b, nullptr));
+        CHECK(!launch_f16_linear_dual(d_w.ptr, d_tmp.ptr, d_tmp.ptr, d_tmp.ptr, 1, in_dim, -1, -1, nullptr));
+        CHECK(!launch_f16_linear_dual(d_w.ptr, d_tmp.ptr, d_tmp.ptr, d_tmp.ptr, 1, in_dim, 0, out_b, nullptr));
+        CHECK(launch_f16_linear_dual(d_w.ptr, d_tmp.ptr, d_tmp.ptr, d_tmp.ptr, 1, in_dim, 0, 0, nullptr));
+        std::printf("  reg_f16_linear_dual (3072->16+32, N=1..4/16/fallback + guards): ok\n");
+    }
+
+    // (12) M4.0.5: GDP conv1d step_mixed_out + snapshot_first_only replay (N=1,2,4) bit-exact
+    {
+        const int N = 4, H = 4, D = 128, V = 128, P = 2, conv_k = 4;
+        const int q_dim = H * D, k_dim = H * P * D, v_dim = H * P * V;
+        const int C = q_dim + k_dim + v_dim;
+        const float decay_min = 0.0f;
+        std::vector<float> q_in(static_cast<size_t>(N) * q_dim);
+        std::vector<float> k_in(static_cast<size_t>(N) * k_dim);
+        std::vector<float> v_in(static_cast<size_t>(N) * v_dim);
+        std::vector<float> conv_w(static_cast<size_t>(C) * conv_k);
+        std::vector<float> init_conv(static_cast<size_t>(conv_k - 1) * C);
+        std::vector<float> alpha(static_cast<size_t>(N) * H), beta(static_cast<size_t>(N) * H * P);
+        std::vector<float> ssm_a(H), dt_bias(H), init_ssm(static_cast<size_t>(H) * D * V);
+        for (auto& x : q_in) x = rand_f32(rng, -0.5f, 0.5f);
+        for (auto& x : k_in) x = rand_f32(rng, -0.5f, 0.5f);
+        for (auto& x : v_in) x = rand_f32(rng, -0.5f, 0.5f);
+        for (auto& x : conv_w) x = rand_f32(rng, -0.4f, 0.4f);
+        for (auto& x : init_conv) x = rand_f32(rng, -0.3f, 0.3f);
+        for (auto& x : alpha) x = rand_f32(rng, -1.0f, 1.0f);
+        for (auto& x : beta) x = rand_f32(rng, -1.0f, 1.0f);
+        for (auto& x : ssm_a) x = rand_f32(rng, -1.5f, -0.2f);
+        for (auto& x : dt_bias) x = rand_f32(rng, -0.5f, 0.5f);
+        for (auto& x : init_ssm) x = rand_f32(rng, -0.2f, 0.2f);
+
+        const size_t ssm_sz = init_ssm.size();
+        DevBuf<float> d_q, d_k, d_v, d_cw, d_cstate, d_step_conv, d_mix, d_a, d_b, d_sa, d_dt;
+        DevBuf<float> d_ssm_full, d_out_full, d_snaps_full;
+        DevBuf<float> d_ssm_fast, d_out_fast, d_snap0, d_rep_mix, d_rep_a, d_rep_b;
+        CHECK(d_q.upload(q_in) && d_k.upload(k_in) && d_v.upload(v_in) &&
+              d_cw.upload(conv_w) && d_cstate.upload(init_conv) &&
+              d_step_conv.alloc(static_cast<size_t>(N) * (conv_k - 1) * C) &&
+              d_mix.alloc(static_cast<size_t>(N) * C) &&
+              d_a.upload(alpha) && d_b.upload(beta) && d_sa.upload(ssm_a) && d_dt.upload(dt_bias));
+        CHECK(d_ssm_full.upload(init_ssm) && d_out_full.alloc(static_cast<size_t>(N) * H * V) &&
+              d_snaps_full.alloc(static_cast<size_t>(N) * ssm_sz));
+        CHECK(d_ssm_fast.upload(init_ssm) && d_out_fast.alloc(static_cast<size_t>(N) * H * V) &&
+              d_snap0.alloc(ssm_sz) &&
+              d_rep_mix.alloc(static_cast<size_t>(N - 2) * C) &&
+              d_rep_a.alloc(static_cast<size_t>(N - 2) * H) &&
+              d_rep_b.alloc(static_cast<size_t>(N - 2) * H * P));
+
+        // Conv1d populates both d_mix and d_rep_mix via step_mixed_out
+        CHECK(launch_gdp_conv1d_silu(d_q.ptr, d_k.ptr, d_v.ptr, d_cw.ptr, d_cstate.ptr,
+                                     d_mix.ptr, N, q_dim, k_dim, v_dim, conv_k,
+                                     true, nullptr, d_step_conv.ptr, d_rep_mix.ptr));
+        // Full snapshot run
+        CHECK(launch_gdp_recurrence(d_mix.ptr, d_a.ptr, d_b.ptr, d_sa.ptr, d_dt.ptr,
+                                    d_ssm_full.ptr, d_out_full.ptr, N, H, D, V, P, decay_min,
+                                    true, nullptr, d_snaps_full.ptr, nullptr, false));
+        // Compact first-only snapshot + replay-buffer capture run
+        CHECK(launch_gdp_recurrence(d_mix.ptr, d_a.ptr, d_b.ptr, d_sa.ptr, d_dt.ptr,
+                                    d_ssm_fast.ptr, d_out_fast.ptr, N, H, D, V, P, decay_min,
+                                    true, nullptr, d_snap0.ptr, nullptr, true, d_rep_a.ptr, d_rep_b.ptr));
+        HIP_OK(hipDeviceSynchronize());
+
+        std::vector<float> full_snaps, got_out_full, got_out_fast;
+        CHECK(d_snaps_full.download(full_snaps) && d_out_full.download(got_out_full) &&
+              d_out_fast.download(got_out_fast));
+        CHECK(got_out_full == got_out_fast);
+
+        // Verify rollback to step_idx = 0, 1, 2 matches full_snaps[step_idx] bit-for-bit
+        DevBuf<float> d_restored, d_dummy_out;
+        CHECK(d_restored.alloc(ssm_sz) && d_dummy_out.alloc(static_cast<size_t>(N) * H * V));
+        for (int step_idx = 0; step_idx <= N - 2; ++step_idx) {
+            HIP_OK(hipMemcpy(d_restored.ptr, d_snap0.ptr, ssm_sz * sizeof(float), hipMemcpyDeviceToDevice));
+            if (step_idx > 0) {
+                CHECK(launch_gdp_recurrence(d_rep_mix.ptr, d_rep_a.ptr, d_rep_b.ptr, d_sa.ptr, d_dt.ptr,
+                                            d_restored.ptr, d_dummy_out.ptr, step_idx, H, D, V, P, decay_min,
+                                            true, nullptr, nullptr, nullptr, false));
+            }
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> got_ssm;
+            CHECK(d_restored.download(got_ssm));
+            for (size_t i = 0; i < ssm_sz; ++i) {
+                CHECK(got_ssm[i] == full_snaps[static_cast<size_t>(step_idx) * ssm_sz + i]);
+            }
+        }
+        // Also verify snapshot_first_only with N=1 and N=2 (no replay buffers)
+        for (int nt : {1, 2}) {
+            CHECK(d_ssm_fast.upload(init_ssm));
+            CHECK(launch_gdp_recurrence(d_mix.ptr, d_a.ptr, d_b.ptr, d_sa.ptr, d_dt.ptr,
+                                        d_ssm_fast.ptr, d_dummy_out.ptr, nt, H, D, V, P, decay_min,
+                                        true, nullptr, d_snap0.ptr, nullptr, true, nullptr, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> got_ssm, got_snap0;
+            CHECK(d_ssm_fast.download(got_ssm) && d_snap0.download(got_snap0));
+            const size_t ref_off = static_cast<size_t>(nt - 1) * ssm_sz;
+            for (size_t i = 0; i < ssm_sz; ++i) {
+                CHECK(got_ssm[i] == full_snaps[ref_off + i]);
+                if (nt == 2) CHECK(got_snap0[i] == full_snaps[i]);
+            }
+        }
+        std::printf("  reg_gdp_snapshot_first_only_replay (conv step_mixed_out + N=1,2,4 bit-exact): ok\n");
     }
 
     return true;

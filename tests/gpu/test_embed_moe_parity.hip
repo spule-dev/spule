@@ -847,6 +847,11 @@ int main(int argc, char** argv) {
         "synth_moe_t1_nosplit", 256, 512, 70, std::vector<int>(70, 4), 65, 1, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
         "synth_moe_wmma_bm128_t210", 128, 256, 4, std::vector<int>(4, 4), 2, 210, 16.0f, 3.16f, stream);
+    // M4.0.5 regression tests: Path B1 grid-stride (n_tasks > 24) and <Bits,4> no-split w2
+    all_ok &= test_synth_moe(
+        "synth_moe_b1_gridstride_t4", 256, 512, 64, std::vector<int>(64, 4), 10, 4, 16.0f, 3.16f, stream);
+    all_ok &= test_synth_moe(
+        "synth_moe_b1_w2nosplit_r4_t3", 256, 256, 8, std::vector<int>(8, 4), 4, 3, 16.0f, 3.16f, stream);
 
     if (!real_model_dir.empty()) {
         all_ok &= test_real_model(real_model_dir, stream);
