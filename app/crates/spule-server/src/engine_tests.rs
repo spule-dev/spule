@@ -285,6 +285,44 @@ fn long_documents_reuse_block_snapshots() {
 }
 
 #[test]
+fn a_fine_snapshot_serves_a_new_question_and_the_block_one_an_earlier_change() {
+    let config = EngineConfig { snapshot_block: 256, snapshot_fine_block: 32, ..cfg() };
+    let r = rig(config, |_| {}, |_| "a".into());
+    let doc: String = "Ein langes Dokument mit vielen Zeilen. ".repeat(24);
+    let p1 = r.request(&format!("<s>[INST]{doc}Frage A?[/INST]")).prompt;
+    r.run(r.request(&format!("<s>[INST]{doc}Frage A?[/INST]")));
+    let shared = |p: &[u32]| p1.iter().zip(p).take_while(|(a, b)| a == b).count();
+    // The block snapshot keeps a margin of 128 to the prompt end, the fine one of 16.
+    let (block_point, fine_point) = ((p1.len() - 128) / 256 * 256, (p1.len() - 16) / 32 * 32);
+    assert!(fine_point - block_point >= 64, "{block_point} {fine_point}");
+
+    // A new question after the document reuses the fine snapshot ...
+    let req = r.request(&format!("<s>[INST]{doc}Ganz andere Frage B?[/INST]"));
+    assert!(shared(&req.prompt) >= fine_point);
+    assert_eq!(cached_tokens(&r.run(req)), fine_point);
+    // ... a change inside the document's last lines still the block snapshot.
+    let cut = doc.len() - 120;
+    let req = r.request(&format!("<s>[INST]{}Anders.[/INST]", &doc[..cut]));
+    assert!((block_point..fine_point).contains(&shared(&req.prompt)), "{}", shared(&req.prompt));
+    assert_eq!(cached_tokens(&r.run(req)), block_point);
+}
+
+#[test]
+fn no_fine_snapshot_when_disabled_or_slots_are_few() {
+    let doc: String = "Ein langes Dokument mit vielen Zeilen. ".repeat(24);
+    for config in [
+        EngineConfig { snapshot_block: 256, snapshot_fine_block: 0, ..cfg() },
+        EngineConfig { snapshot_block: 256, snapshot_fine_block: 32, prefix_cache_slots: 3, ..cfg() },
+    ] {
+        let r = rig(config.clone(), |_| {}, |_| "a".into());
+        let p1 = r.request(&format!("<s>[INST]{doc}Frage A?[/INST]")).prompt;
+        r.run(r.request(&format!("<s>[INST]{doc}Frage A?[/INST]")));
+        let ev = r.run(r.request(&format!("<s>[INST]{doc}Ganz andere Frage B?[/INST]")));
+        assert_eq!(cached_tokens(&ev), (p1.len() - 128) / 256 * 256, "{config:?}");
+    }
+}
+
+#[test]
 fn cache_slots_bound_live_sessions() {
     let config = EngineConfig { prefix_cache_slots: 2, ..cfg() };
     let r = rig(config, |_| {}, |_| "x".into());

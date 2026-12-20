@@ -46,6 +46,11 @@ pub struct EngineConfig {
     pub prefix_cache_slots: usize,
     /// Block size for snapshots inside long prompts (0 disables them).
     pub snapshot_block: usize,
+    /// A finer block for a second snapshot close to the end of a long prompt, taken
+    /// when it lies at least two fine blocks past the first (0 disables it). A
+    /// follow-up that differs only in its last part, such as a new question about the
+    /// same document, then prefills a few hundred tokens instead of up to a block.
+    pub snapshot_fine_block: usize,
     /// Fewest new prompt tokens worth a snapshot. The engine raises this to twice
     /// the measured cost of a fork (in prefill tokens), since forking builds a new
     /// session.
@@ -61,6 +66,7 @@ impl Default for EngineConfig {
         Self {
             prefix_cache_slots: 8,
             snapshot_block: 4096,
+            snapshot_fine_block: 256,
             snapshot_min_tokens: 128,
             queue_capacity: 16,
             log_requests: false,
@@ -1045,28 +1051,38 @@ impl<B: Backend> Worker<B> {
         let image_keys: Vec<ImageKey> = req.images.iter().map(PreparedImage::key).collect();
         let max_context = self.backend.info().max_context;
 
-        // A request saves up to three states (block, prompt end, generation end);
-        // with fewer slots its own later saves would evict the earlier ones.
+        // A request saves up to four states (block snapshots on the coarse and the fine
+        // grid, prompt end, generation end); with fewer slots its own later saves would
+        // evict the earlier ones.
         let slots = self.cache.capacity();
         let min_snapshot = self.costs.min_snapshot_tokens(self.config.snapshot_min_tokens);
-        let mut pos = cached;
+        let mut points: Vec<usize> = Vec::with_capacity(2);
         if slots >= 3 {
-            if let Some(b) = snapshot_point_safe(
+            points.extend(snapshot_point_safe(
                 cached,
                 prompt.len(),
                 self.config.snapshot_block,
                 min_snapshot,
                 &image_keys,
-            ) {
-                self.prefill(session, prompt, &req.images, pos..b, cancel, trace)?;
-                pos = b;
-                let prefix_imgs: Vec<ImageKey> = image_keys
-                    .iter()
-                    .filter(|im| im.token_offset + im.token_span <= b)
-                    .cloned()
-                    .collect();
-                self.snapshot(session, &prompt[..b], &prefix_imgs, trace)?;
-            }
+            ));
+        }
+        let (block, fine) = (self.config.snapshot_block, self.config.snapshot_fine_block);
+        if slots >= 4 && fine > 0 && fine < block {
+            // Worth a slot and a fork only if it saves a follow-up a few hundred tokens.
+            let from = points.last().copied().unwrap_or(cached);
+            let gain = min_snapshot.max(fine.saturating_mul(2));
+            points.extend(snapshot_point_safe(from, prompt.len(), fine, gain, &image_keys));
+        }
+        let mut pos = cached;
+        for b in points {
+            self.prefill(session, prompt, &req.images, pos..b, cancel, trace)?;
+            pos = b;
+            let prefix_imgs: Vec<ImageKey> = image_keys
+                .iter()
+                .filter(|im| im.token_offset + im.token_span <= b)
+                .cloned()
+                .collect();
+            self.snapshot(session, &prompt[..b], &prefix_imgs, trace)?;
         }
         let saved = pos;
         if pos < prompt.len() {

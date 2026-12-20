@@ -173,6 +173,10 @@ pub struct ServeArgs {
     /// Snapshot interval inside long prompts, in tokens (0 disables snapshots)
     #[arg(long, default_value_t = 4096)]
     pub prefix_block: usize,
+    /// Finer interval for a second snapshot near the end of a long prompt, in tokens
+    /// (0 disables it; needs 4 or more cache slots)
+    #[arg(long, default_value_t = 256)]
+    pub prefix_fine_block: usize,
     /// Fewest new prompt tokens worth a snapshot (raised automatically to twice
     /// the measured cost of a session fork)
     #[arg(long, default_value_t = 128)]
@@ -314,6 +318,7 @@ pub fn run(args: ServeArgs) -> Result<(), String> {
         engine::EngineConfig {
             prefix_cache_slots: args.prefix_cache_slots,
             snapshot_block: args.prefix_block,
+            snapshot_fine_block: args.prefix_fine_block,
             snapshot_min_tokens: args.prefix_min_tokens,
             queue_capacity: args.queue.max(1),
             log_requests: !args.quiet,
