@@ -277,7 +277,8 @@ private:
                                  float* b,
                                  size_t nb,
                                  const char* tag,
-                                 std::string& err);
+                                 std::string& err,
+                                 bool on_aux = false);
 
     bool run_trunk_layer_post_mixer(size_t il,
                                     int n_tokens,
@@ -333,7 +334,8 @@ private:
                        int top_k,
                        bool cache_only,
                        std::string& err,
-                       bool allow_aux = true);
+                       bool allow_aux = true,
+                       bool skip_all_reduce = false);
 
     bool run_fused_ffn_pair(strix_weights w1,
                             strix_weights w2,

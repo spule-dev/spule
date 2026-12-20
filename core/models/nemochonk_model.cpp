@@ -2199,12 +2199,14 @@ bool NemoChonkEngine::all_reduce_pair_checked(float* a,
                                               float* b,
                                               size_t nb,
                                               const char* tag,
-                                              std::string& err) {
+                                              std::string& err,
+                                              bool on_aux) {
     if (tp_size_ <= 1u || (na == 0u && nb == 0u)) return true;
-    prof_begin(PROF_RDMA);
+    hipStream_t s = on_aux ? aux_stream_ : stream_;
+    if (!on_aux) prof_begin(PROF_RDMA);
     const SpuleStatus st =
-        comm_->all_reduce_f32_pair(a, na, b, nb, rdma_wire_bf16_, static_cast<void*>(stream_));
-    prof_end();
+        comm_->all_reduce_f32_pair(a, na, b, nb, rdma_wire_bf16_, static_cast<void*>(s));
+    if (!on_aux) prof_end();
     if (st != SPULE_OK) {
         err = std::string("all_reduce_f32_pair failed at ") + tag +
               " (status=" + std::to_string(static_cast<int>(st)) + ")";
@@ -3317,7 +3319,8 @@ bool NemoChonkEngine::run_mqa_block(
     int top_k,
     bool cache_only,
     std::string& err,
-    bool allow_aux) {
+    bool allow_aux,
+    bool skip_all_reduce) {
     const int D = static_cast<int>(cfg_.hidden_size);
     const int n_heads = static_cast<int>(local_mqa_heads_);
     const int head_dim = static_cast<int>(cfg_.head_dim);
@@ -3501,6 +3504,7 @@ bool NemoChonkEngine::run_mqa_block(
     const bool o_ok = run_dense_exl3(w.o_proj, d_mqa_out_, d_out, n_tokens, q_dim, D, err);
     prof_end();
     if (!o_ok) return false;
+    if (skip_all_reduce) return true;
     return all_reduce_pair_checked(d_out, static_cast<size_t>(n_tokens) * D,
                                    nullptr, 0u, "mqa_o_proj", err);
 }
@@ -3843,6 +3847,9 @@ bool NemoChonkEngine::forward_trunk_chunk(
     }
     for (size_t il = 0; il < layers_.size(); ++il) {
         const TrunkLayer& L = layers_[il];
+        const bool tp_prefill_overlap =
+            (tp_size_ > 1u) && (n_tokens > kMaxVerifyTokens) &&
+            (L.spec.ffn == loader::FfnType::Moe) && aux_stream_enabled();
         if (L.spec.mixer == loader::MixerType::Gdp) {
             strix_trellis::DeviceWeights dw_o{};
             const bool use_o_pretransform =
@@ -3985,7 +3992,7 @@ bool NemoChonkEngine::forward_trunk_chunk(
             if (!o_ok) {
                 return false;
             }
-            if (tp_size_ > 1u) {
+            if (tp_size_ > 1u && !tp_prefill_overlap) {
                 if (L.spec.ffn == loader::FfnType::Moe) {
                     if (!launch_moe_routed_branch(L.moe, d_shortcut_, n_tokens, L.moe_slot, false,
                                                   err, false)) {
@@ -4007,9 +4014,119 @@ bool NemoChonkEngine::forward_trunk_chunk(
         } else {
             if (!run_mqa_block(L.mqa, d_cur_, session.mqa_cache[L.mqa_slot],
                                d_upd_, pos0, n_tokens, static_cast<int>(cfg_.dsa_topk),
-                               false, err, false)) {
+                               false, err, false, tp_prefill_overlap)) {
                 return false;
             }
+        }
+
+        if (tp_prefill_overlap) {
+            // Overlap mixer o_proj AllReduce behind routed MoE on aux_stream_, then overlap
+            // routed latent AllReduce behind HC + shared_w1/w2 on stream_.
+            const int E = static_cast<int>(cfg_.num_routed_experts);
+            const int top_k = static_cast<int>(cfg_.num_experts_per_tok);
+            const int latent = static_cast<int>(cfg_.moe_expert_latent_dim);
+            const int routed_up_in = static_cast<int>(local_routed_up_in_);
+            const int moe_h = static_cast<int>(local_moe_h_);
+            const float routed_scale = static_cast<float>(cfg_.moe_routed_scale);
+            const bool bias_on_logits = (cfg_.moe_router_bias_space == "logit");
+
+            if (!run_dense_exl3(L.moe.routed_down, d_shortcut_, d_latent_in_,
+                                n_tokens, D, latent, err)) {
+                return false;
+            }
+
+            AuxJoinGuard aux_guard{stream_, aux_stream_, ev_join_, false, false};
+            if (hipEventRecord(ev_fork_, stream_) != hipSuccess ||
+                hipStreamWaitEvent(aux_stream_, ev_fork_, 0) != hipSuccess) {
+                err = "prefill TP MoE aux-stream fork failed";
+                return false;
+            }
+            aux_guard.active = true;
+            if (!kernels::launch_f16_linear(L.moe.gate_f16, d_shortcut_, d_router_logits_,
+                                            n_tokens, D, E, false, aux_stream_) ||
+                !kernels::launch_moe_route_topk(d_router_logits_, L.moe.router_biases,
+                                                d_moe_ids_, d_moe_w_, n_tokens, E, top_k,
+                                                bias_on_logits, true, routed_scale, aux_stream_)) {
+                err = "prefill TP MoE aux router launch failed";
+                return false;
+            }
+            kernels::Exl3MoeParams mp{};
+            mp.w1_bank = &L.moe.w1_bank;
+            mp.w2_bank = &L.moe.w2_bank;
+            mp.d_input = d_latent_in_;
+            mp.d_expert_ids = d_moe_ids_;
+            mp.d_expert_weights = d_moe_w_;
+            mp.d_output = d_latent_out_;
+            mp.d_workspace = d_moe_ws_;
+            mp.workspace_bytes = moe_ws_bytes_;
+            mp.num_tokens = static_cast<uint32_t>(n_tokens);
+            mp.top_k = static_cast<uint32_t>(top_k);
+            mp.activation = kernels::MoeActivation::ClampedRelu2;
+            mp.act_clamp_scale = clamp_scale;
+            mp.routed_scale = 1.0f;
+            const hipError_t moe_rc = kernels::launch_exl3_moe(mp, aux_stream_);
+            if (moe_rc != hipSuccess) {
+                err = std::string("prefill TP aux launch_exl3_moe failed: ") +
+                      hipGetErrorString(moe_rc);
+                return false;
+            }
+
+            const char* o_tag = (L.spec.mixer == loader::MixerType::Gdp)
+                ? "prefill_gdp_o_proj"
+                : "prefill_mqa_o_proj";
+            if (!all_reduce_pair_checked(d_upd_, static_cast<size_t>(n_tokens) * D,
+                                         nullptr, 0u, o_tag, err)) {
+                return false;
+            }
+
+            const bool hc_mid_ok = use_bf16_streams
+                ? kernels::launch_hc_write_read_rmsnorm_bf16(
+                      d_streams_bf16, L.attn_mix, L.attn_write_w, d_upd_,
+                      L.ffn_read_w, L.ffn_norm, d_cur_, n_tokens, D, rms_eps, stream_)
+                : kernels::launch_hc_write_read_rmsnorm(
+                      d_streams_, L.attn_mix, L.attn_write_w, d_upd_,
+                      L.ffn_read_w, L.ffn_norm, d_cur_, n_tokens, D, rms_eps, stream_);
+            if (!hc_mid_ok) {
+                err = "HC attn_write+ffn_read failed at layer " + std::to_string(il);
+                return false;
+            }
+            if (!run_fused_ffn_pair(L.moe.shared_w1, L.moe.shared_w2, d_cur_, d_upd_,
+                                    n_tokens, D, moe_h, D, clamp_scale, 0.0f, err)) {
+                return false;
+            }
+
+            if (!all_reduce_pair_checked(d_latent_out_, static_cast<size_t>(n_tokens) * latent,
+                                         nullptr, 0u, "prefill_moe_latent", err, true)) {
+                return false;
+            }
+            if (hipEventRecord(ev_join_, aux_stream_) != hipSuccess) {
+                err = "prefill TP MoE aux-stream join record failed";
+                return false;
+            }
+            aux_guard.mark_recorded();
+            if (hipStreamWaitEvent(stream_, ev_join_, 0) != hipSuccess) {
+                err = "prefill TP MoE aux-stream join wait failed";
+                return false;
+            }
+            aux_guard.disarm();
+
+            if (!kernels::launch_rmsnorm_slice(
+                    d_latent_out_, L.moe.routed_norm, d_latent_shard_,
+                    n_tokens, latent, static_cast<int>(tp_rank_ * local_routed_up_in_),
+                    routed_up_in, rms_eps, stream_) ||
+                !run_dense_exl3(L.moe.routed_up, d_latent_shard_, d_upd_,
+                                n_tokens, routed_up_in, D, err, true, 1.0f)) {
+                if (err.empty()) err = "prefill TP MoE post-reduce failed";
+                return false;
+            }
+            if (!all_reduce_pair_checked(d_upd_, static_cast<size_t>(n_tokens) * D,
+                                         nullptr, 0u, "prefill_moe_out", err)) {
+                return false;
+            }
+            if (!write_and_prep_next(L.ffn_mix, L.ffn_write_w, il + 1)) {
+                return false;
+            }
+            continue;
         }
 
         if (L.spec.ffn == loader::FfnType::None) {

@@ -49,7 +49,7 @@ float gen_val(uint32_t rank, uint32_t iter, size_t idx) {
 void usage(const char* prog) {
     std::fprintf(
         stderr,
-        "Usage: %s --rank 0|1 --peer <host:port|:port> [--dev <usb4_rdmaX>]\n"
+        "Usage: %s --rank 0|1 --peer <host:port|:port> [--dev <usb4_rdmaX>] [--rails <0|1|2>]\n"
         "          [--host-sync] [--fp32] [--iters <N>] [--graph-iters <N>]\n",
         prog);
 }
@@ -77,6 +77,8 @@ int main(int argc, char** argv) {
             cfg.peer = argv[++i];
         } else if (std::strcmp(argv[i], "--dev") == 0 && i + 1 < argc) {
             cfg.device_override = argv[++i];
+        } else if (std::strcmp(argv[i], "--rails") == 0 && i + 1 < argc) {
+            cfg.rails = static_cast<uint32_t>(std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--host-sync") == 0) {
             cfg.force_host_sync = true;
         } else if (std::strcmp(argv[i], "--fp32") == 0) {
@@ -178,10 +180,14 @@ int main(int argc, char** argv) {
         {"decode_n1_pair_bf16", 3072, 768, true},
         {"decode_n4_pair_fp32", 4 * 3072, 4 * 768, false},
         {"decode_n4_pair_bf16", 4 * 3072, 4 * 768, true},
+        {"prefill_128_bf16", 128 * 3072, 0, true},
+        {"prefill_200_bf16", 200 * 3072, 0, true},
+        {"prefill_350_bf16", 350 * 3072, 0, true},
         {"prefill_512_bf16", 512 * 3072, 0, true},
         {"prefill_512_fp32", 512 * 3072, 0, false},
+        {"prefill_8k_bf16", 8192 * 3072, 0, true},
     };
-    const size_t max_n_a = 512u * 3072u;
+    const size_t max_n_a = 8192u * 3072u;
     const size_t max_n_b = 4u * 768u;
     float* d_a = nullptr;
     float* d_b = nullptr;
@@ -332,6 +338,8 @@ int main(int argc, char** argv) {
         {"12KiB_decode_n1_fp32", 3072, 0, false, bench_iters},
         {"60KiB_me_pair_n4_fp32", 4 * 3072, 4 * 768, false, bench_iters},
         {"3MiB_prefill_512_bf16", 512 * 3072, 0, true, 40},
+        {"12MiB_prefill_8k_lat", 8192 * 768, 0, true, 16},
+        {"48MiB_prefill_8k_bf16", 8192 * 3072, 0, true, 10},
     };
     for (const auto& b : benches) {
         // Warmup
