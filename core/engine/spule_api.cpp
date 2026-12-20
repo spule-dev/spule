@@ -12,7 +12,10 @@
 #include <new>
 
 #include "dist/comm.hpp"
+#include "dist/rdma_comm.hpp"
+#include "dist/tp_control.hpp"
 #include "engine/hip_probe.hpp"
+#include "loader/hf_config.hpp"
 #include "models/nemochonk_model.hpp"
 
 struct SpuleEngine {
@@ -30,12 +33,15 @@ struct SpuleEngine {
     char model_name[128] = {};
     char model_type[64] = {};
     std::mutex mu;
+    uint64_t next_sid = 0;
     std::unique_ptr<spule::dist::Comm> comm;
+    std::unique_ptr<spule::dist::TpControlLeader> leader;
     std::unique_ptr<spule::models::NemoChonkEngine> nemochonk;
 };
 
 struct SpuleSession {
     SpuleEngine* engine = nullptr;
+    uint64_t sid = 0;
     size_t position = 0;
     std::unique_ptr<spule::models::NemoChonkSession> nemochonk;
 };
@@ -173,10 +179,10 @@ SpuleStatus spule_open(const SpuleEngineConfig* cfg, SpuleEngine** out) {
         if (cfg->rank >= cfg->world_size) {
             return SPULE_ERR_INVALID_ARG;
         }
-        if (cfg->world_size == 2) {
-            return SPULE_ERR_NOT_IMPLEMENTED;
-        }
         if (std::strcmp(cfg->model_path, kStubModelUri) == 0) {
+            if (cfg->world_size == 2) {
+                return SPULE_ERR_NOT_IMPLEMENTED;
+            }
             auto engine = std::unique_ptr<SpuleEngine>(new (std::nothrow) SpuleEngine());
             if (!engine) {
                 return SPULE_ERR_OUT_OF_MEMORY;
@@ -201,19 +207,63 @@ SpuleStatus spule_open(const SpuleEngineConfig* cfg, SpuleEngine** out) {
             return SPULE_OK;
         }
 
+        if (cfg->world_size == 2) {
+            if (cfg->rank != 0) {
+                std::fprintf(stderr, "spule_open: rank 1 must use spule_run_worker()\n");
+                return SPULE_ERR_INVALID_ARG;
+            }
+            if (cfg->rdma_peer == nullptr || cfg->rdma_peer[0] == '\0') {
+                std::fprintf(stderr, "spule_open: world_size=2 requires non-empty rdma_peer\n");
+                return SPULE_ERR_INVALID_ARG;
+            }
+        }
+
         auto engine = std::unique_ptr<SpuleEngine>(new (std::nothrow) SpuleEngine());
         if (!engine) {
             return SPULE_ERR_OUT_OF_MEMORY;
         }
         engine->is_stub = false;
-        engine->comm = spule::dist::make_noop_comm();
-        engine->nemochonk = std::make_unique<spule::models::NemoChonkEngine>();
 
         std::string err;
-        const SpuleStatus st = engine->nemochonk->load(*cfg, err);
+        if (cfg->world_size == 2) {
+            spule::loader::HfModelConfig pre_cfg;
+            if (!spule::loader::load_hf_config(cfg->model_path, pre_cfg, err)) {
+                std::fprintf(stderr, "spule_open failed (io error): %s\n", err.c_str());
+                return SPULE_ERR_IO;
+            }
+            spule::dist::RdmaCommConfig rcfg{};
+            rcfg.rank = 0u;
+            rcfg.peer = cfg->rdma_peer;
+            rcfg.rails = cfg->rdma_rails;
+            rcfg.model_fingerprint = spule::dist::compute_tp_model_fingerprint(*cfg, pre_cfg);
+            std::unique_ptr<spule::dist::RdmaComm> rcomm;
+            const SpuleStatus rst = spule::dist::make_rdma_comm(rcfg, rcomm, err);
+            if (rst != SPULE_OK) {
+                std::fprintf(stderr, "spule_open RDMA init failed (%s): %s\n",
+                             spule_status_str(rst), err.c_str());
+                return rst;
+            }
+            engine->leader = std::make_unique<spule::dist::TpControlLeader>(rcomm->control_fd());
+            engine->comm = std::move(rcomm);
+        } else {
+            engine->comm = spule::dist::make_noop_comm();
+        }
+
+        engine->nemochonk = std::make_unique<spule::models::NemoChonkEngine>();
+        const SpuleStatus st = engine->nemochonk->load(*cfg, err, engine->comm.get());
         if (st != SPULE_OK) {
             std::fprintf(stderr, "spule_open failed (%s): %s\n", spule_status_str(st), err.c_str());
+            if (engine->leader) engine->leader->send_close();
             return st;
+        }
+        if (cfg->world_size == 2) {
+            const SpuleStatus bst = engine->comm->barrier();
+            if (bst != SPULE_OK) {
+                std::fprintf(stderr, "spule_open post-load RDMA barrier failed (%s)\n",
+                             spule_status_str(bst));
+                if (engine->leader) engine->leader->send_close();
+                return bst;
+            }
         }
 
         const auto& mcfg = engine->nemochonk->config();
@@ -268,7 +318,86 @@ SpuleStatus spule_info(const SpuleEngine* engine, SpuleEngineInfo* out) {
 }
 
 void spule_close(SpuleEngine* engine) {
+    if (engine == nullptr) return;
+    {
+        std::lock_guard<std::mutex> lock(engine->mu);
+        if (engine->nemochonk) {
+            engine->nemochonk->sync_stream();
+        }
+        if (engine->leader) {
+            engine->leader->send_close();
+        }
+    }
     delete engine;
+}
+
+SpuleStatus spule_run_worker(const SpuleEngineConfig* cfg) {
+    try {
+        if (cfg == nullptr) return SPULE_ERR_INVALID_ARG;
+        if (cfg->struct_size != sizeof(SpuleEngineConfig)) return SPULE_ERR_INVALID_ARG;
+        if (version_major(cfg->api_version) != SPULE_API_VERSION_MAJOR ||
+            (SPULE_API_VERSION_MAJOR == 0 && cfg->api_version != SPULE_API_VERSION)) {
+            return SPULE_ERR_INVALID_ARG;
+        }
+        if (cfg->reserved_flags != 0 ||
+            cfg->reserved[0] != 0 || cfg->reserved[1] != 0 ||
+            cfg->reserved[2] != 0 || cfg->reserved[3] != 0) {
+            return SPULE_ERR_INVALID_ARG;
+        }
+        if (cfg->model_path == nullptr || cfg->model_path[0] == '\0' ||
+            cfg->world_size != 2u || cfg->rank != 1u ||
+            cfg->rdma_peer == nullptr || cfg->rdma_peer[0] == '\0') {
+            return SPULE_ERR_INVALID_ARG;
+        }
+        if (std::strcmp(cfg->model_path, kStubModelUri) == 0) {
+            return SPULE_ERR_NOT_IMPLEMENTED;
+        }
+
+        std::string err;
+        spule::loader::HfModelConfig pre_cfg;
+        if (!spule::loader::load_hf_config(cfg->model_path, pre_cfg, err)) {
+            std::fprintf(stderr, "spule_run_worker failed (io error): %s\n", err.c_str());
+            return SPULE_ERR_IO;
+        }
+        spule::dist::RdmaCommConfig rcfg{};
+        rcfg.rank = 1u;
+        rcfg.peer = cfg->rdma_peer;
+        rcfg.rails = cfg->rdma_rails;
+        rcfg.model_fingerprint = spule::dist::compute_tp_model_fingerprint(*cfg, pre_cfg);
+        std::unique_ptr<spule::dist::RdmaComm> rcomm;
+        const SpuleStatus rst = spule::dist::make_rdma_comm(rcfg, rcomm, err);
+        if (rst != SPULE_OK) {
+            std::fprintf(stderr, "spule_run_worker RDMA init failed (%s): %s\n",
+                         spule_status_str(rst), err.c_str());
+            return rst;
+        }
+
+        auto engine = std::make_unique<spule::models::NemoChonkEngine>();
+        const SpuleStatus lst = engine->load(*cfg, err, rcomm.get());
+        if (lst != SPULE_OK) {
+            std::fprintf(stderr, "spule_run_worker load failed (%s): %s\n",
+                         spule_status_str(lst), err.c_str());
+            return lst;
+        }
+        const SpuleStatus bst = rcomm->barrier();
+        if (bst != SPULE_OK) {
+            std::fprintf(stderr, "spule_run_worker post-load RDMA barrier failed (%s)\n",
+                         spule_status_str(bst));
+            return bst;
+        }
+        const SpuleStatus wst = spule::dist::run_tp_worker_loop(*engine, rcomm->control_fd(), err);
+        if (wst != SPULE_OK) {
+            std::fprintf(stderr, "spule_run_worker loop exited with error (%s): %s\n",
+                         spule_status_str(wst), err.c_str());
+        }
+        engine.reset();
+        rcomm.reset();
+        return wst;
+    } catch (const std::bad_alloc&) {
+        return SPULE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return SPULE_ERR_INTERNAL;
+    }
 }
 
 SpuleStatus spule_session_create(SpuleEngine* engine, SpuleSession** out) {
@@ -283,6 +412,7 @@ SpuleStatus spule_session_create(SpuleEngine* engine, SpuleSession** out) {
             return SPULE_ERR_OUT_OF_MEMORY;
         }
         session->engine = engine;
+        session->sid = ++engine->next_sid;
         session->position = 0;
         if (!engine->is_stub && engine->nemochonk) {
             std::string err;
@@ -290,6 +420,13 @@ SpuleStatus spule_session_create(SpuleEngine* engine, SpuleSession** out) {
             if (st != SPULE_OK) {
                 std::fprintf(stderr, "spule_session_create failed: %s\n", err.c_str());
                 return st;
+            }
+            if (engine->leader) {
+                const SpuleStatus wst = engine->leader->create_session(session->sid, err);
+                if (wst != SPULE_OK) {
+                    std::fprintf(stderr, "spule_session_create worker failed: %s\n", err.c_str());
+                    return wst;
+                }
             }
         }
         *out = session.release();
@@ -316,6 +453,7 @@ SpuleStatus spule_session_fork(
             return SPULE_ERR_OUT_OF_MEMORY;
         }
         session->engine = engine;
+        session->sid = ++engine->next_sid;
         session->position = src->position;
         if (!engine->is_stub && engine->nemochonk && src->nemochonk) {
             std::string err;
@@ -324,6 +462,14 @@ SpuleStatus spule_session_fork(
             if (st != SPULE_OK) {
                 std::fprintf(stderr, "spule_session_fork failed: %s\n", err.c_str());
                 return st;
+            }
+            if (engine->leader) {
+                const SpuleStatus wst =
+                    engine->leader->fork_session(src->sid, session->sid, err);
+                if (wst != SPULE_OK) {
+                    std::fprintf(stderr, "spule_session_fork worker failed: %s\n", err.c_str());
+                    return wst;
+                }
             }
             session->position = session->nemochonk->pos;
         }
@@ -351,6 +497,13 @@ SpuleStatus spule_session_reset(SpuleSession* session) {
                 std::fprintf(stderr, "spule_session_reset failed: %s\n", err.c_str());
                 return st;
             }
+            if (session->engine->leader) {
+                const SpuleStatus wst = session->engine->leader->reset_session(session->sid, err);
+                if (wst != SPULE_OK) {
+                    std::fprintf(stderr, "spule_session_reset worker failed: %s\n", err.c_str());
+                    return wst;
+                }
+            }
             session->position = 0;
             return SPULE_OK;
         }
@@ -369,6 +522,10 @@ void spule_session_destroy(SpuleSession* session) {
     }
     if (session->engine != nullptr) {
         std::lock_guard<std::mutex> lock(session->engine->mu);
+        if (session->engine->leader) {
+            std::string err;
+            (void)session->engine->leader->destroy_session(session->sid, err);
+        }
         if (session->engine->nemochonk) {
             session->engine->nemochonk->on_session_destroy(session->nemochonk.get());
             session->engine->nemochonk->sync_stream();
@@ -400,12 +557,28 @@ SpuleStatus spule_prefill(
         }
         std::lock_guard<std::mutex> lock(session->engine->mu);
         std::string err;
+        if (session->engine->leader) {
+            const SpuleStatus sst =
+                session->engine->leader->send_prefill(session->sid, tokens, n_tokens, err);
+            if (sst != SPULE_OK) {
+                std::fprintf(stderr, "spule_prefill leader send failed: %s\n", err.c_str());
+                return sst;
+            }
+        }
         const SpuleStatus st =
             session->engine->nemochonk->prefill(*session->nemochonk, tokens, n_tokens, cancel, stats, err);
         if (st != SPULE_OK && st != SPULE_ERR_CANCELLED) {
             std::fprintf(stderr, "spule_prefill failed (%s): %s\n", spule_status_str(st), err.c_str());
         }
         session->position = session->nemochonk->pos;
+        if (session->engine->leader) {
+            std::string rep_err;
+            const SpuleStatus wst = session->engine->leader->recv_reply(rep_err);
+            if (st == SPULE_OK && wst != SPULE_OK) {
+                std::fprintf(stderr, "spule_prefill worker failed: %s\n", rep_err.c_str());
+                return wst;
+            }
+        }
         return st;
     } catch (const std::bad_alloc&) {
         return SPULE_ERR_OUT_OF_MEMORY;
@@ -464,12 +637,28 @@ SpuleStatus spule_decode_step(
         }
         std::lock_guard<std::mutex> lock(session->engine->mu);
         std::string err;
+        if (session->engine->leader) {
+            const SpuleStatus sst =
+                session->engine->leader->send_decode_step(session->sid, *params, max_out, err);
+            if (sst != SPULE_OK) {
+                std::fprintf(stderr, "spule_decode_step leader send failed: %s\n", err.c_str());
+                return sst;
+            }
+        }
         const SpuleStatus st = session->engine->nemochonk->decode_step(
             *session->nemochonk, *params, out_tokens, max_out, n_out, cancel, stats, err);
         if (st != SPULE_OK && st != SPULE_ERR_CANCELLED) {
             std::fprintf(stderr, "spule_decode_step failed (%s): %s\n", spule_status_str(st), err.c_str());
         }
         session->position = session->nemochonk->pos;
+        if (session->engine->leader) {
+            std::string rep_err;
+            const SpuleStatus wst = session->engine->leader->recv_reply(rep_err);
+            if (st == SPULE_OK && wst != SPULE_OK) {
+                std::fprintf(stderr, "spule_decode_step worker failed: %s\n", rep_err.c_str());
+                return wst;
+            }
+        }
         return st;
     } catch (const std::bad_alloc&) {
         return SPULE_ERR_OUT_OF_MEMORY;

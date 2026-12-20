@@ -215,6 +215,7 @@ extern "C" {
     pub fn spule_open(cfg: *const SpuleEngineConfig, out: *mut *mut SpuleEngine) -> i32;
     pub fn spule_info(engine: *const SpuleEngine, out: *mut SpuleEngineInfo) -> i32;
     pub fn spule_close(engine: *mut SpuleEngine);
+    pub fn spule_run_worker(cfg: *const SpuleEngineConfig) -> i32;
 
     pub fn spule_session_create(
         engine: *mut SpuleEngine,
@@ -394,6 +395,28 @@ impl Engine {
         Ok(Self {
             inner: Arc::new(Mutex::new(EngineInner { ptr })),
         })
+    }
+
+    pub fn run_worker(cfg: &EngineConfig) -> Result<(), Status> {
+        let model_c = CString::new(cfg.model_path.as_str()).map_err(|_| Status::InvalidArg)?;
+        let peer_c = match &cfg.rdma_peer {
+            Some(peer) => Some(CString::new(peer.as_str()).map_err(|_| Status::InvalidArg)?),
+            None => None,
+        };
+
+        let mut raw = SpuleEngineConfig::default();
+        raw.model_path = model_c.as_ptr();
+        raw.max_context = cfg.max_context;
+        raw.rank = cfg.rank;
+        raw.world_size = cfg.world_size;
+        raw.rdma_peer = peer_c.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        raw.rdma_rails = cfg.rdma_rails;
+        raw.kv_fp8 = u8::from(cfg.kv_fp8);
+        raw.enable_mtp = u8::from(cfg.enable_mtp);
+        raw.enable_vision = u8::from(cfg.enable_vision);
+        raw.mtp_drafts = cfg.mtp_drafts;
+
+        Status::from_raw(unsafe { spule_run_worker(&raw) }).into_result()
     }
 
     pub fn info(&self) -> Result<EngineInfo, Status> {

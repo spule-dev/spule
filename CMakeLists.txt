@@ -122,6 +122,7 @@ add_library(spule_core STATIC
   core/dist/local_comm.cpp
   core/dist/noop_comm.cpp
   core/dist/rdma_comm.cpp
+  core/dist/tp_control.cpp
   core/engine/hip_probe.hip
   core/engine/spule_api.cpp
   core/kernels/comm_ops.hip

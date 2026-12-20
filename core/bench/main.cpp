@@ -32,7 +32,9 @@ void print_usage(const char* prog) {
         "Usage: %s [--probe] [--hip-selftest] [--inspect-model <dir>] [--pack-one-moe]\n"
         "          [--run-model <dir>] [--prompt-tokens <csv>] [--prompt-file <path>] [--prefill-len <N>]\n"
         "          [--max-tokens <N>] [--max-context <N>] [--mtp <drafts>] [--prefix-cache-len <N>]\n"
-        "          [--eos-token <id>] [--kv-fp16] [--verify-mtp] [--test-fork]\n",
+        "          [--eos-token <id>] [--kv-fp16] [--verify-mtp] [--test-fork]\n"
+        "          [--world-size <1|2>] [--rank <0|1>] [--rdma-peer <host:port|:port>]\n"
+        "          [--rdma-rails <N>] [--worker] [--repeat <N>]\n",
         prog);
 }
 
@@ -304,15 +306,21 @@ struct RunModelOptions {
     std::string model_dir;
     std::string prompt_csv;
     std::string prompt_file;
+    std::string rdma_peer;
     size_t prefill_len = 0;
     uint32_t max_tokens = 32;
     uint32_t max_context = 4096;
     uint32_t mtp_drafts = 0;
+    uint32_t world_size = 1;
+    uint32_t rank = 0;
+    uint32_t rdma_rails = 0;
+    uint32_t repeat = 1;
     size_t prefix_cache_len = 0;
     int64_t eos_token = -1;
     bool kv_fp8 = true;
     bool verify_mtp = false;
     bool test_fork = false;
+    bool worker = false;
 };
 
 std::vector<uint32_t> parse_csv_tokens(const std::string& csv) {
@@ -508,12 +516,43 @@ int run_model(const RunModelOptions& opt) {
         prompt = std::move(expanded);
     }
 
+    if (opt.worker) {
+        auto run_worker_once = [&](uint32_t drafts) -> int {
+            SpuleEngineConfig cfg{};
+            spule_engine_config_init(&cfg);
+            cfg.model_path = opt.model_dir.c_str();
+            cfg.max_context = opt.max_context;
+            cfg.world_size = 2u;
+            cfg.rank = 1u;
+            cfg.rdma_peer = opt.rdma_peer.c_str();
+            cfg.rdma_rails = opt.rdma_rails;
+            cfg.kv_fp8 = opt.kv_fp8 ? 1u : 0u;
+            cfg.enable_mtp = drafts > 0 ? 1u : 0u;
+            cfg.mtp_drafts = drafts;
+            const SpuleStatus wst = spule_run_worker(&cfg);
+            if (wst != SPULE_OK) {
+                std::fprintf(stderr, "spule_run_worker failed: %s\n", spule_status_str(wst));
+                return 1;
+            }
+            return 0;
+        };
+        if (opt.verify_mtp && opt.mtp_drafts > 0) {
+            if (run_worker_once(0u) != 0) return 1;
+            return run_worker_once(opt.mtp_drafts);
+        }
+        return run_worker_once(opt.mtp_drafts);
+    }
+
     auto exec_cfg = [&](uint32_t drafts, bool test_fork, std::vector<uint32_t>& out_toks,
                         SpuleDecodeStats& stats, double& wall_dec_ms) -> int {
         SpuleEngineConfig cfg{};
         spule_engine_config_init(&cfg);
         cfg.model_path = opt.model_dir.c_str();
         cfg.max_context = opt.max_context;
+        cfg.world_size = opt.world_size;
+        cfg.rank = opt.rank;
+        cfg.rdma_peer = opt.rdma_peer.empty() ? nullptr : opt.rdma_peer.c_str();
+        cfg.rdma_rails = opt.rdma_rails;
         cfg.kv_fp8 = opt.kv_fp8 ? 1u : 0u;
         cfg.enable_mtp = drafts > 0 ? 1u : 0u;
         cfg.mtp_drafts = drafts;
@@ -530,54 +569,60 @@ int run_model(const RunModelOptions& opt) {
         SpuleEngineInfo info{};
         (void)spule_info(engine, &info);
         std::printf(
-            "run-model: name=\"%s\" type=\"%s\" vocab=%u max_ctx=%u kv_fp8=%u has_mtp=%u drafts=%u "
+            "run-model: name=\"%s\" type=\"%s\" vocab=%u max_ctx=%u tp=%u/%u kv_fp8=%u has_mtp=%u drafts=%u "
             "load_ms=%.2f weight_bytes=%.2f GiB pool_bytes=%.2f GiB\n",
             info.model_name, info.model_type, info.vocab_size, info.max_context,
+            info.rank, info.world_size,
             static_cast<unsigned>(info.kv_fp8), static_cast<unsigned>(info.has_mtp), drafts,
             ms_since(tl0, tl1),
             static_cast<double>(info.weight_bytes) / kBytesPerGiB,
             static_cast<double>(info.pool_bytes) / kBytesPerGiB);
 
-        uint32_t decode_steps = 0;
-        const int rc = run_decode_once(
-            engine, prompt, opt.max_tokens, opt.prefix_cache_len, opt.eos_token, test_fork,
-            out_toks, stats, wall_dec_ms, decode_steps);
-        spule_close(engine);
-        if (rc != 0) return rc;
+        int rc = 0;
+        for (uint32_t rep = 0; rep < opt.repeat; ++rep) {
+            uint32_t decode_steps = 0;
+            rc = run_decode_once(
+                engine, prompt, opt.max_tokens, opt.prefix_cache_len, opt.eos_token,
+                test_fork && rep == 0, out_toks, stats, wall_dec_ms, decode_steps);
+            if (rc != 0) break;
 
-        const double pp_tps = stats.prefill_ms > 0.0
-            ? (static_cast<double>(prompt.size()) / (stats.prefill_ms / 1000.0))
-            : 0.0;
-        const size_t suffix_len = (opt.prefix_cache_len > 0 && opt.prefix_cache_len < prompt.size())
-            ? (prompt.size() - opt.prefix_cache_len)
-            : prompt.size();
-        const double suffix_pp_tps = stats.prefill_ms > 0.0
-            ? (static_cast<double>(suffix_len) / (stats.prefill_ms / 1000.0))
-            : 0.0;
-        const double tg_tps = wall_dec_ms > 0.0
-            ? (static_cast<double>(out_toks.size()) / (wall_dec_ms / 1000.0))
-            : 0.0;
-        if (opt.prefix_cache_len > 0 && opt.prefix_cache_len < prompt.size()) {
-            std::printf(
-                "  prompt_len=%zu cached=%zu suffix=%zu gen=%zu steps=%u prefill_ms=%.2f pp_tok_s=%.2f "
-                "suffix_pp_tok_s=%.2f decode_ms=%.2f tg_tok_s=%.2f mtp_proposed=%u mtp_accepted=%u\n",
-                prompt.size(), opt.prefix_cache_len, suffix_len, out_toks.size(), decode_steps,
-                stats.prefill_ms, pp_tps, suffix_pp_tps,
-                wall_dec_ms, tg_tps, stats.mtp_drafts_proposed, stats.mtp_drafts_accepted);
-        } else {
-            std::printf(
-                "  prompt_len=%zu gen=%zu steps=%u prefill_ms=%.2f pp_tok_s=%.2f decode_ms=%.2f tg_tok_s=%.2f "
-                "mtp_proposed=%u mtp_accepted=%u\n",
-                prompt.size(), out_toks.size(), decode_steps, stats.prefill_ms, pp_tps,
-                wall_dec_ms, tg_tps, stats.mtp_drafts_proposed, stats.mtp_drafts_accepted);
+            const double pp_tps = stats.prefill_ms > 0.0
+                ? (static_cast<double>(prompt.size()) / (stats.prefill_ms / 1000.0))
+                : 0.0;
+            const size_t suffix_len = (opt.prefix_cache_len > 0 && opt.prefix_cache_len < prompt.size())
+                ? (prompt.size() - opt.prefix_cache_len)
+                : prompt.size();
+            const double suffix_pp_tps = stats.prefill_ms > 0.0
+                ? (static_cast<double>(suffix_len) / (stats.prefill_ms / 1000.0))
+                : 0.0;
+            const double tg_tps = wall_dec_ms > 0.0
+                ? (static_cast<double>(out_toks.size()) / (wall_dec_ms / 1000.0))
+                : 0.0;
+            if (opt.prefix_cache_len > 0 && opt.prefix_cache_len < prompt.size()) {
+                std::printf(
+                    "  prompt_len=%zu cached=%zu suffix=%zu gen=%zu steps=%u prefill_ms=%.2f pp_tok_s=%.2f "
+                    "suffix_pp_tok_s=%.2f decode_ms=%.2f tg_tok_s=%.2f mtp_proposed=%u mtp_accepted=%u\n",
+                    prompt.size(), opt.prefix_cache_len, suffix_len, out_toks.size(), decode_steps,
+                    stats.prefill_ms, pp_tps, suffix_pp_tps,
+                    wall_dec_ms, tg_tps, stats.mtp_drafts_proposed, stats.mtp_drafts_accepted);
+            } else {
+                std::printf(
+                    "  prompt_len=%zu gen=%zu steps=%u prefill_ms=%.2f pp_tok_s=%.2f decode_ms=%.2f tg_tok_s=%.2f "
+                    "mtp_proposed=%u mtp_accepted=%u\n",
+                    prompt.size(), out_toks.size(), decode_steps, stats.prefill_ms, pp_tps,
+                    wall_dec_ms, tg_tps, stats.mtp_drafts_proposed, stats.mtp_drafts_accepted);
+            }
+            if (rep == 0) {
+                std::printf("  tokens=[");
+                for (size_t i = 0; i < out_toks.size(); ++i) {
+                    if (i > 0) std::printf(",");
+                    std::printf("%u", out_toks[i]);
+                }
+                std::printf("]\n");
+            }
         }
-        std::printf("  tokens=[");
-        for (size_t i = 0; i < out_toks.size(); ++i) {
-            if (i > 0) std::printf(",");
-            std::printf("%u", out_toks[i]);
-        }
-        std::printf("]\n");
-        return 0;
+        spule_close(engine);
+        return rc;
     };
 
     if (opt.verify_mtp && opt.mtp_drafts > 0) {
@@ -673,6 +718,21 @@ int main(int argc, char** argv) {
             run_opt.verify_mtp = true;
         } else if (std::strcmp(argv[i], "--test-fork") == 0) {
             run_opt.test_fork = true;
+        } else if (std::strcmp(argv[i], "--world-size") == 0 && i + 1 < argc) {
+            run_opt.world_size = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (std::strcmp(argv[i], "--rank") == 0 && i + 1 < argc) {
+            run_opt.rank = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (std::strcmp(argv[i], "--rdma-peer") == 0 && i + 1 < argc) {
+            run_opt.rdma_peer = argv[++i];
+        } else if (std::strcmp(argv[i], "--rdma-rails") == 0 && i + 1 < argc) {
+            run_opt.rdma_rails = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (std::strcmp(argv[i], "--worker") == 0) {
+            run_opt.worker = true;
+            run_opt.world_size = 2u;
+            run_opt.rank = 1u;
+        } else if (std::strcmp(argv[i], "--repeat") == 0 && i + 1 < argc) {
+            const unsigned long rep = std::strtoul(argv[++i], nullptr, 10);
+            run_opt.repeat = rep > 0 ? static_cast<uint32_t>(rep) : 1u;
         } else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
             return 0;

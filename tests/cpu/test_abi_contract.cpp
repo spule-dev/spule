@@ -68,9 +68,17 @@ int main() {
     cfg.rank = 2;
     SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_INVALID_ARG);
 
-    // Valid world_size=2 not implemented yet (M4)
+    // stub://m0 does not support world_size=2; non-stub world_size=2 requires rdma_peer
     cfg.rank = 0;
     SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_NOT_IMPLEMENTED);
+    cfg.model_path = "/nonexistent/model";
+    SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_INVALID_ARG);
+    cfg.rank = 1;
+    cfg.rdma_peer = ":29500";
+    SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_INVALID_ARG);
+    SPULE_CHECK(spule_run_worker(nullptr) == SPULE_ERR_INVALID_ARG);
+    cfg.rank = 0;
+    cfg.rdma_peer = nullptr;
 
     // Non-existent model path returns I/O error
     cfg.world_size = 1;

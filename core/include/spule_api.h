@@ -134,6 +134,13 @@ SpuleStatus spule_open(const SpuleEngineConfig* cfg, SpuleEngine** out);
 SpuleStatus spule_info(const SpuleEngine* engine, SpuleEngineInfo* out);
 void spule_close(SpuleEngine* engine);
 
+/*
+ * Rank-1 TP=2 worker entry point.
+ * Connects to the Rank-0 leader via RDMA bootstrap, loads the Rank-1 model shard,
+ * and serves session/prefill/decode RPCs until the leader calls spule_close().
+ */
+SpuleStatus spule_run_worker(const SpuleEngineConfig* cfg);
+
 /* Session lifecycle */
 SpuleStatus spule_session_create(SpuleEngine* engine, SpuleSession** out);
 SpuleStatus spule_session_fork(SpuleEngine* engine, const SpuleSession* src, SpuleSession** out);
