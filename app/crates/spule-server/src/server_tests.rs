@@ -644,3 +644,118 @@ async fn client_disconnect_cancels_non_streaming_generation() {
     let steps = wait_idle(&s).await;
     assert!(steps < 2000, "decode steps after disconnect: {steps}");
 }
+
+#[tokio::test]
+async fn multimodal_chat_completion_and_vision_gating() {
+    use crate::vision::VisionConfig;
+    use base64::Engine as _;
+    use image::{ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    let tok = Arc::new(toy_tokenizer());
+    let img_id = tok.specials().id("[IMG]").unwrap();
+    let brk_id = tok.specials().id("[IMG_BREAK]").unwrap();
+    let end_id = tok.specials().id("[IMG_END]").unwrap();
+    let vcfg = VisionConfig {
+        patch_size: 14,
+        spatial_merge_size: 2,
+        longest_edge: 1540,
+        image_token_id: img_id,
+        image_break_token_id: brk_id,
+        image_end_token_id: end_id,
+    };
+    let v_template = concat!(
+        "{{ bos_token }}",
+        "{%- for m in messages -%}",
+        "{%- if m.role == 'user' -%}[INST]",
+        "{%- if m.content is string -%}{{ m.content }}",
+        "{%- else -%}{%- for p in m.content -%}",
+        "{%- if p.type == 'text' -%}{{ p.text }}",
+        "{%- elif p.type == 'image_url' or p.type == 'image' -%}[IMG]",
+        "{%- endif -%}{%- endfor -%}{%- endif -%}[/INST]{%- endif -%}{%- endfor -%}"
+    );
+    let mut globals = Map::new();
+    globals.insert("bos_token".into(), json!("<s>"));
+    globals.insert("eos_token".into(), json!("</s>"));
+    let template = ChatTemplate::new(v_template.into(), globals, Some(Arc::clone(tok.specials()))).unwrap();
+    let prompts = PromptBuilder::with_vision(template, Arc::clone(&tok), Some(vcfg));
+    let eos = tok.specials().id("</s>").unwrap();
+
+    let script_tok = Arc::clone(&tok);
+    let script: Script = Arc::new(move |_history: &[u32]| {
+        let mut out = script_tok.encode("green square").unwrap();
+        out.push(eos);
+        out
+    });
+    let mut backend = MockBackend::new(script);
+    backend.has_vision = true;
+    let stats = Arc::clone(&backend.stats);
+    let engine = EngineHandle::start(move || Ok(backend), Arc::clone(&tok), EngineConfig::default());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine.status().state == EngineState::Loading {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let state = AppState::new(
+        engine.clone(),
+        prompts,
+        ServerConfig {
+            model_name: "vision-test".into(),
+            defaults: SamplingParams::greedy(),
+            eos: vec![eos],
+            ..ServerConfig::default()
+        },
+    );
+    let srv = TestServer {
+        router: router(state),
+        stats: Arc::clone(&stats),
+        engine,
+    };
+
+    let png_url = {
+        let im = RgbImage::from_pixel(28, 28, Rgb([0, 200, 0]));
+        let mut cur = Cursor::new(Vec::new());
+        im.write_to(&mut cur, ImageFormat::Png).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(cur.into_inner());
+        format!("data:image/png;base64,{b64}")
+    };
+
+    // Valid base64 image succeeds and invokes prefill_multimodal.
+    let rep = srv
+        .post_raw(
+            json!({
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": png_url}},
+                        {"type": "text", "text": "describe"}
+                    ]
+                }]
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(rep.status, StatusCode::OK, "{}", rep.body);
+    assert_eq!(rep.json()["choices"][0]["message"]["content"], "green square");
+    assert_eq!(stats.lock().unwrap().multimodal_prefills, 1);
+
+    // Remote URLs are rejected with 400 unsupported.
+    let rep = srv
+        .post_raw(
+            json!({
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "image_url", "image_url": {"url": "https://example.com/x.png"}}]
+                }]
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(rep.status, StatusCode::BAD_REQUEST, "{}", rep.body);
+    assert_eq!(rep.json()["error"]["code"], "unsupported");
+
+    // Health and model endpoints advertise vision: true.
+    let rep = srv.get("/health").await;
+    assert_eq!(rep.status, StatusCode::OK);
+    assert_eq!(rep.json()["vision"], true);
+}

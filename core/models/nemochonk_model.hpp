@@ -22,6 +22,7 @@
 #include "kernels/mqa_indexer.hpp"
 #include "loader/expert_bank_packer.hpp"
 #include "loader/hf_config.hpp"
+#include "models/nemochonk_vision.hpp"
 #include "spule_api.h"
 #include "strix_trellis.h"
 
@@ -178,8 +179,9 @@ public:
     uint32_t tp_rank() const noexcept { return tp_rank_; }
     uint32_t tp_size() const noexcept { return tp_size_; }
     uint64_t weight_bytes() const noexcept { return weight_bytes_; }
-    uint64_t pool_bytes() const noexcept { return pool_bytes_; }
+    uint64_t pool_bytes() const noexcept { return pool_bytes_ + vision_.scratch_bytes(); }
     bool has_mtp() const noexcept { return mtp_.present; }
+    bool has_vision() const noexcept { return vision_.loaded(); }
     bool kv_fp8() const noexcept { return kv_fp8_; }
     uint32_t mtp_drafts() const noexcept { return mtp_drafts_; }
     void sync_stream() noexcept;
@@ -199,6 +201,22 @@ public:
                         uint8_t* cancel,
                         SpuleDecodeStats* stats,
                         std::string& err);
+
+    SpuleStatus validate_prefill_multimodal(const NemoChonkSession& session,
+                                            const uint32_t* tokens,
+                                            size_t n_tokens,
+                                            const SpuleImageInput* images,
+                                            size_t n_images,
+                                            std::string& err) const;
+
+    SpuleStatus prefill_multimodal(NemoChonkSession& session,
+                                   const uint32_t* tokens,
+                                   size_t n_tokens,
+                                   const SpuleImageInput* images,
+                                   size_t n_images,
+                                   uint8_t* cancel,
+                                   SpuleDecodeStats* stats,
+                                   std::string& err);
 
     SpuleStatus decode_step(NemoChonkSession& session,
                             const SpuleSamplingParams& params,
@@ -357,7 +375,8 @@ private:
                               int n_tokens,
                               int in_dim,
                               std::string& err,
-                              bool* out_is_bf16 = nullptr);
+                              bool* out_is_bf16 = nullptr,
+                              bool allow_plan = true);
 
     bool launch_moe_routed_branch(const MoeLayerWeights& w,
                                   const float* d_shortcut_in,
@@ -380,6 +399,20 @@ private:
         return use_aux_stream_ && aux_stream_ != nullptr && d_strix_ws_aux_ != nullptr;
     }
 
+    struct EncodedImageSpan {
+        const float* d_embeds = nullptr;
+        size_t token_offset = 0;  // offset in effective prefill token sequence
+        int hm = 0;
+        int wm = 0;
+    };
+
+    bool scatter_image_spans(float* d_cur,
+                             size_t chunk_off,
+                             int chunk_len,
+                             const EncodedImageSpan* img_spans,
+                             size_t n_img_spans,
+                             std::string& err);
+
     bool forward_trunk_chunk(NemoChonkSession& session,
                              const uint32_t* host_tokens,
                              int n_tokens,
@@ -388,7 +421,10 @@ private:
                              bool record_gdp_steps,
                              float* d_logits_out,
                              float* d_hidden_out,
-                             std::string& err);
+                             std::string& err,
+                             const EncodedImageSpan* img_spans = nullptr,
+                             size_t n_img_spans = 0,
+                             size_t chunk_off = 0);
 
     bool restore_gdp_step(NemoChonkSession& session, int step_idx, std::string& err);
 
@@ -396,7 +432,19 @@ private:
                                 const uint32_t* host_tokens,
                                 int n_tokens,
                                 const float* d_h_in,
-                                std::string& err);
+                                std::string& err,
+                                const EncodedImageSpan* img_spans = nullptr,
+                                size_t n_img_spans = 0,
+                                size_t chunk_off = 0);
+
+    SpuleStatus prefill_impl(NemoChonkSession& session,
+                             const uint32_t* tokens,
+                             size_t n_tokens,
+                             const SpuleImageInput* images,
+                             size_t n_images,
+                             uint8_t* cancel,
+                             SpuleDecodeStats* stats,
+                             std::string& err);
 
     bool forward_mtp_greedy(NemoChonkSession& session,
                             uint32_t token,
@@ -439,6 +487,7 @@ private:
         PROF_MTP_DRAFT,
         PROF_MTP_CACHE,
         PROF_RDMA,
+        PROF_VISION,
         PROF_COUNT
     };
     struct ProfEventPair {
@@ -560,6 +609,7 @@ private:
     strix_weights lm_head_ = nullptr;
     std::vector<TrunkLayer> layers_;
     MtpWeights mtp_;
+    NemoChonkVisionTower vision_;
 
     std::vector<void*> owned_weight_allocs_;
     std::vector<strix_weights> owned_strix_weights_;

@@ -227,6 +227,10 @@ async fn method_not_allowed() -> ApiError {
     ApiError::method_not_allowed("this endpoint does not support the request method")
 }
 
+fn vision_enabled(app: &AppState) -> bool {
+    app.engine.info().is_some_and(|i| i.has_vision) && app.prompts.vision().is_some()
+}
+
 async fn health(State(app): State<Arc<AppState>>) -> Response {
     let st = app.engine.status();
     match st.state {
@@ -234,6 +238,7 @@ async fn health(State(app): State<Arc<AppState>>) -> Response {
             "status": "ok",
             "model": app.config.model_name,
             "max_context": app.engine.info().map(|i| i.max_context),
+            "vision": vision_enabled(&app),
             "busy": st.busy,
             "queued": st.queued,
             "completed": st.completed,
@@ -262,6 +267,7 @@ fn model_object(app: &AppState) -> Value {
     });
     if let Some(info) = app.engine.info() {
         m["max_model_len"] = json!(info.max_context);
+        m["vision"] = json!(info.has_vision && app.prompts.vision().is_some());
     }
     m
 }
@@ -329,15 +335,24 @@ async fn chat(app: Arc<AppState>, body: Bytes) -> Result<Response, ApiError> {
             .entry(key.clone())
             .or_insert_with(|| value.clone());
     }
-    let Some(max_context) = app.engine.info().map(|i| i.max_context) else {
+    let Some(engine_info) = app.engine.info().cloned() else {
         return Err(match app.engine.failure() {
             Some(message) => ApiError::internal(message),
             None => submit_error(SubmitError::Loading),
         });
     };
+    let max_context = engine_info.max_context;
     // Turn requests away before the costly part when they could not run anyway.
     if app.engine.queue_full() {
         return Err(submit_error(SubmitError::Busy));
+    }
+    if crate::prompt::messages_have_images(&req.messages)
+        && !(engine_info.has_vision && app.prompts.vision().is_some())
+    {
+        return Err(ApiError::unsupported(
+            "image input is not supported by this model or server configuration",
+            Some("messages"),
+        ));
     }
     let text = crate::prompt::text_bytes(&req.messages);
     let fits = max_context.saturating_mul(app.prompts.tokenizer().max_token_bytes());
@@ -381,6 +396,7 @@ async fn chat(app: Arc<AppState>, body: Bytes) -> Result<Response, ApiError> {
         .submit(GenerationRequest {
             id: meta.id.clone(),
             prompt: built.tokens,
+            images: built.images,
             max_tokens: req.max_tokens.map_or(room, |m| m.min(room)),
             sampling: req.sampling.resolve(&app.config.defaults, random_u64()),
             stop: req.stop,

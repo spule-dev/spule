@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::backend::{Backend, BackendError, DecodeStep, ModelInfo, SamplingParams};
+use crate::backend::{
+    Backend, BackendError, DecodeStep, ImageKey, ModelInfo, PreparedImage, SamplingParams,
+};
 
 /// Maps the prompt (all tokens prefilled before the first decode) to the tokens
 /// the "model" will produce. Output past the script repeats the last token.
@@ -35,6 +37,10 @@ pub struct MockStats {
     pub live_sessions: isize,
     /// The session history each generation started from (seen by its first decode).
     pub generation_inputs: Vec<Vec<u32>>,
+    /// Image keys seen by each generation at its first decode.
+    pub generation_images: Vec<Vec<ImageKey>>,
+    /// Number of multimodal prefill calls that carried at least one image.
+    pub multimodal_prefills: usize,
     /// Sampling steps whose non-zero seed was ignored because the session's random
     /// state was already seeded (inherited through a fork). The real engine would
     /// then replay the earlier random stream.
@@ -67,6 +73,7 @@ pub struct MockFaults {
 #[derive(Debug)]
 pub struct MockSession {
     history: Vec<u32>,
+    images: Vec<ImageKey>,
     pending_token: Option<u32>,
     pending_logits: bool,
     plan: Vec<u32>,
@@ -87,6 +94,7 @@ impl Drop for MockSession {
 pub struct MockBackend {
     pub script: Script,
     pub max_context: usize,
+    pub has_vision: bool,
     /// Tokens per greedy decode step after the first (models speculative
     /// decoding, which the engine only uses for greedy sampling).
     pub tokens_per_step: usize,
@@ -104,6 +112,7 @@ impl MockBackend {
         Self {
             script,
             max_context: 4096,
+            has_vision: false,
             tokens_per_step: 1,
             step_delay: Duration::ZERO,
             session_delay: Duration::ZERO,
@@ -128,6 +137,7 @@ impl MockBackend {
         self.stats.lock().unwrap().live_sessions += 1;
         Ok(MockSession {
             history: Vec::new(),
+            images: Vec::new(),
             pending_token: None,
             pending_logits: false,
             plan: Vec::new(),
@@ -162,6 +172,7 @@ impl Backend for MockBackend {
             name: "mock-model".into(),
             max_context: self.max_context,
             has_mtp: self.tokens_per_step > 1,
+            has_vision: self.has_vision,
             max_tokens_per_step: self.tokens_per_step.max(1),
         }
     }
@@ -178,6 +189,7 @@ impl Backend for MockBackend {
         let mut s = self.allocate(injected)?;
         self.stats.lock().unwrap().forks += 1;
         s.history = src.history.clone();
+        s.images = src.images.clone();
         s.pending_token = src.pending_token;
         s.pending_logits = src.pending_logits;
         s.plan = src.plan.clone();
@@ -194,6 +206,7 @@ impl Backend for MockBackend {
         }
         self.stats.lock().unwrap().resets += 1;
         s.history.clear();
+        s.images.clear();
         s.pending_token = None;
         s.pending_logits = false;
         s.plan.clear();
@@ -232,6 +245,39 @@ impl Backend for MockBackend {
         }
         s.pending_logits = true;
         self.stats.lock().unwrap().prefills.push(tokens.len());
+        Ok(())
+    }
+
+    fn prefill_multimodal(
+        &mut self,
+        s: &mut MockSession,
+        tokens: &[u32],
+        images: &[PreparedImage],
+        cancel: &AtomicU8,
+    ) -> Result<(), BackendError> {
+        if images.is_empty() {
+            return self.prefill(s, tokens, cancel);
+        }
+        if !self.has_vision {
+            return Err(BackendError::InvalidArgument(
+                "mock backend does not have vision enabled".into(),
+            ));
+        }
+        let base_off = s.history.len() + usize::from(s.pending_token.is_some());
+        for img in images {
+            if img.token_offset.saturating_add(img.token_span) > tokens.len() {
+                return Err(BackendError::InvalidArgument(
+                    "mock image span exceeds prefill slice".into(),
+                ));
+            }
+        }
+        self.prefill(s, tokens, cancel)?;
+        for img in images {
+            let mut key = img.key();
+            key.token_offset += base_off;
+            s.images.push(key);
+        }
+        self.stats.lock().unwrap().multimodal_prefills += 1;
         Ok(())
     }
 
@@ -282,7 +328,11 @@ impl Backend for MockBackend {
         };
         if s.pending_logits {
             // First token after a prefill: decide what the "model" says.
-            self.stats.lock().unwrap().generation_inputs.push(s.history.clone());
+            {
+                let mut st = self.stats.lock().unwrap();
+                st.generation_inputs.push(s.history.clone());
+                st.generation_images.push(s.images.clone());
+            }
             s.plan = (self.script)(&s.history);
             s.cursor = 0;
             s.pending_logits = false;

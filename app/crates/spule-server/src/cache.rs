@@ -15,6 +15,8 @@
 //! source, and the engine ignores a new seed once a session is seeded, so a
 //! sampled state would replay its random stream for the next request.
 
+use crate::backend::ImageKey;
+
 /// What a saved state is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
@@ -30,6 +32,7 @@ pub enum EntryKind {
 #[derive(Debug)]
 struct CacheEntry<S> {
     tokens: Vec<u32>,
+    images: Vec<ImageKey>,
     session: S,
     kind: EntryKind,
     last_used: u64,
@@ -81,14 +84,20 @@ impl<S> PrefixCache<S> {
         self.clock
     }
 
-    /// The entry with the longest history that is a prefix of `prompt` (ties go to
-    /// the most recently used). Looking does not count as use: call [`Self::touch`]
-    /// for a hit that gets used.
-    pub fn lookup(&self, prompt: &[u32]) -> Option<CacheHit> {
+    /// The entry with the longest history that is a prefix of `(prompt, images)`
+    /// (ties go to the most recently used). An entry never matches if an image in
+    /// `images` straddles its length boundary or if any image within the prefix has
+    /// different content/dimensions/offset. Looking does not count as use: call
+    /// [`Self::touch`] for a hit that gets used.
+    pub fn lookup(&self, prompt: &[u32], images: &[ImageKey]) -> Option<CacheHit> {
         self.entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| !e.tokens.is_empty() && prompt.starts_with(&e.tokens))
+            .filter(|(_, e)| {
+                !e.tokens.is_empty()
+                    && prompt.starts_with(&e.tokens)
+                    && prefix_images_match(&e.images, images, e.tokens.len())
+            })
             .max_by_key(|(_, e)| (e.tokens.len(), e.last_used))
             .map(|(index, e)| CacheHit {
                 index,
@@ -112,26 +121,39 @@ impl<S> PrefixCache<S> {
         self.entries.swap_remove(hit.index).session
     }
 
-    /// Whether an entry with exactly this history exists.
-    pub fn covers(&self, tokens: &[u32]) -> bool {
-        self.entries.iter().any(|e| e.tokens == tokens)
+    /// Whether an entry with exactly this `(tokens, images)` history exists.
+    pub fn covers(&self, tokens: &[u32], images: &[ImageKey]) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.tokens == tokens && e.images == images)
     }
 
     /// Saves a state. An entry with the same history is replaced; beyond capacity
     /// the least recently used entries are evicted. Returns the sessions that left
     /// or never entered the cache, so the caller can free or recycle them.
-    pub fn insert(&mut self, tokens: Vec<u32>, session: S, kind: EntryKind) -> Vec<S> {
+    pub fn insert(
+        &mut self,
+        tokens: Vec<u32>,
+        images: Vec<ImageKey>,
+        session: S,
+        kind: EntryKind,
+    ) -> Vec<S> {
         if self.capacity == 0 || tokens.is_empty() {
             return vec![session];
         }
         let mut evicted = Vec::new();
-        if let Some(pos) = self.entries.iter().position(|e| e.tokens == tokens) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.tokens == tokens && e.images == images)
+        {
             evicted.push(self.entries.swap_remove(pos).session);
         }
         evicted.extend(self.make_room());
         let now = self.tick();
         self.entries.push(CacheEntry {
             tokens,
+            images,
             session,
             kind,
             last_used: now,
@@ -166,6 +188,27 @@ impl<S> PrefixCache<S> {
     }
 }
 
+/// Checks that `cached_images` matches every image in `prompt_images` falling
+/// within `0..prefix_len` and that no prompt image straddles `prefix_len`.
+fn prefix_images_match(cached_images: &[ImageKey], prompt_images: &[ImageKey], prefix_len: usize) -> bool {
+    let mut matched = 0usize;
+    for img in prompt_images {
+        let end = img.token_offset.saturating_add(img.token_span);
+        if img.token_offset >= prefix_len {
+            continue;
+        }
+        if end > prefix_len {
+            // An image straddles the prefix boundary — cannot split an image across prefills.
+            return false;
+        }
+        if cached_images.get(matched) != Some(img) {
+            return false;
+        }
+        matched += 1;
+    }
+    matched == cached_images.len()
+}
+
 /// Tokens at the end of a prompt that a block snapshot stays clear of: that is
 /// where a follow-up prompt usually differs (a new question about the same
 /// document, an edited last message).
@@ -183,6 +226,42 @@ pub fn snapshot_point(cached: usize, prompt_len: usize, block: usize, min_gain: 
     (b > 0 && b > cached && b - cached >= min_gain.max(1)).then_some(b)
 }
 
+/// Like [`snapshot_point`], but adjusts the split boundary so it never cuts
+/// through any image token span (including back-to-back or overlapping spans).
+pub fn snapshot_point_safe(
+    cached: usize,
+    prompt_len: usize,
+    block: usize,
+    min_gain: usize,
+    images: &[ImageKey],
+) -> Option<usize> {
+    let raw_b = snapshot_point(cached, prompt_len, block, min_gain)?;
+    let gain = min_gain.max(1);
+    let try_shift = |forward: bool| -> Option<usize> {
+        let mut b = raw_b;
+        loop {
+            let mut shifted = false;
+            for img in images {
+                let start = img.token_offset;
+                let end = start.saturating_add(img.token_span);
+                if start < b && b < end {
+                    let next = if forward { end } else { start };
+                    if next <= cached || next >= prompt_len || next - cached < gain {
+                        return None;
+                    }
+                    b = next;
+                    shifted = true;
+                    break;
+                }
+            }
+            if !shifted {
+                return Some(b);
+            }
+        }
+    };
+    try_shift(true).or_else(|| try_shift(false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,45 +270,45 @@ mod tests {
     #[test]
     fn longest_prefix_wins_and_lru_evicts() {
         let mut c: PrefixCache<&str> = PrefixCache::new(2);
-        assert!(c.insert(vec![1, 2], "a", Snapshot).is_empty());
-        assert!(c.insert(vec![1, 2, 3, 4], "b", Generation).is_empty());
-        let hit = c.lookup(&[1, 2, 3, 4, 5]).unwrap();
+        assert!(c.insert(vec![1, 2], vec![], "a", Snapshot).is_empty());
+        assert!(c.insert(vec![1, 2, 3, 4], vec![], "b", Generation).is_empty());
+        let hit = c.lookup(&[1, 2, 3, 4, 5], &[]).unwrap();
         assert_eq!((hit.tokens, hit.kind, *c.session(hit)), (4, Generation, "b"));
         // A prompt that diverges after token 2 can only use "a".
-        let hit = c.lookup(&[1, 2, 9]).unwrap();
+        let hit = c.lookup(&[1, 2, 9], &[]).unwrap();
         assert_eq!(*c.session(hit), "a");
         // Looking is not using: "a" stays the least recently used entry ...
-        assert_eq!(c.insert(vec![7], "c", Snapshot), vec!["a"]);
+        assert_eq!(c.insert(vec![7], vec![], "c", Snapshot), vec!["a"]);
         // ... until a hit is touched.
-        let hit = c.lookup(&[1, 2, 3, 4]).unwrap();
+        let hit = c.lookup(&[1, 2, 3, 4], &[]).unwrap();
         c.touch(hit);
-        assert_eq!(c.insert(vec![8], "d", Snapshot), vec!["c"]);
-        assert!(c.lookup(&[5, 6]).is_none());
+        assert_eq!(c.insert(vec![8], vec![], "d", Snapshot), vec!["c"]);
+        assert!(c.lookup(&[5, 6], &[]).is_none());
     }
 
     #[test]
     fn take_removes_the_entry() {
         let mut c: PrefixCache<&str> = PrefixCache::new(4);
-        c.insert(vec![1], "a", Snapshot);
-        c.insert(vec![1, 2], "b", Generation);
-        let hit = c.lookup(&[1, 2, 3]).unwrap();
+        c.insert(vec![1], vec![], "a", Snapshot);
+        c.insert(vec![1, 2], vec![], "b", Generation);
+        let hit = c.lookup(&[1, 2, 3], &[]).unwrap();
         assert_eq!(c.take(hit), "b");
         assert_eq!(c.len(), 1);
-        let hit = c.lookup(&[1, 2, 3]).unwrap();
+        let hit = c.lookup(&[1, 2, 3], &[]).unwrap();
         assert_eq!(*c.session(hit), "a");
     }
 
     #[test]
     fn same_history_replaces_and_room_can_be_made_ahead() {
         let mut c: PrefixCache<&str> = PrefixCache::new(2);
-        c.insert(vec![1, 2, 3], "old", Snapshot);
-        assert!(c.covers(&[1, 2, 3]) && !c.covers(&[1, 2]));
-        assert_eq!(c.insert(vec![1, 2, 3], "new", Snapshot), vec!["old"]);
-        c.insert(vec![4], "x", Snapshot);
+        c.insert(vec![1, 2, 3], vec![], "old", Snapshot);
+        assert!(c.covers(&[1, 2, 3], &[]) && !c.covers(&[1, 2], &[]));
+        assert_eq!(c.insert(vec![1, 2, 3], vec![], "new", Snapshot), vec!["old"]);
+        c.insert(vec![4], vec![], "x", Snapshot);
         // Full: making room evicts the least recently used entry, so the next
         // insert evicts nothing.
         assert_eq!(c.make_room(), vec!["new"]);
-        assert!(c.insert(vec![5], "y", Snapshot).is_empty());
+        assert!(c.insert(vec![5], vec![], "y", Snapshot).is_empty());
         assert_eq!(c.evict_lru(), Some("x"));
         assert_eq!(c.evict_lru(), Some("y"));
         assert_eq!(c.evict_lru(), None);
@@ -238,9 +317,74 @@ mod tests {
     #[test]
     fn disabled_cache_returns_the_session() {
         let mut c: PrefixCache<u8> = PrefixCache::new(0);
-        assert_eq!(c.insert(vec![1], 7, Snapshot), vec![7]);
+        assert_eq!(c.insert(vec![1], vec![], 7, Snapshot), vec![7]);
         assert!(c.make_room().is_empty());
-        assert!(c.lookup(&[1]).is_none());
+        assert!(c.lookup(&[1], &[]).is_none());
+    }
+
+    #[test]
+    fn image_content_hash_prevents_cross_image_reuse_and_allows_followup() {
+        let mut c: PrefixCache<&str> = PrefixCache::new(4);
+        let img_a = ImageKey {
+            token_offset: 2,
+            token_span: 4,
+            width: 28,
+            height: 56,
+            content_hash: [0xAA; 32],
+        };
+        let img_b = ImageKey {
+            content_hash: [0xBB; 32],
+            ..img_a.clone()
+        };
+        // Same token sequence [1, 3, 10, 12, 10, 13, 99, 4] for both images.
+        let tokens = vec![1, 3, 10, 12, 10, 13, 99, 4];
+        c.insert(vec![1, 3], vec![], "sys_only", Snapshot);
+        c.insert(tokens.clone(), vec![img_a.clone()], "with_img_a", Snapshot);
+
+        // Follow-up turn with the SAME image A hits "with_img_a".
+        let mut turn2 = tokens.clone();
+        turn2.extend_from_slice(&[55, 56]);
+        let hit_a = c.lookup(&turn2, std::slice::from_ref(&img_a)).unwrap();
+        assert_eq!(*c.session(hit_a), "with_img_a");
+        assert_eq!(hit_a.tokens, 8);
+
+        // Different image B of the exact same dimensions MUST NOT hit "with_img_a";
+        // it safely falls back to the pre-image prefix "sys_only".
+        let hit_b = c.lookup(&turn2, std::slice::from_ref(&img_b)).unwrap();
+        assert_eq!(*c.session(hit_b), "sys_only");
+        assert_eq!(hit_b.tokens, 2);
+
+        // An entry whose length cuts into the middle of an image is rejected.
+        c.insert(vec![1, 3, 10, 12], vec![], "mid_img", Snapshot);
+        let hit_mid = c.lookup(&turn2, std::slice::from_ref(&img_b)).unwrap();
+        assert_eq!(*c.session(hit_mid), "sys_only");
+    }
+
+    #[test]
+    fn snapshot_point_safe_never_splits_an_image() {
+        let img = ImageKey {
+            token_offset: 4000,
+            token_span: 200,
+            width: 280,
+            height: 280,
+            content_hash: [1; 32],
+        };
+        // Raw snapshot_point(0, 6000, 4096, 1) = 4096, which falls inside [4000, 4200).
+        assert_eq!(snapshot_point_safe(0, 6000, 4096, 1, std::slice::from_ref(&img)), Some(4200));
+        // If image reaches end of prompt, snap before image.
+        let img_tail = ImageKey {
+            token_offset: 4000,
+            token_span: 2000,
+            ..img
+        };
+        assert_eq!(snapshot_point_safe(0, 6000, 4096, 1, &[img_tail]), Some(4000));
+
+        // Adjacent / overlapping multi-image cluster must not leave b inside a second image.
+        let cluster = [
+            ImageKey { token_offset: 4000, token_span: 200, ..img },
+            ImageKey { token_offset: 4150, token_span: 300, ..img },
+        ];
+        assert_eq!(snapshot_point_safe(0, 6000, 4096, 1, &cluster), Some(4450));
     }
 
     #[test]

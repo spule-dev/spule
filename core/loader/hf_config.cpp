@@ -3,6 +3,7 @@
 
 #include "loader/hf_config.hpp"
 
+#include <cmath>
 #include <filesystem>
 #include <limits>
 
@@ -26,10 +27,34 @@ uint32_t get_u32_either(
     std::string_view key,
     uint32_t def = 0) noexcept {
     if (const JsonValue* v = primary.get(key); v && v->is_number()) {
-        return clamp_u32(v->as_int(0));
+        return clamp_u32(v->as_int(static_cast<int64_t>(def)));
     }
     if (const JsonValue* v = fallback.get(key); v && v->is_number()) {
-        return clamp_u32(v->as_int(0));
+        return clamp_u32(v->as_int(static_cast<int64_t>(def)));
+    }
+    return def;
+}
+
+uint32_t get_nonneg_u32_either(
+    const JsonValue& primary,
+    const JsonValue& fallback,
+    std::string_view key,
+    uint32_t def = 0) noexcept {
+    if (const JsonValue* v = primary.get(key); v && v->is_number()) {
+        const int64_t raw = v->as_int(-1);
+        if (raw >= 0) {
+            return (raw > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
+                       ? std::numeric_limits<uint32_t>::max()
+                       : static_cast<uint32_t>(raw);
+        }
+    }
+    if (const JsonValue* v = fallback.get(key); v && v->is_number()) {
+        const int64_t raw = v->as_int(-1);
+        if (raw >= 0) {
+            return (raw > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()))
+                       ? std::numeric_limits<uint32_t>::max()
+                       : static_cast<uint32_t>(raw);
+        }
     }
     return def;
 }
@@ -260,10 +285,73 @@ bool load_hf_config(const std::string& model_dir, HfModelConfig& out, std::strin
         out.vision_intermediate_size = clamp_u32(vis->get_int("intermediate_size", 0));
         out.vision_num_layers = clamp_u32(vis->get_int("num_hidden_layers", 0));
         out.vision_num_heads = clamp_u32(vis->get_int("num_attention_heads", 0));
+        out.vision_head_dim = clamp_u32(vis->get_int("head_dim", 0));
+        if (out.vision_head_dim == 0 && out.vision_num_heads > 0) {
+            out.vision_head_dim = out.vision_hidden_size / out.vision_num_heads;
+        }
         out.vision_patch_size = clamp_u32(vis->get_int("patch_size", 0));
         out.vision_image_size = clamp_u32(vis->get_int("image_size", 0));
         out.spatial_merge_size = clamp_u32(
             vis->get_int("spatial_merge_size", cfg.get_int("spatial_merge_size", 0)));
+        out.image_token_id = get_nonneg_u32_either(cfg, *vis, "image_token_id", 10);
+        out.image_break_token_id = get_nonneg_u32_either(cfg, *vis, "image_break_token_id", 12);
+        out.image_end_token_id = get_nonneg_u32_either(cfg, *vis, "image_end_token_id", 13);
+        out.vision_rope_theta = vis->get_double("rope_theta", 10000.0);
+        out.vision_rms_norm_eps = vis->get_double("rms_norm_eps", 1e-5);
+        out.add_pre_mm_projector_layer_norm =
+            get_bool_either(cfg, *vis, "add_pre_mm_projector_layer_norm", true);
+        out.adapter_bias = get_bool_either(cfg, *vis, "adapter_bias", false);
+
+        // Optional preprocessor_config.json overrides CLIP default normalization stats
+        // and longest_edge if present (matches Rust modeldir.rs precedence).
+        const fs::path pp_path = root / "preprocessor_config.json";
+        std::error_code pp_ec;
+        if (fs::is_regular_file(pp_path, pp_ec) && !pp_ec) {
+            JsonValue pp;
+            if (!parse_json_file(pp_path.string(), pp, err)) {
+                return false;
+            }
+            if (!pp.is_object()) {
+                err = "preprocessor_config.json root must be a JSON object";
+                return false;
+            }
+            auto parse_rgb = [&](const JsonValue* arr, const char* key, float dst[3]) -> bool {
+                if (!arr || arr->is_null()) return true;
+                if (!arr->is_array() || arr->as_array().size() != 3) {
+                    err = std::string("preprocessor_config.json: ") + key +
+                          " must be an array of 3 numbers";
+                    return false;
+                }
+                const auto& items = arr->as_array();
+                float tmp[3]{};
+                for (size_t i = 0; i < 3; ++i) {
+                    if (!items[i].is_number()) {
+                        err = std::string("preprocessor_config.json: ") + key +
+                              " element must be a number";
+                        return false;
+                    }
+                    const float f = static_cast<float>(items[i].as_double(0.0));
+                    if (!std::isfinite(f)) {
+                        err = std::string("preprocessor_config.json: ") + key +
+                              " element must be finite";
+                        return false;
+                    }
+                    tmp[i] = f;
+                }
+                for (size_t i = 0; i < 3; ++i) dst[i] = tmp[i];
+                return true;
+            };
+            if (!parse_rgb(pp.get("image_mean"), "image_mean", out.vision_image_mean) ||
+                !parse_rgb(pp.get("image_std"), "image_std", out.vision_image_std)) {
+                return false;
+            }
+            if (const JsonValue* sz = pp.get("size"); sz && sz->is_object()) {
+                const uint32_t le = clamp_u32(sz->get_int("longest_edge", 0));
+                if (le > 0) {
+                    out.vision_image_size = le;
+                }
+            }
+        }
     }
 
     if (const JsonValue* qc = cfg.get("quantization_config"); qc && qc->is_object()) {

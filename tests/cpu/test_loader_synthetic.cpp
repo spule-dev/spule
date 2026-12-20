@@ -416,6 +416,45 @@ int main() {
         SPULE_CHECK(saw_f16 && saw_bf16);
     }
 
+    // (8) Vision config + preprocessor_config.json parsing, negative ID fallback, longest_edge override,
+    // and malformed preprocessor_config.json rejection.
+    {
+        const fs::path vis_dir = tmp_dir / "vision_cfg";
+        fs::create_directories(vis_dir, ec);
+        write_text_file(
+            vis_dir / "config.json",
+            R"({"model_type":"nemochonk","vocab_size":100,"hidden_size":3072,"spatial_merge_size":2,"image_token_id":-1,"image_break_token_id":12,"image_end_token_id":13,"vision_config":{"hidden_size":2048,"intermediate_size":4096,"num_hidden_layers":30,"num_attention_heads":16,"head_dim":128,"patch_size":14,"image_size":1540,"image_token_id":10,"rope_theta":10000.0,"rms_norm_eps":1e-5}})");
+        write_text_file(
+            vis_dir / "preprocessor_config.json",
+            R"({"size":{"longest_edge":2016},"image_mean":[0.5,0.4,0.3],"image_std":[0.2,0.25,0.3]})");
+        spule::loader::HfModelConfig vcfg;
+        std::string verr;
+        SPULE_CHECK(spule::loader::load_hf_config(vis_dir.string(), vcfg, verr));
+        SPULE_CHECK(vcfg.has_vision);
+        SPULE_CHECK(vcfg.vision_hidden_size == 2048);
+        SPULE_CHECK(vcfg.vision_patch_size == 14);
+        SPULE_CHECK(vcfg.spatial_merge_size == 2);
+        // Negative root image_token_id=-1 must fall back to vision_config.image_token_id=10 (not 0).
+        SPULE_CHECK(vcfg.image_token_id == 10);
+        SPULE_CHECK(vcfg.image_break_token_id == 12);
+        SPULE_CHECK(vcfg.image_end_token_id == 13);
+        // preprocessor_config.json longest_edge overrides config.json image_size (even when larger).
+        SPULE_CHECK(vcfg.vision_image_size == 2016);
+        SPULE_CHECK(vcfg.vision_image_mean[0] > 0.49f && vcfg.vision_image_mean[0] < 0.51f);
+        SPULE_CHECK(vcfg.vision_image_std[2] > 0.29f && vcfg.vision_image_std[2] < 0.31f);
+
+        // Malformed preprocessor_config.json (bad image_std length) must fail load_hf_config.
+        write_text_file(
+            vis_dir / "preprocessor_config.json",
+            R"({"image_std":[0.2,0.3]})");
+        spule::loader::HfModelConfig vcfg_bad;
+        SPULE_CHECK(!spule::loader::load_hf_config(vis_dir.string(), vcfg_bad, verr));
+
+        // Corrupt JSON in preprocessor_config.json must also fail load_hf_config.
+        write_text_file(vis_dir / "preprocessor_config.json", "{ not valid json");
+        SPULE_CHECK(!spule::loader::load_hf_config(vis_dir.string(), vcfg_bad, verr));
+    }
+
     std::printf("test_loader_synthetic: PASS\n");
     return 0;
 }

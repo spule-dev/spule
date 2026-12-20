@@ -22,6 +22,9 @@ pub struct WorkerArgs {
     /// Use FP16 KV cache instead of FP8 (must match the rank-0 leader)
     #[arg(long)]
     pub kv_fp16: bool,
+    /// Disable loading the vision encoder (must match the rank-0 leader)
+    #[arg(long)]
+    pub no_vision: bool,
     /// Tensor-parallel world size (must be 2)
     #[arg(long, default_value_t = 2)]
     pub world_size: u32,
@@ -74,6 +77,7 @@ impl WorkerArgs {
         cfg.rdma_rails = self.rdma_rails;
         cfg.kv_fp8 = !self.kv_fp16;
         cfg.enable_mtp = self.mtp_drafts > 0;
+        cfg.enable_vision = !self.no_vision;
         cfg.mtp_drafts = self.mtp_drafts;
         cfg
     }
@@ -83,13 +87,14 @@ pub fn run(args: WorkerArgs) -> Result<(), String> {
     args.validate()?;
     let cfg = args.engine_config();
     log_line(&format!(
-        "spule worker: rank={}/{} listening on {} (max_context={} mtp_drafts={} kv_fp8={} rails={})",
+        "spule worker: rank={}/{} listening on {} (max_context={} mtp_drafts={} kv_fp8={} vision={} rails={})",
         cfg.rank,
         cfg.world_size,
         args.rdma_peer,
         cfg.max_context,
         cfg.mtp_drafts,
         cfg.kv_fp8,
+        cfg.enable_vision,
         cfg.rdma_rails
     ));
     Engine::run_worker(&cfg).map_err(|e| format!("worker failed: {e}"))?;
@@ -107,6 +112,7 @@ mod tests {
             max_context: 32768,
             mtp_drafts: 3,
             kv_fp16: false,
+            no_vision: false,
             world_size: 2,
             rank: 1,
             rdma_peer: ":29500".into(),
@@ -124,14 +130,17 @@ mod tests {
         assert_eq!(cfg.rdma_peer.as_deref(), Some(":29500"));
         assert!(cfg.kv_fp8);
         assert!(cfg.enable_mtp);
+        assert!(cfg.enable_vision);
         assert_eq!(cfg.mtp_drafts, 3);
 
         args.kv_fp16 = true;
+        args.no_vision = true;
         args.mtp_drafts = 0;
         args.rdma_rails = 2;
         let cfg = args.engine_config();
         assert!(!cfg.kv_fp8);
         assert!(!cfg.enable_mtp);
+        assert!(!cfg.enable_vision);
         assert_eq!(cfg.rdma_rails, 2);
     }
 

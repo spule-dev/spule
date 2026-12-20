@@ -13,6 +13,7 @@ use crate::backend::SamplingParams;
 use crate::prompt::PromptBuilder;
 use crate::template::ChatTemplate;
 use crate::tokenizer::TextTokenizer;
+use crate::vision::VisionConfig;
 
 /// Everything the server needs from a model directory besides the weights.
 pub struct ServingFiles {
@@ -21,6 +22,7 @@ pub struct ServingFiles {
     pub defaults: SamplingParams,
     pub eos: Vec<u32>,
     pub name: String,
+    pub vision: Option<VisionConfig>,
     /// Problems that do not stop the server but change its behaviour.
     pub warnings: Vec<String>,
 }
@@ -37,38 +39,101 @@ impl std::fmt::Debug for ServingFiles {
 
 /// Loads tokenizer, chat template and generation defaults of `dir`.
 pub fn load_serving_files(dir: &Path) -> Result<ServingFiles, String> {
-    let tokenizer = Arc::new(TextTokenizer::from_file(&dir.join("tokenizer.json")).map_err(|e| e.to_string())?);
+    load_serving_files_with_model_dir(dir, dir)
+}
+
+/// Like [`load_serving_files`], loading tokenizer/template/defaults from `files_dir`
+/// while reading vision metadata (`config.json` / `preprocessor_config.json`) from
+/// `model_dir` (falling back to `files_dir` when `model_dir` has no vision config).
+pub fn load_serving_files_with_model_dir(
+    files_dir: &Path,
+    model_dir: &Path,
+) -> Result<ServingFiles, String> {
+    let tokenizer = Arc::new(
+        TextTokenizer::from_file(&files_dir.join("tokenizer.json")).map_err(|e| e.to_string())?,
+    );
     // Computed once here, not on the first request.
     tokenizer.max_token_bytes();
-    let template = ChatTemplate::from_model_dir(dir, Some(Arc::clone(tokenizer.specials())))
+    let template = ChatTemplate::from_model_dir(files_dir, Some(Arc::clone(tokenizer.specials())))
         .map_err(|e| e.to_string())?;
-    let eos = eos_token_ids(dir, &tokenizer, &template);
+    let eos = eos_token_ids(files_dir, &tokenizer, &template);
     if eos.is_empty() {
         return Err(format!(
             "{}: no end-of-sequence token (eos_token in tokenizer_config.json or eos_token_id in generation_config.json)",
-            dir.display()
+            files_dir.display()
         ));
     }
     let mut warnings = Vec::new();
-    if !dir.join("tokenizer_config.json").is_file() {
+    if !files_dir.join("tokenizer_config.json").is_file() {
         warnings.push(format!(
             "{}: no tokenizer_config.json, so the chat template gets no special-token names",
-            dir.display()
+            files_dir.display()
         ));
     }
     if template.global_str("bos_token").is_none() {
         warnings.push("no bos_token in tokenizer_config.json: prompts start without one".into());
     }
-    let (defaults, problems) = read_generation_defaults(dir);
+    let (defaults, problems) = read_generation_defaults(files_dir);
     warnings.extend(problems);
+    let mut vision = read_vision_config(model_dir);
+    if vision.is_none() && model_dir != files_dir {
+        vision = read_vision_config(files_dir);
+    }
+    if let Some(vc) = vision {
+        let specials = tokenizer.specials();
+        if !specials.is_special(vc.image_token_id)
+            || !specials.is_special(vc.image_break_token_id)
+            || !specials.is_special(vc.image_end_token_id)
+        {
+            warnings.push(format!(
+                "vision token IDs ({}, {}, {}) are not registered as special tokens in tokenizer.json; disabling vision",
+                vc.image_token_id, vc.image_break_token_id, vc.image_end_token_id
+            ));
+            vision = None;
+        }
+    }
     Ok(ServingFiles {
         defaults,
-        name: default_model_name(dir),
-        prompts: PromptBuilder::new(template, Arc::clone(&tokenizer)),
+        name: default_model_name(files_dir),
+        prompts: PromptBuilder::with_vision(template, Arc::clone(&tokenizer), vision),
         tokenizer,
         eos,
+        vision,
         warnings,
     })
+}
+
+/// Reads Pixtral vision geometry and special token IDs from `config.json` (and
+/// optional `preprocessor_config.json`), returning `None` for text-only models.
+pub fn read_vision_config(dir: &Path) -> Option<VisionConfig> {
+    let cfg = read_json(&dir.join("config.json"))?;
+    let vis = cfg.get("vision_config")?.as_object()?;
+    let opt_u32 = |v: Option<&Json>| v.and_then(Json::as_u64).and_then(|x| u32::try_from(x).ok());
+    let patch_size = opt_u32(vis.get("patch_size"))?;
+    let spatial_merge_size = opt_u32(vis.get("spatial_merge_size"))
+        .or_else(|| opt_u32(cfg.get("spatial_merge_size")))?;
+    let mut longest_edge = opt_u32(vis.get("image_size")).unwrap_or(0);
+    if let Some(pp) = read_json(&dir.join("preprocessor_config.json")) {
+        if let Some(le) = opt_u32(pp.get("size").and_then(|s| s.get("longest_edge"))) {
+            if le > 0 {
+                longest_edge = le;
+            }
+        }
+    }
+    let u32_key = |key: &str, def: u32| {
+        opt_u32(cfg.get(key))
+            .or_else(|| opt_u32(vis.get(key)))
+            .unwrap_or(def)
+    };
+    let vc = VisionConfig {
+        patch_size,
+        spatial_merge_size,
+        longest_edge,
+        image_token_id: u32_key("image_token_id", 10),
+        image_break_token_id: u32_key("image_break_token_id", 12),
+        image_end_token_id: u32_key("image_end_token_id", 13),
+    };
+    vc.is_valid().then_some(vc)
 }
 
 /// Sampling defaults from `generation_config.json`, used for fields a request leaves out.
@@ -187,6 +252,42 @@ mod tests {
         assert_eq!((p.temperature, p.top_p, p.repeat_penalty, p.min_p), (0.6, 1.0, 1.0, 0.0));
         assert_eq!(problems.len(), 3, "{problems:?}");
         assert!(p.validate().is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vision_config_handles_null_fallbacks_and_preprocessor_override() {
+        let dir = std::env::temp_dir().join(format!("spule-viscfg-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            r#"{
+                "spatial_merge_size": 2,
+                "image_token_id": null,
+                "image_break_token_id": 12,
+                "image_end_token_id": -1,
+                "vision_config": {
+                    "patch_size": 14,
+                    "spatial_merge_size": null,
+                    "image_size": 1540,
+                    "image_token_id": 10,
+                    "image_end_token_id": 13
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("preprocessor_config.json"),
+            r#"{"size": {"longest_edge": 2016}}"#,
+        )
+        .unwrap();
+        let vc = read_vision_config(&dir).expect("vision config");
+        assert_eq!(vc.patch_size, 14);
+        assert_eq!(vc.spatial_merge_size, 2);
+        assert_eq!(vc.longest_edge, 2016);
+        assert_eq!(vc.image_token_id, 10);
+        assert_eq!(vc.image_break_token_id, 12);
+        assert_eq!(vc.image_end_token_id, 13);
         let _ = fs::remove_dir_all(&dir);
     }
 }

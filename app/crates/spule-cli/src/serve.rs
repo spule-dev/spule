@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 use spule_ffi::EngineConfig;
 use spule_server::backend::Backend;
 use spule_server::engine::{self, log_line, EngineHandle, EngineState};
-use spule_server::modeldir::{default_model_name, load_serving_files};
+use spule_server::modeldir::{default_model_name, load_serving_files_with_model_dir};
 use spule_server::server::{router, AppState, ServerConfig};
 
 use crate::backend::FfiBackend;
@@ -45,6 +45,9 @@ pub struct EngineArgs {
     /// Use FP16 KV cache instead of FP8
     #[arg(long)]
     pub kv_fp16: bool,
+    /// Disable loading the vision encoder even when the model supports images
+    #[arg(long)]
+    pub no_vision: bool,
     /// Tensor-parallel world size (1 = single node, 2 = 2-node RDMA TP)
     #[arg(long, default_value_t = 1)]
     pub world_size: u32,
@@ -145,6 +148,7 @@ impl EngineArgs {
         cfg.rdma_rails = self.rdma_rails;
         cfg.kv_fp8 = !self.kv_fp16;
         cfg.enable_mtp = self.mtp_drafts > 0;
+        cfg.enable_vision = !self.no_vision;
         cfg.mtp_drafts = self.mtp_drafts;
         cfg
     }
@@ -180,7 +184,7 @@ pub struct ServeArgs {
     #[arg(long)]
     pub reasoning_effort: Option<String>,
     /// Largest accepted request body, in MiB
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = 32)]
     pub max_body_mib: usize,
     /// Bearer token required on every request but /health (default: the
     /// SPULE_API_KEY environment variable, if set)
@@ -210,11 +214,12 @@ pub fn start_engine(
             let info = backend.info();
             // This runs on the engine thread: log_line never panics on a broken stderr.
             log_line(&format!(
-                "model ready after {:.1}s: max_context={} mtp={} (up to {} tokens per step)",
+                "model ready after {:.1}s: max_context={} mtp={} (up to {} tokens per step) vision={}",
                 t0.elapsed().as_secs_f64(),
                 info.max_context,
                 info.has_mtp,
-                info.max_tokens_per_step
+                info.max_tokens_per_step,
+                info.has_vision
             ));
             if let Ok(raw) = backend.engine().info() {
                 log_line(&format!(
@@ -243,7 +248,16 @@ fn is_loopback(host: &str) -> bool {
 
 pub fn run(args: ServeArgs) -> Result<(), String> {
     args.engine.validate()?;
-    let files = load_serving_files(&args.engine.files_dir())?;
+    let files_dir = args.engine.files_dir();
+    let model_dir = {
+        let p = Path::new(&args.engine.model);
+        if !args.engine.model.contains("://") && p.is_dir() {
+            p.to_path_buf()
+        } else {
+            files_dir.clone()
+        }
+    };
+    let files = load_serving_files_with_model_dir(&files_dir, &model_dir)?;
     for warning in &files.warnings {
         log_line(&format!("warning: {warning}"));
     }
@@ -297,9 +311,14 @@ pub fn run(args: ServeArgs) -> Result<(), String> {
             log_requests: !args.quiet,
         },
     );
+    let prompts = if args.engine.no_vision {
+        files.prompts.without_vision()
+    } else {
+        files.prompts
+    };
     let state = AppState::new(
         engine.clone(),
-        files.prompts,
+        prompts,
         ServerConfig {
             model_name: name.clone(),
             defaults: files.defaults,

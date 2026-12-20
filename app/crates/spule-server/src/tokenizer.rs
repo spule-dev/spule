@@ -282,6 +282,8 @@ pub(crate) mod test_support {
         "[/THINK]",
         "[MODEL_SETTINGS]",
         "[/MODEL_SETTINGS]",
+        "[IMG_BREAK]",
+        "[IMG_END]",
     ];
 
     /// Builds a byte-level BPE tokenizer without merges: every byte of normal text is

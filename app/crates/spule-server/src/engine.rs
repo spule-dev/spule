@@ -25,8 +25,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-use crate::backend::{Backend, BackendError, DecodeStep, ModelInfo, SamplingParams};
-use crate::cache::{snapshot_point, CacheHit, EntryKind, PrefixCache};
+use crate::backend::{
+    Backend, BackendError, DecodeStep, ImageKey, ModelInfo, PreparedImage, SamplingParams,
+};
+use crate::cache::{snapshot_point_safe, CacheHit, EntryKind, PrefixCache};
 use crate::parse::{MarkerIds, OutputEvent, OutputParser};
 use crate::stop::StopMatcher;
 use crate::template::strftime_utc;
@@ -65,6 +67,8 @@ pub struct GenerationRequest {
     /// For log lines (the completion id).
     pub id: String,
     pub prompt: Vec<u32>,
+    /// Pre-resized images aligned to token spans inside `prompt` (empty for text-only).
+    pub images: Vec<PreparedImage>,
     /// Most completion tokens to return (already clamped to the context).
     pub max_tokens: usize,
     /// With `temperature > 0`, `seed` must be non-zero (the engine thread only
@@ -730,21 +734,53 @@ impl<B: Backend> Worker<B> {
     fn prefill(
         &mut self,
         session: &mut B::Session,
-        tokens: &[u32],
+        prompt: &[u32],
+        images: &[PreparedImage],
+        range: std::ops::Range<usize>,
         cancel: &AtomicU8,
         trace: &mut Trace,
     ) -> Result<(), BackendError> {
+        let start = range.start;
+        let end = range.end;
+        let tokens = &prompt[start..end];
+        let mut slice_imgs = Vec::new();
+        for im in images {
+            let im_end = im.token_offset.checked_add(im.token_span).ok_or_else(|| {
+                BackendError::InvalidArgument("image token span overflows".into())
+            })?;
+            if im_end <= start || im.token_offset >= end {
+                continue;
+            }
+            if im.token_offset < start || im_end > end {
+                return Err(BackendError::InvalidArgument(format!(
+                    "image token span {}..{} straddles prefill slice {start}..{end}",
+                    im.token_offset, im_end
+                )));
+            }
+            slice_imgs.push(im.shifted(start));
+        }
         let t = Instant::now();
-        self.backend.prefill(session, tokens, cancel)?;
+        if slice_imgs.is_empty() {
+            self.backend.prefill(session, tokens, cancel)?;
+        } else {
+            self.backend
+                .prefill_multimodal(session, tokens, &slice_imgs, cancel)?;
+        }
         self.costs.observe_prefill(tokens.len(), t.elapsed());
         trace.prefill_ms += ms_since(t);
         Ok(())
     }
 
-    /// Saves a copy of `session` (history `tokens`). Failing to copy only costs
+    /// Saves a copy of `session` (history `(tokens, images)`). Failing to copy only costs
     /// the snapshot, unless the engine itself failed.
-    fn snapshot(&mut self, session: &B::Session, tokens: &[u32], trace: &mut Trace) -> Result<(), BackendError> {
-        if !self.cache.is_enabled() || self.cache.covers(tokens) {
+    fn snapshot(
+        &mut self,
+        session: &B::Session,
+        tokens: &[u32],
+        images: &[ImageKey],
+        trace: &mut Trace,
+    ) -> Result<(), BackendError> {
+        if !self.cache.is_enabled() || self.cache.covers(tokens, images) {
             return Ok(());
         }
         // Evict first, so the copy never needs memory for one entry too many.
@@ -756,7 +792,9 @@ impl<B: Backend> Worker<B> {
         match copy {
             Ok(copy) => {
                 trace.snapshots += 1;
-                let evicted = self.cache.insert(tokens.to_vec(), copy, EntryKind::Snapshot);
+                let evicted = self
+                    .cache
+                    .insert(tokens.to_vec(), images.to_vec(), copy, EntryKind::Snapshot);
                 self.recycle(evicted);
                 Ok(())
             }
@@ -795,6 +833,42 @@ impl<B: Backend> Worker<B> {
                 req.prompt.len()
             ))));
         }
+        let mut prev_img_end = 0usize;
+        for (idx, img) in req.images.iter().enumerate() {
+            if img.width == 0 || img.height == 0 || img.token_span == 0 {
+                return Err(Abort::Backend(BackendError::InvalidArgument(format!(
+                    "image[{idx}] has zero dimensions or token span"
+                ))));
+            }
+            let expected_bytes = (img.width as u64)
+                .checked_mul(img.height as u64)
+                .and_then(|px| px.checked_mul(3))
+                .and_then(|b| usize::try_from(b).ok());
+            if expected_bytes != Some(img.rgb_bytes.len()) {
+                return Err(Abort::Backend(BackendError::InvalidArgument(format!(
+                    "image[{idx}] RGB byte length does not match {}x{}",
+                    img.width, img.height
+                ))));
+            }
+            let Some(end) = img.token_offset.checked_add(img.token_span) else {
+                return Err(Abort::Backend(BackendError::InvalidArgument(format!(
+                    "image[{idx}] token span overflows"
+                ))));
+            };
+            if end > req.prompt.len() {
+                return Err(Abort::Backend(BackendError::InvalidArgument(format!(
+                    "image[{idx}] token span {}..{end} exceeds prompt length {}",
+                    img.token_offset,
+                    req.prompt.len()
+                ))));
+            }
+            if img.token_offset < prev_img_end {
+                return Err(Abort::Backend(BackendError::InvalidArgument(format!(
+                    "image[{idx}] overlaps or is out of order with preceding image"
+                ))));
+            }
+            prev_img_end = end;
+        }
 
         // Start from the longest saved state that the prompt extends. Saved states
         // never sampled (see `keep`), so a request's seed always takes effect.
@@ -802,7 +876,11 @@ impl<B: Backend> Worker<B> {
             reuse: "none",
             ..Trace::default()
         };
-        let hit = self.cache.lookup(&req.prompt).filter(|h| self.worth_reusing(*h));
+        let image_keys: Vec<ImageKey> = req.images.iter().map(PreparedImage::key).collect();
+        let hit = self
+            .cache
+            .lookup(&req.prompt, &image_keys)
+            .filter(|h| self.worth_reusing(*h));
         let (mut session, cached) = match hit {
             // A generation end state is superseded by this request's own end state.
             Some(hit) if hit.kind == EntryKind::Generation => {
@@ -858,7 +936,7 @@ impl<B: Backend> Worker<B> {
             && !outcome.context_full
             && !outcome.sampled
             && outcome.history.len() < max_context
-            && !self.cache.covers(&outcome.history);
+            && !self.cache.covers(&outcome.history, &outcome.images);
         if !usable {
             self.recycle(vec![session]);
             return;
@@ -870,7 +948,7 @@ impl<B: Backend> Worker<B> {
         } else {
             EntryKind::Generation
         };
-        let evicted = self.cache.insert(outcome.history, session, kind);
+        let evicted = self.cache.insert(outcome.history, outcome.images, session, kind);
         self.recycle(evicted);
     }
 
@@ -889,6 +967,7 @@ impl<B: Backend> Worker<B> {
             let _ = events.send(ev);
         };
         let prompt = &req.prompt;
+        let image_keys: Vec<ImageKey> = req.images.iter().map(PreparedImage::key).collect();
         let max_context = self.backend.info().max_context;
         let sampling = !req.sampling.is_greedy();
 
@@ -898,18 +977,29 @@ impl<B: Backend> Worker<B> {
         let min_snapshot = self.costs.min_snapshot_tokens(self.config.snapshot_min_tokens);
         let mut pos = cached;
         if slots >= 3 {
-            if let Some(b) = snapshot_point(cached, prompt.len(), self.config.snapshot_block, min_snapshot) {
-                self.prefill(session, &prompt[pos..b], cancel, trace)?;
+            if let Some(b) = snapshot_point_safe(
+                cached,
+                prompt.len(),
+                self.config.snapshot_block,
+                min_snapshot,
+                &image_keys,
+            ) {
+                self.prefill(session, prompt, &req.images, pos..b, cancel, trace)?;
                 pos = b;
-                self.snapshot(session, &prompt[..b], trace)?;
+                let prefix_imgs: Vec<ImageKey> = image_keys
+                    .iter()
+                    .filter(|im| im.token_offset + im.token_span <= b)
+                    .cloned()
+                    .collect();
+                self.snapshot(session, &prompt[..b], &prefix_imgs, trace)?;
             }
         }
         let saved = pos;
         if pos < prompt.len() {
-            self.prefill(session, &prompt[pos..], cancel, trace)?;
+            self.prefill(session, prompt, &req.images, pos..prompt.len(), cancel, trace)?;
         }
         if slots >= 2 && prompt.len() - saved >= min_snapshot {
-            self.snapshot(session, prompt, trace)?;
+            self.snapshot(session, prompt, &image_keys, trace)?;
         }
         send(EngineEvent::Prefilled {
             prompt_tokens: prompt.len(),
@@ -993,6 +1083,7 @@ impl<B: Backend> Worker<B> {
         if cancelled {
             return Ok(Outcome {
                 history,
+                images: image_keys,
                 generated: generated.len(),
                 context_full: false,
                 // The first decode samples; one cancelled before it left the
@@ -1032,6 +1123,7 @@ impl<B: Backend> Worker<B> {
 
         Ok(Outcome {
             history,
+            images: image_keys,
             generated: generated.len(),
             context_full,
             sampled: sampling,
@@ -1044,6 +1136,8 @@ impl<B: Backend> Worker<B> {
 struct Outcome {
     /// Everything the session has seen, including tokens past a stop.
     history: Vec<u32>,
+    /// Images belonging to the prompt portion of `history`.
+    images: Vec<ImageKey>,
     /// Tokens produced by decode steps (part of `history`).
     generated: usize,
     context_full: bool,

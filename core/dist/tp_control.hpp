@@ -47,6 +47,12 @@ public:
     // Split-phase compute RPCs: Rank 0 sends the command BEFORE launching local GPU work
     // so both ranks enter RDMA collectives concurrently, then awaits Rank-1 reply afterward.
     SpuleStatus send_prefill(uint64_t sid, const uint32_t* tokens, size_t n_tokens, std::string& err);
+    SpuleStatus send_prefill_multimodal(uint64_t sid,
+                                        const uint32_t* tokens,
+                                        size_t n_tokens,
+                                        const SpuleImageInput* images,
+                                        size_t n_images,
+                                        std::string& err);
     SpuleStatus send_decode_step(uint64_t sid,
                                  const SpuleSamplingParams& params,
                                  uint32_t max_out,
@@ -58,6 +64,7 @@ private:
 
     int fd_ = -1;
     uint32_t rpc_timeout_sec_ = 30u;
+    bool timeout_overridden_ = false;
     bool broken_ = false;
 };
 

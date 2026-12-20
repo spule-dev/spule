@@ -5,8 +5,10 @@
 
 use std::sync::atomic::AtomicU8;
 
-use spule_ffi::{Engine, EngineConfig, Session, SpuleSamplingParams, Status};
-use spule_server::backend::{Backend, BackendError, DecodeStep, ModelInfo, SamplingParams};
+use spule_ffi::{Engine, EngineConfig, ImageInput, Session, SpuleSamplingParams, Status};
+use spule_server::backend::{
+    Backend, BackendError, DecodeStep, ModelInfo, PreparedImage, SamplingParams,
+};
 
 /// Largest number of tokens one MTP verify step returns (`kMaxVerifyTokens` in the core).
 const MAX_VERIFY_TOKENS: u32 = 8;
@@ -26,6 +28,7 @@ impl FfiBackend {
             name,
             max_context: raw.max_context as usize,
             has_mtp: raw.has_mtp,
+            has_vision: raw.has_vision,
             max_tokens_per_step: drafts as usize + 1,
         };
         Ok(Self { engine, info })
@@ -88,6 +91,33 @@ impl Backend for FfiBackend {
             .prefill(tokens, Some(cancel))
             .map(|_| ())
             .map_err(|e| map_status(e, "prefill"))
+    }
+
+    fn prefill_multimodal(
+        &mut self,
+        session: &mut Session,
+        tokens: &[u32],
+        images: &[PreparedImage],
+        cancel: &AtomicU8,
+    ) -> Result<(), BackendError> {
+        if images.is_empty() {
+            return self.prefill(session, tokens, cancel);
+        }
+        let mut ffi_imgs = Vec::with_capacity(images.len());
+        for img in images {
+            let offset = u32::try_from(img.token_offset)
+                .map_err(|_| BackendError::InvalidArgument("image token_offset exceeds u32".into()))?;
+            ffi_imgs.push(ImageInput {
+                rgb_bytes: &img.rgb_bytes,
+                width: img.width,
+                height: img.height,
+                token_offset: offset,
+            });
+        }
+        session
+            .prefill_multimodal(tokens, &ffi_imgs, Some(cancel))
+            .map(|_| ())
+            .map_err(|e| map_status(e, "prefill_multimodal"))
     }
 
     fn decode(

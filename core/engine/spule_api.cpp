@@ -287,7 +287,7 @@ SpuleStatus spule_open(const SpuleEngineConfig* cfg, SpuleEngine** out) {
         engine->world_size = cfg->world_size;
         engine->kv_fp8 = engine->nemochonk->kv_fp8() ? 1u : 0u;
         engine->has_mtp = engine->nemochonk->has_mtp() ? 1u : 0u;
-        engine->has_vision = 0;
+        engine->has_vision = engine->nemochonk->has_vision() ? 1u : 0u;
         engine->weight_bytes = engine->nemochonk->weight_bytes();
         engine->pool_bytes = engine->nemochonk->pool_bytes();
 #if defined(SPULE_HAVE_RDMA) && SPULE_HAVE_RDMA
@@ -323,7 +323,9 @@ SpuleStatus spule_info(const SpuleEngine* engine, SpuleEngineInfo* out) {
     out->rank = engine->rank;
     out->world_size = engine->world_size;
     out->weight_bytes = engine->weight_bytes;
-    out->pool_bytes = engine->pool_bytes;
+    out->pool_bytes = (!engine->is_stub && engine->nemochonk)
+        ? engine->nemochonk->pool_bytes()
+        : engine->pool_bytes;
     out->has_mtp = engine->has_mtp;
     out->has_vision = engine->has_vision;
     out->kv_fp8 = engine->kv_fp8;
@@ -667,7 +669,7 @@ SpuleStatus spule_prefill(
                 session->nemochonk->poisoned = true;
                 session->engine->nemochonk->poison();
                 session->engine->leader->mark_broken();
-                return (st != SPULE_OK) ? st : wst;
+                return !is_benign_status(wst) ? wst : SPULE_ERR_RDMA;
             }
         }
         return st;
@@ -686,17 +688,109 @@ SpuleStatus spule_prefill_multimodal(
     size_t n_images,
     uint8_t* cancel,
     SpuleDecodeStats* stats) {
-    if (session == nullptr || (n_tokens > 0 && tokens == nullptr) ||
-        (n_images > 0 && images == nullptr)) {
-        return SPULE_ERR_INVALID_ARG;
+    try {
+        if (session == nullptr || (n_tokens > 0 && tokens == nullptr) ||
+            (n_images > 0 && images == nullptr)) {
+            return SPULE_ERR_INVALID_ARG;
+        }
+        if (stats != nullptr) {
+            std::memset(stats, 0, sizeof(*stats));
+        }
+        if (cancel_requested(cancel)) {
+            return SPULE_ERR_CANCELLED;
+        }
+        if (n_images == 0) {
+            return spule_prefill(session, tokens, n_tokens, cancel, stats);
+        }
+        if (!session->engine || session->engine->is_stub ||
+            !session->engine->nemochonk || !session->nemochonk) {
+            return SPULE_ERR_NOT_IMPLEMENTED;
+        }
+        std::lock_guard<std::mutex> lock(session->engine->mu);
+        if (cancel_requested(cancel)) {
+            return SPULE_ERR_CANCELLED;
+        }
+        if (session->engine->has_vision == 0u) {
+            return SPULE_ERR_NOT_IMPLEMENTED;
+        }
+        if (session->engine->nemochonk->is_poisoned() || session->nemochonk->poisoned) {
+            return SPULE_ERR_HIP;
+        }
+        if (session->engine->leader && session->engine->leader->is_broken()) {
+            return SPULE_ERR_RDMA;
+        }
+        // Validate image dims, spans, [IMG]/[IMG_BREAK]/[IMG_END] layout, vocab bounds, and
+        // context capacity BEFORE dispatching any TP RPC so invalid requests never hit the wire.
+        std::string err;
+        const SpuleStatus vst = session->engine->nemochonk->validate_prefill_multimodal(
+            *session->nemochonk, tokens, n_tokens, images, n_images, err);
+        if (vst != SPULE_OK) {
+            std::fprintf(stderr, "spule_prefill_multimodal validation failed (%s): %s\n",
+                         spule_status_str(vst), err.c_str());
+            return vst;
+        }
+        bool sent_rpc = false;
+        if (session->engine->leader) {
+            const SpuleStatus sst = session->engine->leader->send_prefill_multimodal(
+                session->sid, tokens, n_tokens, images, n_images, err);
+            if (sst != SPULE_OK) {
+                std::fprintf(stderr, "spule_prefill_multimodal leader send failed: %s\n", err.c_str());
+                if (session->engine->leader->is_broken()) {
+                    session->nemochonk->poisoned = true;
+                    session->engine->nemochonk->poison();
+                }
+                return sst;
+            }
+            sent_rpc = true;
+        }
+        auto is_benign_status = [](SpuleStatus s) {
+            return s == SPULE_OK || s == SPULE_ERR_CANCELLED ||
+                   s == SPULE_ERR_CONTEXT_FULL || s == SPULE_ERR_INVALID_ARG ||
+                   s == SPULE_ERR_OUT_OF_MEMORY;
+        };
+        SpuleStatus st = SPULE_OK;
+        try {
+            st = session->engine->nemochonk->prefill_multimodal(
+                *session->nemochonk, tokens, n_tokens, images, n_images, cancel, stats, err);
+        } catch (...) {
+            if (sent_rpc && session->engine->leader) {
+                session->nemochonk->poisoned = true;
+                session->engine->nemochonk->poison();
+                session->engine->leader->mark_broken();
+            }
+            throw;
+        }
+        if (st != SPULE_OK && st != SPULE_ERR_CANCELLED) {
+            std::fprintf(stderr, "spule_prefill_multimodal failed (%s): %s\n",
+                         spule_status_str(st), err.c_str());
+        }
+        session->position = session->nemochonk->pos;
+        if (sent_rpc && session->engine->leader) {
+            if (!is_benign_status(st)) {
+                session->nemochonk->poisoned = true;
+                session->engine->nemochonk->poison();
+                session->engine->leader->mark_broken();
+                return st;
+            }
+            std::string rep_err;
+            const SpuleStatus wst = session->engine->leader->recv_reply(rep_err);
+            if (wst != st || !is_benign_status(wst)) {
+                if (wst != SPULE_OK && wst != SPULE_ERR_CANCELLED) {
+                    std::fprintf(stderr, "spule_prefill_multimodal worker failed: %s\n",
+                                 rep_err.c_str());
+                }
+                session->nemochonk->poisoned = true;
+                session->engine->nemochonk->poison();
+                session->engine->leader->mark_broken();
+                return !is_benign_status(wst) ? wst : SPULE_ERR_RDMA;
+            }
+        }
+        return st;
+    } catch (const std::bad_alloc&) {
+        return SPULE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return SPULE_ERR_INTERNAL;
     }
-    if (stats != nullptr) {
-        std::memset(stats, 0, sizeof(*stats));
-    }
-    if (cancel_requested(cancel)) {
-        return SPULE_ERR_CANCELLED;
-    }
-    return SPULE_ERR_NOT_IMPLEMENTED;
 }
 
 SpuleStatus spule_decode_step(
@@ -787,7 +881,7 @@ SpuleStatus spule_decode_step(
                 session->nemochonk->poisoned = true;
                 session->engine->nemochonk->poison();
                 session->engine->leader->mark_broken();
-                return (st != SPULE_OK) ? st : wst;
+                return !is_benign_status(wst) ? wst : SPULE_ERR_RDMA;
             }
         }
         return st;

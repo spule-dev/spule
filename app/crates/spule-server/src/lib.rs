@@ -23,3 +23,4 @@ mod server_tests;
 pub mod stop;
 pub mod template;
 pub mod tokenizer;
+pub mod vision;

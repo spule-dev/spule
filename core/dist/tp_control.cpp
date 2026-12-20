@@ -44,7 +44,19 @@ enum class ControlOp : uint32_t {
     Prefill = 5u,
     DecodeStep = 6u,
     Close = 7u,
+    PrefillMultimodal = 8u,
 };
+
+constexpr size_t kMaxTpImages = 64u;
+constexpr uint64_t kMaxTpMultimodalBytes = 256ull * 1024ull * 1024ull;
+
+struct WireImageDesc {
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    uint32_t token_offset = 0u;
+    uint32_t rgb_bytes_len = 0u;
+};
+static_assert(sizeof(WireImageDesc) == 16, "WireImageDesc size mismatch");
 
 struct ControlMsgHeader {
     uint32_t magic = kCtrlReqMagic;
@@ -167,11 +179,34 @@ uint64_t compute_tp_model_fingerprint(
     fnv1a_str(h, mcfg.quant.codebook);
     fnv1a_str(h, mcfg.quant.out_scales);
 
-    // Engine config fields that control scratch / MTP / KV cache layout.
+    // Engine config fields that control scratch / MTP / KV cache / vision layout.
     fnv1a_val(h, cfg.max_context);
     fnv1a_val(h, static_cast<uint8_t>(cfg.kv_fp8 ? 1u : 0u));
     fnv1a_val(h, static_cast<uint8_t>(cfg.enable_mtp ? 1u : 0u));
     fnv1a_val(h, cfg.enable_mtp ? cfg.mtp_drafts : 0u);
+    fnv1a_val(h, static_cast<uint8_t>(cfg.enable_vision ? 1u : 0u));
+    fnv1a_val(h, static_cast<uint8_t>(mcfg.has_vision ? 1u : 0u));
+    if (mcfg.has_vision && cfg.enable_vision) {
+        fnv1a_val(h, mcfg.vision_hidden_size);
+        fnv1a_val(h, mcfg.vision_intermediate_size);
+        fnv1a_val(h, mcfg.vision_num_layers);
+        fnv1a_val(h, mcfg.vision_num_heads);
+        fnv1a_val(h, mcfg.vision_head_dim);
+        fnv1a_val(h, mcfg.vision_patch_size);
+        fnv1a_val(h, mcfg.vision_image_size);
+        fnv1a_val(h, mcfg.spatial_merge_size);
+        fnv1a_val(h, mcfg.image_token_id);
+        fnv1a_val(h, mcfg.image_break_token_id);
+        fnv1a_val(h, mcfg.image_end_token_id);
+        fnv1a_val(h, mcfg.vision_rope_theta);
+        fnv1a_val(h, mcfg.vision_rms_norm_eps);
+        fnv1a_val(h, static_cast<uint8_t>(mcfg.add_pre_mm_projector_layer_norm ? 1u : 0u));
+        fnv1a_val(h, static_cast<uint8_t>(mcfg.adapter_bias ? 1u : 0u));
+        for (int c = 0; c < 3; ++c) {
+            fnv1a_val(h, mcfg.vision_image_mean[c]);
+            fnv1a_val(h, mcfg.vision_image_std[c]);
+        }
+    }
 
     // Runtime env knobs that alter the count or shape of RDMA collectives / MTP loop iterations.
     mix_env_flag(h, "SPULE_NO_AUX_STREAM", false);
@@ -197,6 +232,7 @@ TpControlLeader::TpControlLeader(int fd, uint32_t rdma_timeout_ms) noexcept
 
 void TpControlLeader::apply_rpc_timeouts() noexcept {
     set_ctrl_timeout_sec(fd_, rpc_timeout_sec_);
+    timeout_overridden_ = false;
 }
 
 void TpControlLeader::mark_broken() noexcept {
@@ -239,7 +275,11 @@ SpuleStatus TpControlLeader::recv_reply(std::string& err) {
         return SPULE_ERR_RDMA;
     }
     ControlReply rep{};
-    if (!recv_all_ctrl(fd_, &rep, sizeof(rep)) || rep.magic != kCtrlRepMagic) {
+    const bool ok = recv_all_ctrl(fd_, &rep, sizeof(rep));
+    if (timeout_overridden_) {
+        apply_rpc_timeouts();
+    }
+    if (!ok || rep.magic != kCtrlRepMagic) {
         mark_broken();
         err = "failed to receive TP worker control reply";
         return SPULE_ERR_RDMA;
@@ -354,6 +394,87 @@ SpuleStatus TpControlLeader::send_prefill(
     return SPULE_OK;
 }
 
+SpuleStatus TpControlLeader::send_prefill_multimodal(
+    uint64_t sid,
+    const uint32_t* tokens,
+    size_t n_tokens,
+    const SpuleImageInput* images,
+    size_t n_images,
+    std::string& err) {
+    if (n_images == 0u) {
+        return send_prefill(sid, tokens, n_tokens, err);
+    }
+    if (is_broken()) {
+        err = "TP control channel is broken";
+        return SPULE_ERR_RDMA;
+    }
+    if (n_tokens > (1u << 26) || n_images > kMaxTpImages || !images) {
+        err = "multimodal prefill exceeds TP control limits";
+        return SPULE_ERR_INVALID_ARG;
+    }
+
+    std::vector<WireImageDesc> descs(n_images);
+    uint64_t total_payload = static_cast<uint64_t>(n_tokens) * sizeof(uint32_t) +
+                             static_cast<uint64_t>(n_images) * sizeof(WireImageDesc);
+    if (total_payload > kMaxTpMultimodalBytes) {
+        err = "multimodal prefill metadata exceeds TP control byte limit";
+        return SPULE_ERR_INVALID_ARG;
+    }
+    for (size_t i = 0; i < n_images; ++i) {
+        const SpuleImageInput& im = images[i];
+        if (!im.rgb_bytes || im.width == 0u || im.height == 0u) {
+            err = "invalid image input for TP multimodal prefill";
+            return SPULE_ERR_INVALID_ARG;
+        }
+        const uint64_t px = static_cast<uint64_t>(im.width) * static_cast<uint64_t>(im.height);
+        if (px > kMaxTpMultimodalBytes / 3ull) {
+            err = "multimodal prefill image dimensions exceed TP control byte limit";
+            return SPULE_ERR_INVALID_ARG;
+        }
+        const uint64_t rgb_len = px * 3ull;
+        if (rgb_len > kMaxTpMultimodalBytes - total_payload) {
+            err = "multimodal prefill payload exceeds TP control byte limit";
+            return SPULE_ERR_INVALID_ARG;
+        }
+        descs[i].width = im.width;
+        descs[i].height = im.height;
+        descs[i].token_offset = im.token_offset;
+        descs[i].rgb_bytes_len = static_cast<uint32_t>(rgb_len);
+        total_payload += rgb_len;
+    }
+
+    // Scale RPC timeout to cover multi-image vision encoding on the worker rank.
+    const uint32_t mm_timeout =
+        std::max<uint32_t>(rpc_timeout_sec_, 60u + static_cast<uint32_t>(n_images) * 5u);
+    set_ctrl_timeout_sec(fd_, mm_timeout);
+    timeout_overridden_ = true;
+
+    ControlMsgHeader hdr{};
+    hdr.op = static_cast<uint32_t>(ControlOp::PrefillMultimodal);
+    hdr.sid = sid;
+    hdr.arg0 = static_cast<uint64_t>(n_tokens);
+    hdr.payload_bytes = static_cast<uint32_t>(total_payload);
+    hdr.reserved = static_cast<uint32_t>(n_images);
+
+    if (!send_all_ctrl(fd_, &hdr, sizeof(hdr)) ||
+        (n_tokens > 0u && !send_all_ctrl(fd_, tokens, n_tokens * sizeof(uint32_t))) ||
+        !send_all_ctrl(fd_, descs.data(), descs.size() * sizeof(WireImageDesc))) {
+        apply_rpc_timeouts();
+        mark_broken();
+        err = "failed to send PrefillMultimodal header/metadata to TP worker";
+        return SPULE_ERR_RDMA;
+    }
+    for (size_t i = 0; i < n_images; ++i) {
+        if (!send_all_ctrl(fd_, images[i].rgb_bytes, descs[i].rgb_bytes_len)) {
+            apply_rpc_timeouts();
+            mark_broken();
+            err = "failed to send PrefillMultimodal image bytes to TP worker";
+            return SPULE_ERR_RDMA;
+        }
+    }
+    return SPULE_OK;
+}
+
 SpuleStatus TpControlLeader::send_decode_step(
     uint64_t sid,
     const SpuleSamplingParams& params,
@@ -419,6 +540,8 @@ SpuleStatus run_tp_worker_loop(
     std::unordered_map<uint64_t, std::unique_ptr<models::NemoChonkSession>> sessions;
     std::vector<uint32_t> token_buf;
     std::vector<uint32_t> out_tok_buf;
+    std::vector<uint8_t> rgb_arena;
+    constexpr size_t kRgbArenaKeepCap = 32u * 1024u * 1024u;
 
     // Guarantee GPU stream drain and graph/session teardown on every exit path (normal or error).
     struct WorkerCleanupGuard {
@@ -527,6 +650,86 @@ SpuleStatus run_tp_worker_loop(
                     SpuleDecodeStats dummy_stats{};
                     st = engine.prefill(*it->second, token_buf.data(), n_tokens,
                                         nullptr, &dummy_stats, op_err);
+                }
+                break;
+            }
+            case ControlOp::PrefillMultimodal: {
+                const size_t n_tokens = static_cast<size_t>(hdr.arg0);
+                const size_t n_images = static_cast<size_t>(hdr.reserved);
+                if (n_tokens > (1u << 26) || n_images == 0u || n_images > kMaxTpImages ||
+                    hdr.payload_bytes > kMaxTpMultimodalBytes) {
+                    err = "TP PrefillMultimodal limits exceeded";
+                    return SPULE_ERR_RDMA;
+                }
+                const uint64_t header_bytes =
+                    static_cast<uint64_t>(n_tokens) * sizeof(uint32_t) +
+                    static_cast<uint64_t>(n_images) * sizeof(WireImageDesc);
+                if (header_bytes > kMaxTpMultimodalBytes || hdr.payload_bytes < header_bytes) {
+                    err = "TP PrefillMultimodal payload shorter than metadata";
+                    return SPULE_ERR_RDMA;
+                }
+                token_buf.resize(n_tokens);
+                if (n_tokens > 0u &&
+                    !recv_all_ctrl(control_fd, token_buf.data(), n_tokens * sizeof(uint32_t))) {
+                    err = "failed to receive PrefillMultimodal tokens from leader";
+                    return SPULE_ERR_RDMA;
+                }
+                std::vector<WireImageDesc> descs(n_images);
+                if (!recv_all_ctrl(control_fd, descs.data(), descs.size() * sizeof(WireImageDesc))) {
+                    err = "failed to receive PrefillMultimodal image descriptors from leader";
+                    return SPULE_ERR_RDMA;
+                }
+                uint64_t total_rgb = 0ull;
+                for (size_t i = 0; i < n_images; ++i) {
+                    if (descs[i].width == 0u || descs[i].height == 0u) {
+                        err = "TP PrefillMultimodal image has zero dimension";
+                        return SPULE_ERR_RDMA;
+                    }
+                    const uint64_t px =
+                        static_cast<uint64_t>(descs[i].width) * static_cast<uint64_t>(descs[i].height);
+                    if (px > kMaxTpMultimodalBytes / 3ull) {
+                        err = "TP PrefillMultimodal image dimensions overflow byte limit";
+                        return SPULE_ERR_RDMA;
+                    }
+                    const uint64_t exp_rgb = px * 3ull;
+                    if (exp_rgb != static_cast<uint64_t>(descs[i].rgb_bytes_len) ||
+                        exp_rgb > kMaxTpMultimodalBytes - header_bytes - total_rgb) {
+                        err = "TP PrefillMultimodal image descriptor mismatch";
+                        return SPULE_ERR_RDMA;
+                    }
+                    total_rgb += exp_rgb;
+                }
+                if (header_bytes + total_rgb != static_cast<uint64_t>(hdr.payload_bytes)) {
+                    err = "TP PrefillMultimodal payload byte length mismatch";
+                    return SPULE_ERR_RDMA;
+                }
+                rgb_arena.resize(static_cast<size_t>(total_rgb));
+                if (total_rgb > 0ull &&
+                    !recv_all_ctrl(control_fd, rgb_arena.data(), static_cast<size_t>(total_rgb))) {
+                    err = "failed to receive PrefillMultimodal image bytes from leader";
+                    return SPULE_ERR_RDMA;
+                }
+                std::vector<SpuleImageInput> imgs(n_images);
+                size_t rgb_off = 0u;
+                for (size_t i = 0; i < n_images; ++i) {
+                    imgs[i].rgb_bytes = rgb_arena.data() + rgb_off;
+                    imgs[i].width = descs[i].width;
+                    imgs[i].height = descs[i].height;
+                    imgs[i].token_offset = descs[i].token_offset;
+                    rgb_off += static_cast<size_t>(descs[i].rgb_bytes_len);
+                }
+                auto it = sessions.find(hdr.sid);
+                if (it == sessions.end() || !it->second) {
+                    st = SPULE_ERR_INVALID_ARG;
+                    op_err = "unknown session id in PrefillMultimodal";
+                } else {
+                    SpuleDecodeStats dummy_stats{};
+                    st = engine.prefill_multimodal(*it->second, token_buf.data(), n_tokens,
+                                                   imgs.data(), n_images,
+                                                   nullptr, &dummy_stats, op_err);
+                }
+                if (rgb_arena.capacity() > kRgbArenaKeepCap) {
+                    std::vector<uint8_t>().swap(rgb_arena);
                 }
                 break;
             }

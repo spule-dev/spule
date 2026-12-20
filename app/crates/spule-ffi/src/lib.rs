@@ -326,6 +326,14 @@ pub struct EngineInfo {
     pub has_rdma: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ImageInput<'a> {
+    pub rgb_bytes: &'a [u8],
+    pub width: u32,
+    pub height: u32,
+    pub token_offset: u32,
+}
+
 pub fn api_version() -> u32 {
     unsafe { spule_api_version() }
 }
@@ -490,11 +498,66 @@ impl Session {
         let _guard = self.engine.lock().unwrap_or_else(|e| e.into_inner());
         let mut stats = SpuleDecodeStats::default();
         let cancel_ptr = cancel.map_or(ptr::null_mut(), |c| c.as_ptr());
+        let tok_ptr = if tokens.is_empty() {
+            ptr::null()
+        } else {
+            tokens.as_ptr()
+        };
         let st = Status::from_raw(unsafe {
             spule_prefill(
                 self.ptr.as_ptr(),
+                tok_ptr,
+                tokens.len(),
+                cancel_ptr,
+                &mut stats,
+            )
+        });
+        st.into_result()?;
+        Ok(stats)
+    }
+
+    pub fn prefill_multimodal(
+        &mut self,
+        tokens: &[u32],
+        images: &[ImageInput<'_>],
+        cancel: Option<&AtomicU8>,
+    ) -> Result<SpuleDecodeStats, Status> {
+        if images.is_empty() {
+            return self.prefill(tokens, cancel);
+        }
+        if tokens.is_empty() {
+            return Err(Status::InvalidArg);
+        }
+        let mut raw_images = Vec::with_capacity(images.len());
+        for img in images {
+            if img.width == 0 || img.height == 0 || (img.token_offset as usize) >= tokens.len() {
+                return Err(Status::InvalidArg);
+            }
+            let expected = (img.width as u64)
+                .checked_mul(img.height as u64)
+                .and_then(|px| px.checked_mul(3))
+                .and_then(|b| usize::try_from(b).ok())
+                .ok_or(Status::InvalidArg)?;
+            if img.rgb_bytes.len() != expected {
+                return Err(Status::InvalidArg);
+            }
+            raw_images.push(SpuleImageInput {
+                rgb_bytes: img.rgb_bytes.as_ptr(),
+                width: img.width,
+                height: img.height,
+                token_offset: img.token_offset,
+            });
+        }
+        let _guard = self.engine.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stats = SpuleDecodeStats::default();
+        let cancel_ptr = cancel.map_or(ptr::null_mut(), |c| c.as_ptr());
+        let st = Status::from_raw(unsafe {
+            spule_prefill_multimodal(
+                self.ptr.as_ptr(),
                 tokens.as_ptr(),
                 tokens.len(),
+                raw_images.as_ptr(),
+                raw_images.len(),
                 cancel_ptr,
                 &mut stats,
             )
@@ -579,6 +642,50 @@ mod tests {
         assert_eq!(s1.prefill(&[1, 2], Some(&cancel)), Err(Status::Cancelled));
         cancel.store(0, Ordering::Relaxed);
         assert_eq!(s1.prefill(&[1, 2], Some(&cancel)), Err(Status::NotImplemented));
+
+        let rgb = vec![0u8; 28 * 28 * 3];
+        let good_img = ImageInput {
+            rgb_bytes: &rgb,
+            width: 28,
+            height: 28,
+            token_offset: 0,
+        };
+        let bad_img = ImageInput {
+            rgb_bytes: &rgb[..10],
+            width: 28,
+            height: 28,
+            token_offset: 0,
+        };
+        assert_eq!(
+            s1.prefill_multimodal(&[1, 2], &[bad_img], None),
+            Err(Status::InvalidArg)
+        );
+        assert_eq!(
+            s1.prefill_multimodal(&[], &[good_img], None),
+            Err(Status::InvalidArg)
+        );
+        let oob_img = ImageInput {
+            token_offset: 2,
+            ..good_img
+        };
+        assert_eq!(
+            s1.prefill_multimodal(&[1, 2], &[oob_img], None),
+            Err(Status::InvalidArg)
+        );
+        cancel.store(1, Ordering::Relaxed);
+        assert_eq!(
+            s1.prefill_multimodal(&[1, 2], &[good_img], Some(&cancel)),
+            Err(Status::Cancelled)
+        );
+        cancel.store(0, Ordering::Relaxed);
+        assert_eq!(
+            s1.prefill_multimodal(&[1, 2], &[good_img], Some(&cancel)),
+            Err(Status::NotImplemented)
+        );
+        assert_eq!(
+            s1.prefill_multimodal(&[1, 2], &[], None),
+            Err(Status::NotImplemented)
+        );
 
         let params = SpuleSamplingParams::default();
         let mut out = [0u32; 4];

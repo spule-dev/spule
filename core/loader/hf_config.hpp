@@ -87,9 +87,19 @@ struct HfModelConfig {
     uint32_t vision_intermediate_size = 0;
     uint32_t vision_num_layers = 0;
     uint32_t vision_num_heads = 0;
+    uint32_t vision_head_dim = 0;
     uint32_t vision_patch_size = 0;
     uint32_t vision_image_size = 0;
     uint32_t spatial_merge_size = 0;
+    uint32_t image_token_id = 10;
+    uint32_t image_break_token_id = 12;
+    uint32_t image_end_token_id = 13;
+    double vision_rope_theta = 10000.0;
+    double vision_rms_norm_eps = 1e-5;
+    bool add_pre_mm_projector_layer_norm = true;
+    bool adapter_bias = false;
+    float vision_image_mean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
+    float vision_image_std[3] = {0.26862954f, 0.26130258f, 0.27577711f};
 
     QuantizationConfig quant;
 };

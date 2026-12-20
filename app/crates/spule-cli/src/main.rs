@@ -144,7 +144,21 @@ mod tests {
         assert_eq!(cfg.rdma_peer.as_deref(), Some("node2:29500"));
         assert_eq!(cfg.rdma_rails, 2);
         assert!(!cfg.kv_fp8);
+        assert!(cfg.enable_vision);
         assert_eq!(args.port, 8101);
+
+        let cli_novis = Cli::try_parse_from([
+            "spule",
+            "serve",
+            "--model",
+            "/models/nemo",
+            "--no-vision",
+        ])
+        .expect("parse serve no-vision");
+        let Commands::Serve(nv_args) = cli_novis.command else {
+            panic!("expected serve");
+        };
+        assert!(!nv_args.engine.engine_config().enable_vision);
 
         let cli = Cli::try_parse_from([
             "spule",

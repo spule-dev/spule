@@ -70,6 +70,7 @@ impl Rig {
         GenerationRequest {
             id: "test".into(),
             prompt: self.tok.encode(prompt).unwrap(),
+            images: Vec::new(),
             max_tokens: 1000,
             sampling: SamplingParams::greedy(),
             stop: Vec::new(),
@@ -711,4 +712,130 @@ fn shutdown_cancels_refuses_and_joins() {
     // Every session is gone with the engine.
     assert_eq!(r.stats.lock().unwrap().live_sessions, 0);
     assert!(matches!(r.engine.submit(r.request("<s>[INST]x[/INST]")), Err(SubmitError::Stopping)));
+}
+
+#[test]
+fn multimodal_prefix_cache_distinguishes_same_size_images_and_reuses_same_image() {
+    use crate::backend::PreparedImage;
+    use crate::vision::hash_rgb_image;
+
+    let r = rig(cfg(), |b| b.has_vision = true, |_| "ok".into());
+    let img_id = r.tok.specials().id("[IMG]").unwrap();
+    let end_id = r.tok.specials().id("[IMG_END]").unwrap();
+    let inst = r.tok.specials().id("[INST]").unwrap();
+    let inst_end = r.tok.specials().id("[/INST]").unwrap();
+    let bos = r.tok.specials().id("<s>").unwrap();
+    let eos = r.tok.specials().id("</s>").unwrap();
+
+    let make_img = |val: u8, offset: usize| {
+        let rgb: Arc<[u8]> = Arc::from(vec![val; 28 * 28 * 3]);
+        let hash = hash_rgb_image(28, 28, &rgb);
+        PreparedImage {
+            rgb_bytes: rgb,
+            width: 28,
+            height: 28,
+            token_offset: offset,
+            token_span: 2,
+            content_hash: hash,
+        }
+    };
+
+    // Turn 1 with image A (all-10s).
+    let mut prompt1 = vec![bos, inst, img_id, end_id];
+    prompt1.extend(r.tok.encode("what is this?").unwrap());
+    prompt1.push(inst_end);
+    let img_a = make_img(10, 2);
+    let req1 = GenerationRequest {
+        id: "m1".into(),
+        prompt: prompt1.clone(),
+        images: vec![img_a.clone()],
+        max_tokens: 10,
+        sampling: SamplingParams::greedy(),
+        stop: Vec::new(),
+        eos: vec![eos],
+    };
+    let ev1 = r.run(req1);
+    assert_eq!(finished(&ev1).1.cached_tokens, 0);
+    assert_eq!(r.stats.lock().unwrap().multimodal_prefills, 1);
+
+    // Turn 2: follow-up on SAME image A -> must hit cache, 0 extra multimodal prefills!
+    let mut prompt2 = prompt1.clone();
+    prompt2.extend(r.tok.encode("ok").unwrap());
+    prompt2.push(eos);
+    prompt2.push(inst);
+    prompt2.extend(r.tok.encode("more").unwrap());
+    prompt2.push(inst_end);
+    let req2 = GenerationRequest {
+        id: "m2".into(),
+        prompt: prompt2,
+        images: vec![img_a.clone()],
+        max_tokens: 10,
+        sampling: SamplingParams::greedy(),
+        stop: Vec::new(),
+        eos: vec![eos],
+    };
+    let ev2 = r.run(req2);
+    assert_eq!(finished(&ev2).1.cached_tokens, prompt1.len() + 3);
+    assert_eq!(r.stats.lock().unwrap().multimodal_prefills, 1);
+
+    // Turn 3: DIFFERENT image B of identical dimensions (identical token sequence!).
+    // Must NOT reuse image A's cached state; must run multimodal prefill with image B.
+    let img_b = make_img(250, 2);
+    let req3 = GenerationRequest {
+        id: "m3".into(),
+        prompt: prompt1,
+        images: vec![img_b.clone()],
+        max_tokens: 10,
+        sampling: SamplingParams::greedy(),
+        stop: Vec::new(),
+        eos: vec![eos],
+    };
+    let ev3 = r.run(req3);
+    assert_eq!(finished(&ev3).1.cached_tokens, 0);
+    let st = r.stats.lock().unwrap();
+    assert_eq!(st.multimodal_prefills, 2);
+    assert_eq!(st.generation_images.last().unwrap(), &vec![img_b.key()]);
+}
+
+#[test]
+fn rejects_unsorted_overlapping_and_oob_images_before_prefill() {
+    use crate::backend::PreparedImage;
+    use crate::vision::hash_rgb_image;
+
+    let r = rig(cfg(), |b| b.has_vision = true, |_| "ok".into());
+    let make_img = |offset: usize, span: usize| -> PreparedImage {
+        let rgb = vec![10u8; 28 * 28 * 3];
+        PreparedImage {
+            content_hash: hash_rgb_image(28, 28, &rgb),
+            rgb_bytes: Arc::from(rgb),
+            width: 28,
+            height: 28,
+            token_offset: offset,
+            token_span: span,
+        }
+    };
+    let prompt = vec![1, 3, 10, 13, 10, 13, 4];
+    let eos = r.tok.specials().id("</s>").unwrap();
+    let run_bad = |images: Vec<PreparedImage>| {
+        let ev = r.run(GenerationRequest {
+            id: "bad".into(),
+            prompt: prompt.clone(),
+            images,
+            max_tokens: 4,
+            sampling: SamplingParams::greedy(),
+            stop: Vec::new(),
+            eos: vec![eos],
+        });
+        assert!(
+            matches!(ev.last(), Some(EngineEvent::Failed { kind: FailureKind::BadRequest, .. })),
+            "expected BadRequest, got {ev:?}"
+        );
+    };
+    // Out of order
+    run_bad(vec![make_img(4, 2), make_img(2, 2)]);
+    // Overlapping
+    run_bad(vec![make_img(2, 3), make_img(4, 2)]);
+    // Out of bounds
+    run_bad(vec![make_img(6, 2)]);
+    assert_eq!(r.stats.lock().unwrap().multimodal_prefills, 0);
 }

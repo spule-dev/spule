@@ -18,6 +18,7 @@
 #include <unordered_map>
 
 #include "kernels/exl3_moe.hpp"
+#include "kernels/vision_ops.hpp"
 #include "backend.hpp"
 #include "loader/exl3_loader.hpp"
 #include "loader/safetensors_mmap.hpp"
@@ -35,7 +36,7 @@ const char* prof_cat_name(int cat) {
     static constexpr const char* kNames[] = {
         "embed_hc", "gdp_dense", "gdp_rec", "mqa_dense", "mqa_idx_attn",
         "dense_ffn", "moe_router_shared", "moe_routed", "lm_head",
-        "mtp_draft", "mtp_cache", "rdma"
+        "mtp_draft", "mtp_cache", "rdma", "vision"
     };
     return (cat >= 0 && cat < static_cast<int>(sizeof(kNames) / sizeof(kNames[0])))
                ? kNames[cat]
@@ -262,6 +263,7 @@ NemoChonkEngine::~NemoChonkEngine() {
     for (strix_weights w : owned_strix_weights_) {
         if (w) (void)strix_weights_destroy(w);
     }
+    vision_.release();
     if (strix_ctx_) (void)strix_context_destroy(strix_ctx_);
     if (ev_fork_) (void)hipEventDestroy(ev_fork_);
     if (ev_q_ready_) (void)hipEventDestroy(ev_q_ready_);
@@ -1425,6 +1427,13 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         mtp_.present = true;
     }
 
+    if (cfg_.has_vision && cfg.enable_vision != 0u) {
+        const SpuleStatus vst = vision_.load(cfg_, inv, strix_ctx_, stream_, weight_bytes_, err);
+        if (vst != SPULE_OK) {
+            return vst;
+        }
+    }
+
     if (hipStreamSynchronize(stream_) != hipSuccess) {
         err = "hipStreamSynchronize failed after model upload";
         return SPULE_ERR_HIP;
@@ -1750,6 +1759,9 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
         if (r == 1 || (mtp_.present && r <= kMaxVerifyTokens)) {
             if (!query_ws(lm_head_, d_cur_, d_logits_, r, Di, vocab_i)) return false;
         }
+    }
+    if (vision_.loaded()) {
+        if (!vision_.query_max_workspace_bytes(strix_ctx_, max_ws, err)) return false;
     }
     if (!ensure_strix_ws(max_ws, err)) return false;
     if (hipMalloc(&d_strix_ws_aux_, max_decode_ws) != hipSuccess) {
@@ -2089,7 +2101,8 @@ bool NemoChonkEngine::run_dense_exl3_batch(const strix_weights* ws,
                                            int n_tokens,
                                            int in_dim,
                                            std::string& err,
-                                           bool* out_is_bf16) {
+                                           bool* out_is_bf16,
+                                           bool allow_plan) {
     if (out_is_bf16) *out_is_bf16 = false;
     if (count >= 2 && count <= 4 && n_tokens >= 256 && d_strix_ws_ && (in_dim % 128) == 0) {
         const size_t stride = (static_cast<size_t>(n_tokens) * in_dim * 2u + 255u) & ~size_t(255u);
@@ -2141,7 +2154,7 @@ bool NemoChonkEngine::run_dense_exl3_batch(const strix_weights* ws,
         }
     }
     for (int i = 0; i < count; ++i) {
-        if (!run_dense_exl3(ws[i], d_in, outs[i], n_tokens, in_dim, out_dims[i], err)) {
+        if (!run_dense_exl3(ws[i], d_in, outs[i], n_tokens, in_dim, out_dims[i], err, allow_plan)) {
             return false;
         }
     }
@@ -3696,6 +3709,27 @@ bool NemoChonkEngine::run_moe_block(
                                    nullptr, 0u, "moe_out", err);
 }
 
+bool NemoChonkEngine::scatter_image_spans(
+    float* d_cur,
+    size_t chunk_off,
+    int chunk_len,
+    const EncodedImageSpan* img_spans,
+    size_t n_img_spans,
+    std::string& err) {
+    if (!img_spans || n_img_spans == 0u) return true;
+    const int D = static_cast<int>(cfg_.hidden_size);
+    for (size_t i = 0; i < n_img_spans; ++i) {
+        const EncodedImageSpan& sp = img_spans[i];
+        if (!kernels::launch_scatter_image_embeds(
+                d_cur, sp.d_embeds, chunk_off, chunk_len,
+                sp.token_offset, sp.hm, sp.wm, D, stream_)) {
+            err = "launch_scatter_image_embeds failed";
+            return false;
+        }
+    }
+    return true;
+}
+
 bool NemoChonkEngine::forward_trunk_chunk(
     NemoChonkSession& session,
     const uint32_t* host_tokens,
@@ -3705,7 +3739,10 @@ bool NemoChonkEngine::forward_trunk_chunk(
     bool record_gdp_steps,
     float* d_logits_out,
     float* d_hidden_out,
-    std::string& err) {
+    std::string& err,
+    const EncodedImageSpan* img_spans,
+    size_t n_img_spans,
+    size_t chunk_off) {
     const int D = static_cast<int>(cfg_.hidden_size);
     const int H_gdp = static_cast<int>(local_gdp_heads_);
     const int P = static_cast<int>(cfg_.num_householder);
@@ -3735,6 +3772,11 @@ bool NemoChonkEngine::forward_trunk_chunk(
     if (emb_rc != hipSuccess) {
         prof_end();
         err = std::string("launch_exl3_embed_lookup failed: ") + hipGetErrorString(emb_rc);
+        return false;
+    }
+    if (n_img_spans > 0u &&
+        !scatter_image_spans(d_cur_, chunk_off, n_tokens, img_spans, n_img_spans, err)) {
+        prof_end();
         return false;
     }
     const bool init_ok = use_bf16_streams
@@ -4288,7 +4330,10 @@ bool NemoChonkEngine::forward_mtp_cache_only(
     const uint32_t* host_tokens,
     int n_tokens,
     const float* d_h_in,
-    std::string& err) {
+    std::string& err,
+    const EncodedImageSpan* img_spans,
+    size_t n_img_spans,
+    size_t chunk_off) {
     if (!mtp_.present || n_tokens <= 0) return true;
     const int D = static_cast<int>(cfg_.hidden_size);
     const float rms_eps = static_cast<float>(cfg_.rms_norm_eps);
@@ -4303,21 +4348,35 @@ bool NemoChonkEngine::forward_mtp_cache_only(
         if (hipMemcpyAsync(d_tokens_, host_tokens, static_cast<size_t>(n_tokens) * sizeof(uint32_t),
                            hipMemcpyHostToDevice, stream_) != hipSuccess ||
             kernels::launch_exl3_embed_lookup(
-                embed_, d_tokens_, static_cast<uint32_t>(n_tokens), d_cur_, stream_) != hipSuccess ||
-            !kernels::launch_mtp_concat_norms(
+                embed_, d_tokens_, static_cast<uint32_t>(n_tokens), d_cur_, stream_) != hipSuccess) {
+            err = "MTP cache-only embed failed";
+            return finish(false);
+        }
+        if (n_img_spans > 0u &&
+            !scatter_image_spans(d_cur_, chunk_off, n_tokens, img_spans, n_img_spans, err)) {
+            return finish(false);
+        }
+        if (!kernels::launch_mtp_concat_norms(
                 d_cur_, mtp_.pre_fc_norm_embed, d_h_in, mtp_.pre_fc_norm_hidden,
                 d_mtp_concat_, n_tokens, D, rms_eps, stream_)) {
-            err = "MTP cache-only embed/concat failed";
+            err = "MTP cache-only concat failed";
             return finish(false);
         }
     } else if (tp_rank_ == 0u) {
         if (hipMemcpyAsync(d_tokens_, host_tokens, static_cast<size_t>(n_tokens) * sizeof(uint32_t),
                            hipMemcpyHostToDevice, stream_) != hipSuccess ||
             kernels::launch_exl3_embed_lookup(
-                embed_, d_tokens_, static_cast<uint32_t>(n_tokens), d_cur_, stream_) != hipSuccess ||
-            !kernels::launch_rmsnorm(d_cur_, mtp_.pre_fc_norm_embed, d_mtp_concat_, n_tokens, D,
+                embed_, d_tokens_, static_cast<uint32_t>(n_tokens), d_cur_, stream_) != hipSuccess) {
+            err = "MTP cache-only rank0 embed failed";
+            return finish(false);
+        }
+        if (n_img_spans > 0u &&
+            !scatter_image_spans(d_cur_, chunk_off, n_tokens, img_spans, n_img_spans, err)) {
+            return finish(false);
+        }
+        if (!kernels::launch_rmsnorm(d_cur_, mtp_.pre_fc_norm_embed, d_mtp_concat_, n_tokens, D,
                                      rms_eps, stream_)) {
-            err = "MTP cache-only rank0 embed/norm failed";
+            err = "MTP cache-only rank0 norm failed";
             return finish(false);
         }
     } else {
@@ -4971,6 +5030,190 @@ SpuleStatus NemoChonkEngine::prefill(
     uint8_t* cancel,
     SpuleDecodeStats* stats,
     std::string& err) {
+    return prefill_impl(session, tokens, n_tokens, nullptr, 0u, cancel, stats, err);
+}
+
+SpuleStatus NemoChonkEngine::prefill_multimodal(
+    NemoChonkSession& session,
+    const uint32_t* tokens,
+    size_t n_tokens,
+    const SpuleImageInput* images,
+    size_t n_images,
+    uint8_t* cancel,
+    SpuleDecodeStats* stats,
+    std::string& err) {
+    return prefill_impl(session, tokens, n_tokens, images, n_images, cancel, stats, err);
+}
+
+namespace {
+
+struct ValidatedVisionImage {
+    size_t index = 0;
+    size_t offset = 0;
+    size_t span = 0;
+    int hm = 0;
+    int wm = 0;
+};
+
+SpuleStatus validate_multimodal_images(const loader::HfModelConfig& cfg,
+                                       const NemoChonkVisionTower& vision,
+                                       const uint32_t* tokens,
+                                       size_t n_tokens,
+                                       const SpuleImageInput* images,
+                                       size_t n_images,
+                                       std::vector<ValidatedVisionImage>& valid_imgs,
+                                       size_t& total_img_embeds,
+                                       std::string& err) {
+    valid_imgs.clear();
+    total_img_embeds = 0u;
+    if (n_images == 0u) return SPULE_OK;
+
+    const uint32_t eff_patch = vision.patch_size() * vision.spatial_merge_size();
+    const uint32_t max_side = vision.max_image_size();
+    valid_imgs.reserve(n_images);
+    for (size_t i = 0; i < n_images; ++i) {
+        const SpuleImageInput& im = images[i];
+        if (!im.rgb_bytes) {
+            err = "image[" + std::to_string(i) + "] has null rgb_bytes";
+            return SPULE_ERR_INVALID_ARG;
+        }
+        if (im.width == 0u || im.height == 0u ||
+            im.width > max_side || im.height > max_side ||
+            (im.width % eff_patch) != 0u || (im.height % eff_patch) != 0u) {
+            err = "image[" + std::to_string(i) + "] dimensions " +
+                  std::to_string(im.width) + "x" + std::to_string(im.height) +
+                  " must be non-zero multiples of " + std::to_string(eff_patch) +
+                  " and <= " + std::to_string(max_side);
+            return SPULE_ERR_INVALID_ARG;
+        }
+        const int hm = static_cast<int>(im.height / eff_patch);
+        const int wm = static_cast<int>(im.width / eff_patch);
+        const size_t span = static_cast<size_t>(hm) * static_cast<size_t>(wm + 1);
+        const size_t off = static_cast<size_t>(im.token_offset);
+        if (off > n_tokens || span > n_tokens - off) {
+            err = "image[" + std::to_string(i) + "] token span exceeds prompt length";
+            return SPULE_ERR_INVALID_ARG;
+        }
+        for (int r = 0; r < hm; ++r) {
+            const size_t row_off = off + static_cast<size_t>(r) * static_cast<size_t>(wm + 1);
+            for (int c = 0; c < wm; ++c) {
+                if (tokens[row_off + static_cast<size_t>(c)] != cfg.image_token_id) {
+                    err = "image[" + std::to_string(i) + "] expected image_token_id at offset " +
+                          std::to_string(row_off + static_cast<size_t>(c));
+                    return SPULE_ERR_INVALID_ARG;
+                }
+            }
+            const uint32_t expected_sep =
+                (r + 1 < hm) ? cfg.image_break_token_id : cfg.image_end_token_id;
+            if (tokens[row_off + static_cast<size_t>(wm)] != expected_sep) {
+                err = "image[" + std::to_string(i) + "] expected separator token at offset " +
+                      std::to_string(row_off + static_cast<size_t>(wm));
+                return SPULE_ERR_INVALID_ARG;
+            }
+        }
+        const size_t img_embeds = static_cast<size_t>(hm) * static_cast<size_t>(wm);
+        if (img_embeds > std::numeric_limits<size_t>::max() - total_img_embeds) {
+            err = "total image embedding count overflow";
+            return SPULE_ERR_INVALID_ARG;
+        }
+        valid_imgs.push_back(ValidatedVisionImage{i, off, span, hm, wm});
+        total_img_embeds += img_embeds;
+    }
+    std::sort(valid_imgs.begin(), valid_imgs.end(),
+              [](const ValidatedVisionImage& a, const ValidatedVisionImage& b) {
+                  return a.offset < b.offset;
+              });
+    for (size_t i = 1; i < valid_imgs.size(); ++i) {
+        if (valid_imgs[i - 1u].offset + valid_imgs[i - 1u].span > valid_imgs[i].offset) {
+            err = "overlapping image token spans in prefill_multimodal";
+            return SPULE_ERR_INVALID_ARG;
+        }
+    }
+    size_t total_img_tokens = 0u;
+    for (size_t i = 0; i < n_tokens; ++i) {
+        if (tokens[i] == cfg.image_token_id) ++total_img_tokens;
+    }
+    if (total_img_tokens != total_img_embeds) {
+        err = "prompt [IMG] token count (" + std::to_string(total_img_tokens) +
+              ") does not match total image embeddings (" + std::to_string(total_img_embeds) + ")";
+        return SPULE_ERR_INVALID_ARG;
+    }
+    const size_t D_text = cfg.hidden_size;
+    if (D_text == 0u ||
+        total_img_embeds > std::numeric_limits<size_t>::max() / (D_text * sizeof(float))) {
+        err = "image embedding buffer size overflow";
+        return SPULE_ERR_OUT_OF_MEMORY;
+    }
+    return SPULE_OK;
+}
+
+}  // namespace
+
+SpuleStatus NemoChonkEngine::validate_prefill_multimodal(
+    const NemoChonkSession& session,
+    const uint32_t* tokens,
+    size_t n_tokens,
+    const SpuleImageInput* images,
+    size_t n_images,
+    std::string& err) const {
+    if (engine_poisoned_) {
+        err = "engine is poisoned after prior HIP execution error; recreate engine";
+        return SPULE_ERR_HIP;
+    }
+    if (session.poisoned) {
+        err = "session is poisoned after prior error; call reset first";
+        return SPULE_ERR_INVALID_ARG;
+    }
+    if ((n_tokens > 0u && !tokens) || (n_images > 0u && !images)) {
+        err = "null tokens or images pointer with non-zero count";
+        return SPULE_ERR_INVALID_ARG;
+    }
+    if (n_images > 0u && !vision_.loaded()) {
+        err = "vision tower is not enabled or not present in this model";
+        return SPULE_ERR_NOT_IMPLEMENTED;
+    }
+    if (n_tokens == 0u) {
+        if (n_images > 0u) {
+            err = "multimodal prefill with images requires non-empty tokens";
+            return SPULE_ERR_INVALID_ARG;
+        }
+        return SPULE_OK;
+    }
+    const size_t extra = session.has_pending_token ? 1u : 0u;
+    if (session.pos > max_context_ ||
+        n_tokens > static_cast<size_t>(max_context_ - session.pos) ||
+        extra > static_cast<size_t>(max_context_ - session.pos) - n_tokens) {
+        err = "prefill exceeds max_context";
+        return SPULE_ERR_CONTEXT_FULL;
+    }
+    std::vector<ValidatedVisionImage> valid_imgs;
+    size_t total_img_embeds = 0u;
+    const SpuleStatus img_st = validate_multimodal_images(
+        cfg_, vision_, tokens, n_tokens, images, n_images, valid_imgs, total_img_embeds, err);
+    if (img_st != SPULE_OK) return img_st;
+
+    if (session.has_pending_token && session.pending_token >= cfg_.vocab_size) {
+        err = "pending token id out of vocab range: " + std::to_string(session.pending_token);
+        return SPULE_ERR_INVALID_ARG;
+    }
+    for (size_t i = 0; i < n_tokens; ++i) {
+        if (tokens[i] >= cfg_.vocab_size) {
+            err = "token id out of vocab range: " + std::to_string(tokens[i]);
+            return SPULE_ERR_INVALID_ARG;
+        }
+    }
+    return SPULE_OK;
+}
+
+SpuleStatus NemoChonkEngine::prefill_impl(
+    NemoChonkSession& session,
+    const uint32_t* tokens,
+    size_t n_tokens,
+    const SpuleImageInput* images,
+    size_t n_images,
+    uint8_t* cancel,
+    SpuleDecodeStats* stats,
+    std::string& err) {
     if (stats) std::memset(stats, 0, sizeof(*stats));
     if (tp_size_ <= 1u && is_cancelled(cancel)) {
         if (stats) stats->cached_tokens = session.pos;
@@ -4984,7 +5227,19 @@ SpuleStatus NemoChonkEngine::prefill(
         err = "session is poisoned after prior error; call reset first";
         return SPULE_ERR_INVALID_ARG;
     }
+    if ((n_tokens > 0u && !tokens) || (n_images > 0u && !images)) {
+        err = "null tokens or images pointer with non-zero count";
+        return SPULE_ERR_INVALID_ARG;
+    }
+    if (n_images > 0u && !vision_.loaded()) {
+        err = "vision tower is not enabled or not present in this model";
+        return SPULE_ERR_NOT_IMPLEMENTED;
+    }
     if (n_tokens == 0) {
+        if (n_images > 0u) {
+            err = "multimodal prefill with images requires non-empty tokens";
+            return SPULE_ERR_INVALID_ARG;
+        }
         if (stats) stats->cached_tokens = session.pos;
         return SPULE_OK;
     }
@@ -4997,6 +5252,13 @@ SpuleStatus NemoChonkEngine::prefill(
         err = "prefill exceeds max_context";
         return SPULE_ERR_CONTEXT_FULL;
     }
+
+    // Validate all images and exact [IMG]/[IMG_BREAK]/[IMG_END] layout before touching GPU state.
+    std::vector<ValidatedVisionImage> valid_imgs;
+    size_t total_img_embeds = 0u;
+    const SpuleStatus img_st = validate_multimodal_images(
+        cfg_, vision_, tokens, n_tokens, images, n_images, valid_imgs, total_img_embeds, err);
+    if (img_st != SPULE_OK) return img_st;
 
     std::vector<uint32_t> eff_tokens;
     const uint32_t* src_tokens = tokens;
@@ -5028,14 +5290,133 @@ SpuleStatus NemoChonkEngine::prefill(
         }
         prof_reset_totals();
     }
-    session.has_pending_logits = false;
     auto fail_hip = [&]() -> SpuleStatus {
         sync_stream();
         engine_poisoned_ = true;
         session.poisoned = true;
         return SPULE_ERR_HIP;
     };
+    auto sync_tp_vision_status = [&](SpuleStatus local_st, const char* stage) -> SpuleStatus {
+        if (tp_size_ <= 1u) {
+            if (local_st == SPULE_OK) return SPULE_OK;
+            if (local_st == SPULE_ERR_OUT_OF_MEMORY) {
+                sync_stream();
+                return SPULE_ERR_OUT_OF_MEMORY;
+            }
+            return fail_hip();
+        }
+        const uint8_t code = (local_st == SPULE_OK)
+            ? 0u
+            : ((local_st == SPULE_ERR_OUT_OF_MEMORY) ? 1u : 2u);
+        uint8_t c0 = (tp_rank_ == 0u) ? code : 0u;
+        uint8_t c1 = (tp_rank_ == 1u) ? code : 0u;
+        if (comm_->broadcast_host(&c0, 1u, 0u) != SPULE_OK ||
+            comm_->broadcast_host(&c1, 1u, 1u) != SPULE_OK) {
+            err = std::string("TP vision status broadcast failed during ") + stage;
+            return fail_hip();
+        }
+        if (c0 == 2u || c1 == 2u) {
+            if (err.empty()) {
+                err = std::string("peer TP rank hit HIP error during ") + stage;
+            }
+            return fail_hip();
+        }
+        if (c0 == 1u || c1 == 1u) {
+            sync_stream();
+            if (err.empty()) {
+                err = std::string("peer TP rank hit OOM during ") + stage;
+            }
+            return SPULE_ERR_OUT_OF_MEMORY;
+        }
+        return SPULE_OK;
+    };
+    struct ProfScope {
+        NemoChonkEngine* eng;
+        ProfScope(NemoChonkEngine* e, ProfCat c) : eng(e) { eng->prof_begin(c); }
+        ~ProfScope() { eng->prof_end(); }
+    };
     const auto t0 = std::chrono::steady_clock::now();
+
+    // Encode all images (if any) into a temporary device buffer before trunk chunks.
+    float* d_all_img_embeds = nullptr;
+    struct ImgEmbedsGuard {
+        NemoChonkEngine* eng = nullptr;
+        float*& ptr;
+        ~ImgEmbedsGuard() noexcept {
+            if (ptr) {
+                eng->sync_stream();
+                (void)hipFree(ptr);
+                ptr = nullptr;
+            }
+        }
+    } img_guard{this, d_all_img_embeds};
+
+    std::vector<EncodedImageSpan> img_spans;
+    if (!valid_imgs.empty()) {
+        const size_t D_text = cfg_.hidden_size;
+        const size_t emb_bytes = total_img_embeds * D_text * sizeof(float);
+        void* raw = nullptr;
+        const hipError_t mrc = hipMalloc(&raw, emb_bytes);
+        SpuleStatus alloc_st = SPULE_OK;
+        if (mrc != hipSuccess) {
+            err = std::string("hipMalloc failed for image embeddings (") +
+                  std::to_string(emb_bytes) + " B): " + hipGetErrorString(mrc);
+            alloc_st = SPULE_ERR_OUT_OF_MEMORY;
+        } else {
+            d_all_img_embeds = static_cast<float*>(raw);
+        }
+        const SpuleStatus synced_alloc = sync_tp_vision_status(alloc_st, "image_embed_alloc");
+        if (synced_alloc != SPULE_OK) return synced_alloc;
+
+        VisionDenseCallbacks dense_cb;
+        dense_cb.single = [this](strix_weights w, const float* d_in, float* d_out,
+                                 int rows, int in_dim, int out_dim, std::string& e) {
+            return run_dense_exl3(w, d_in, d_out, rows, in_dim, out_dim, e, false, 0.0f, false);
+        };
+        dense_cb.batch = [this](const strix_weights* ws, float* const* outs, const int* odims,
+                                int count, const float* d_in, int rows, int in_dim, std::string& e) {
+            return run_dense_exl3_batch(ws, outs, odims, count, d_in, rows, in_dim, e, nullptr, false);
+        };
+
+        img_spans.reserve(valid_imgs.size());
+        size_t emb_cursor = 0u;
+        for (const ValidatedVisionImage& vi : valid_imgs) {
+            if (tp_size_ > 1u) {
+                uint8_t cflag = (tp_rank_ == 0u && is_cancelled(cancel)) ? 1u : 0u;
+                if (comm_->broadcast_host(&cflag, 1u, 0u) != SPULE_OK) {
+                    err = "TP vision cancel broadcast failed";
+                    return fail_hip();
+                }
+                if (cflag != 0u) {
+                    sync_stream();
+                    if (stats) stats->cached_tokens = session.pos;
+                    return SPULE_ERR_CANCELLED;
+                }
+            } else if (is_cancelled(cancel)) {
+                sync_stream();
+                if (stats) stats->cached_tokens = session.pos;
+                return SPULE_ERR_CANCELLED;
+            }
+
+            float* dst_emb = d_all_img_embeds + emb_cursor * D_text;
+            SpuleStatus vst = SPULE_OK;
+            {
+                ProfScope prof_vis(this, PROF_VISION);
+                vst = vision_.encode_image(images[vi.index], dst_emb, dense_cb, stream_, err);
+            }
+            const SpuleStatus synced_enc = sync_tp_vision_status(vst, "encode_image");
+            if (synced_enc != SPULE_OK) return synced_enc;
+
+            img_spans.push_back(EncodedImageSpan{
+                dst_emb,
+                vi.offset + extra,
+                vi.hm,
+                vi.wm,
+            });
+            emb_cursor += static_cast<size_t>(vi.hm) * static_cast<size_t>(vi.wm);
+        }
+    }
+
     for (size_t off = 0; off < total; off += prefill_chunk_) {
         // Check cancellation symmetrically across both ranks at every chunk boundary so
         // TP=2 never breaks lockstep or triggers an asymmetric RDMA timeout.
@@ -5047,31 +5428,37 @@ SpuleStatus NemoChonkEngine::prefill(
             }
             if (cflag != 0u) {
                 sync_stream();
+                if (off > 0u) session.poisoned = true;
                 if (stats) stats->cached_tokens = session.pos;
                 return SPULE_ERR_CANCELLED;
             }
         } else if (is_cancelled(cancel)) {
             sync_stream();
+            if (off > 0u) session.poisoned = true;
             if (stats) stats->cached_tokens = session.pos;
             return SPULE_ERR_CANCELLED;
         }
+        session.has_pending_logits = false;
         const int chunk = static_cast<int>(std::min<size_t>(prefill_chunk_, total - off));
         const bool is_last = (off + static_cast<size_t>(chunk) == total);
         const uint32_t* ptr = src_tokens + off;
 
         if (mtp_.present && session.pos > 0) {
-            if (!forward_mtp_cache_only(session, ptr, 1, session.d_last_hidden, err)) {
+            if (!forward_mtp_cache_only(session, ptr, 1, session.d_last_hidden, err,
+                                        img_spans.data(), img_spans.size(), off)) {
                 return fail_hip();
             }
         }
         if (!forward_trunk_chunk(session, ptr, chunk, is_last, false, false,
                                  is_last ? session.d_last_logits : nullptr,
                                  mtp_.present ? d_chunk_h_ : nullptr,
-                                 err)) {
+                                 err,
+                                 img_spans.data(), img_spans.size(), off)) {
             return fail_hip();
         }
         if (mtp_.present && chunk > 1) {
-            if (!forward_mtp_cache_only(session, ptr + 1, chunk - 1, d_chunk_h_, err)) {
+            if (!forward_mtp_cache_only(session, ptr + 1, chunk - 1, d_chunk_h_, err,
+                                        img_spans.data(), img_spans.size(), off + 1u)) {
                 return fail_hip();
             }
         }

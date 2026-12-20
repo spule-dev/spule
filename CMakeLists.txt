@@ -140,12 +140,14 @@ add_library(spule_core STATIC
   core/kernels/exl3_q1s_head.hip
   core/kernels/gdp.hip
   core/kernels/mqa_indexer.hip
+  core/kernels/vision_ops.hip
   core/loader/json_lite.cpp
   core/loader/safetensors_mmap.cpp
   core/loader/hf_config.cpp
   core/loader/exl3_loader.cpp
   core/loader/expert_bank_packer.cpp
   core/models/nemochonk_model.cpp
+  core/models/nemochonk_vision.cpp
 )
 add_library(spule::core ALIAS spule_core)
 
@@ -278,6 +280,19 @@ if(SPULE_BUILD_TESTS)
   )
   add_test(NAME tp2_parity COMMAND spule_test_tp2_parity)
   set_tests_properties(tp2_parity PROPERTIES LABELS gpu TIMEOUT 600)
+
+  add_executable(spule_test_vision_ops tests/gpu/test_vision_ops.hip)
+  target_include_directories(spule_test_vision_ops
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/core"
+  )
+  target_link_libraries(spule_test_vision_ops PRIVATE spule_core)
+  target_compile_options(spule_test_vision_ops PRIVATE -O3 -ffp-contract=off -Wno-unused-command-line-argument)
+  set_target_properties(spule_test_vision_ops PROPERTIES
+    BUILD_RPATH "${_spule_rpath}"
+  )
+  add_test(NAME vision_ops COMMAND spule_test_vision_ops)
+  set_tests_properties(vision_ops PROPERTIES LABELS gpu TIMEOUT 300)
 
   if(SPULE_HAVE_RDMA)
     add_executable(spule_test_rdma tests/rdma/test_rdma_comm.hip)

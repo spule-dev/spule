@@ -7,8 +7,10 @@ description = "OpenAI-compatible HTTP/SSE serving layer for the spule engine"
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http-body-util = "0.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 minijinja = { version = "3", default-features = false, features = ["builtins", "serde", "loop_controls", "json", "unicode", "multi_template", "std_collections", "preserve_order"] }
 minijinja-contrib = { version = "3", default-features = false, features = ["pycompat"] }
 serde = { version = "1", features = ["derive"] }

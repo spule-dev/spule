@@ -118,6 +118,7 @@ fn run_case(engine: &EngineHandle, prompt: Vec<u32>, gen_tokens: usize) -> Resul
         .submit(GenerationRequest {
             id: "bench".into(),
             prompt,
+            images: Vec::new(),
             max_tokens: gen_tokens,
             sampling: SamplingParams::greedy(),
             stop: Vec::new(),

@@ -17,6 +17,55 @@
 
 use std::fmt;
 use std::sync::atomic::AtomicU8;
+use std::sync::Arc;
+
+/// Content-addressed identity of one image embedded inside a prompt token sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageKey {
+    /// Start index of the image's expanded token span in the prompt.
+    pub token_offset: usize,
+    /// Number of prompt tokens occupied by the image (`hm * (wm + 1)`).
+    pub token_span: usize,
+    pub width: u32,
+    pub height: u32,
+    /// SHA-256 over `(width, height, rgb_bytes)`.
+    pub content_hash: [u8; 32],
+}
+
+/// A decoded, resized RGB8 image placed at a specific offset inside a prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedImage {
+    pub rgb_bytes: Arc<[u8]>,
+    pub width: u32,
+    pub height: u32,
+    pub token_offset: usize,
+    pub token_span: usize,
+    pub content_hash: [u8; 32],
+}
+
+impl PreparedImage {
+    pub fn key(&self) -> ImageKey {
+        ImageKey {
+            token_offset: self.token_offset,
+            token_span: self.token_span,
+            width: self.width,
+            height: self.height,
+            content_hash: self.content_hash,
+        }
+    }
+
+    /// Returns a copy with `token_offset` shifted relative to `slice_start`.
+    pub fn shifted(&self, slice_start: usize) -> Self {
+        Self {
+            rgb_bytes: Arc::clone(&self.rgb_bytes),
+            width: self.width,
+            height: self.height,
+            token_offset: self.token_offset - slice_start,
+            token_span: self.token_span,
+            content_hash: self.content_hash,
+        }
+    }
+}
 
 /// Sampling parameters, as in `SpuleSamplingParams`. `temperature == 0` is greedy.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -78,6 +127,7 @@ pub struct ModelInfo {
     pub name: String,
     pub max_context: usize,
     pub has_mtp: bool,
+    pub has_vision: bool,
     /// Largest number of tokens one decode step can return.
     pub max_tokens_per_step: usize,
 }
@@ -142,6 +192,25 @@ pub trait Backend {
         tokens: &[u32],
         cancel: &AtomicU8,
     ) -> Result<(), BackendError>;
+
+    /// Appends `tokens` together with pre-resized images whose `token_offset` is
+    /// relative to `tokens`. Default implementation delegates to [`Self::prefill`]
+    /// when `images` is empty and rejects non-empty images.
+    fn prefill_multimodal(
+        &mut self,
+        session: &mut Self::Session,
+        tokens: &[u32],
+        images: &[PreparedImage],
+        cancel: &AtomicU8,
+    ) -> Result<(), BackendError> {
+        if images.is_empty() {
+            self.prefill(session, tokens, cancel)
+        } else {
+            Err(BackendError::InvalidArgument(
+                "vision prefill is not supported by this backend".into(),
+            ))
+        }
+    }
 
     /// Produces the next token(s) into `out`.
     ///

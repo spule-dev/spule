@@ -3,6 +3,7 @@
 
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -33,6 +34,7 @@ void print_usage(const char* prog) {
         "          [--run-model <dir>] [--prompt-tokens <csv>] [--prompt-file <path>] [--prefill-len <N>]\n"
         "          [--max-tokens <N>] [--max-context <N>] [--mtp <drafts>] [--prefix-cache-len <N>]\n"
         "          [--eos-token <id>] [--kv-fp16] [--verify-mtp] [--test-fork]\n"
+        "          [--enable-vision] [--image-ppm <path>]\n"
         "          [--world-size <1|2>] [--rank <0|1>] [--rdma-peer <host:port|:port>]\n"
         "          [--rdma-rails <N>] [--worker] [--repeat <N>]\n",
         prog);
@@ -307,6 +309,7 @@ struct RunModelOptions {
     std::string prompt_csv;
     std::string prompt_file;
     std::string rdma_peer;
+    std::string image_ppm;
     size_t prefill_len = 0;
     uint32_t max_tokens = 32;
     uint32_t max_context = 4096;
@@ -320,8 +323,93 @@ struct RunModelOptions {
     bool kv_fp8 = true;
     bool verify_mtp = false;
     bool test_fork = false;
+    bool enable_vision = false;
     bool worker = false;
 };
+
+struct LoadedPpm {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<uint8_t> rgb;
+};
+
+bool load_ppm_p6(const std::string& path, LoadedPpm& out, std::string& err) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        err = "failed to open PPM file: " + path;
+        return false;
+    }
+    auto next_tok = [&](std::string& tok, bool allow_trailing_comment) -> bool {
+        tok.clear();
+        char ch = 0;
+        while (ifs.get(ch)) {
+            if (ch == '#') {
+                while (ifs.get(ch) && ch != '\n') {}
+                continue;
+            }
+            if (!std::isspace(static_cast<unsigned char>(ch))) {
+                tok.push_back(ch);
+                break;
+            }
+        }
+        if (tok.empty()) return false;
+        while (ifs.get(ch)) {
+            if (std::isspace(static_cast<unsigned char>(ch))) {
+                return true;
+            }
+            if (ch == '#') {
+                if (!allow_trailing_comment) return false;
+                while (ifs.get(ch) && ch != '\n') {}
+                return true;
+            }
+            if (tok.size() >= 32u) return false;
+            tok.push_back(ch);
+        }
+        // Require a delimiter whitespace byte after maxval before raw binary pixels.
+        return allow_trailing_comment;
+    };
+    std::string magic, w_s, h_s, max_s;
+    if (!next_tok(magic, true) || magic != "P6" ||
+        !next_tok(w_s, true) || !next_tok(h_s, true) || !next_tok(max_s, false)) {
+        err = "invalid P6 PPM header in " + path;
+        return false;
+    }
+    auto parse_u32_strict = [](const std::string& s, uint32_t& val) -> bool {
+        if (s.empty()) return false;
+        uint32_t tmp = 0u;
+        const char* first = s.data();
+        const char* last = s.data() + s.size();
+        const auto res = std::from_chars(first, last, tmp, 10);
+        if (res.ec != std::errc{} || res.ptr != last) return false;
+        val = tmp;
+        return true;
+    };
+    uint32_t w = 0u, h = 0u, maxv = 0u;
+    if (!parse_u32_strict(w_s, w) || !parse_u32_strict(h_s, h) || !parse_u32_strict(max_s, maxv) ||
+        w == 0u || h == 0u || maxv != 255u || w > 16384u || h > 16384u) {
+        err = "unsupported PPM dimensions/maxval in " + path;
+        return false;
+    }
+    const size_t rgb_bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 3u;
+    const std::streampos data_pos = ifs.tellg();
+    ifs.seekg(0, std::ios::end);
+    const std::streampos end_pos = ifs.tellg();
+    if (data_pos < 0 || end_pos < data_pos ||
+        static_cast<uint64_t>(end_pos - data_pos) < static_cast<uint64_t>(rgb_bytes)) {
+        err = "truncated PPM pixel data in " + path;
+        return false;
+    }
+    ifs.seekg(data_pos);
+    out.width = w;
+    out.height = h;
+    out.rgb.resize(rgb_bytes);
+    ifs.read(reinterpret_cast<char*>(out.rgb.data()), static_cast<std::streamsize>(rgb_bytes));
+    if (!ifs || static_cast<size_t>(ifs.gcount()) != rgb_bytes) {
+        err = "truncated PPM pixel data in " + path;
+        return false;
+    }
+    return true;
+}
 
 std::vector<uint32_t> parse_csv_tokens(const std::string& csv) {
     std::vector<uint32_t> out;
@@ -342,6 +430,7 @@ std::vector<uint32_t> parse_csv_tokens(const std::string& csv) {
 int run_decode_once(
     SpuleEngine* engine,
     const std::vector<uint32_t>& prompt,
+    const std::vector<SpuleImageInput>& images,
     uint32_t max_tokens,
     size_t prefix_cache_len,
     int64_t eos_token,
@@ -352,7 +441,7 @@ int run_decode_once(
     uint32_t& decode_steps) {
     SpuleSession* sess = nullptr;
     SpuleDecodeStats pf_stats{};
-    if (prefix_cache_len > 0 && prefix_cache_len < prompt.size()) {
+    if (prefix_cache_len > 0 && prefix_cache_len < prompt.size() && images.empty()) {
         SpuleSession* base = nullptr;
         if (spule_session_create(engine, &base) != SPULE_OK) {
             std::fprintf(stderr, "spule_session_create (base) failed\n");
@@ -387,7 +476,10 @@ int run_decode_once(
             std::fprintf(stderr, "spule_session_create failed\n");
             return 1;
         }
-        const SpuleStatus pst = spule_prefill(sess, prompt.data(), prompt.size(), nullptr, &pf_stats);
+        const SpuleStatus pst = images.empty()
+            ? spule_prefill(sess, prompt.data(), prompt.size(), nullptr, &pf_stats)
+            : spule_prefill_multimodal(sess, prompt.data(), prompt.size(),
+                                       images.data(), images.size(), nullptr, &pf_stats);
         if (pst != SPULE_OK) {
             std::fprintf(stderr, "spule_prefill failed: %s\n", spule_status_str(pst));
             spule_session_destroy(sess);
@@ -516,6 +608,78 @@ int run_model(const RunModelOptions& opt) {
         prompt = std::move(expanded);
     }
 
+    LoadedPpm ppm;
+    std::vector<SpuleImageInput> images;
+    const bool enable_vision = opt.enable_vision || !opt.image_ppm.empty();
+    if (!opt.image_ppm.empty() && opt.worker) {
+        std::fprintf(stderr, "--image-ppm cannot be combined with --worker (pass --enable-vision on worker)\n");
+        return 1;
+    }
+    if (!opt.image_ppm.empty() && opt.prefix_cache_len > 0) {
+        std::fprintf(stderr, "--image-ppm cannot be combined with --prefix-cache-len\n");
+        return 1;
+    }
+    if (!opt.image_ppm.empty()) {
+        std::string perr;
+        if (!load_ppm_p6(opt.image_ppm, ppm, perr)) {
+            std::fprintf(stderr, "%s\n", perr.c_str());
+            return 1;
+        }
+        spule::loader::HfModelConfig hcfg;
+        if (!spule::loader::load_hf_config(opt.model_dir, hcfg, perr) || !hcfg.has_vision) {
+            std::fprintf(stderr, "model does not support vision: %s\n", perr.c_str());
+            return 1;
+        }
+        const uint32_t eff = hcfg.vision_patch_size * hcfg.spatial_merge_size;
+        if (eff == 0 || (ppm.width % eff) != 0 || (ppm.height % eff) != 0 ||
+            ppm.width > hcfg.vision_image_size || ppm.height > hcfg.vision_image_size) {
+            std::fprintf(stderr, "PPM %ux%u must be divisible by %u and <= %u\n",
+                         ppm.width, ppm.height, eff, hcfg.vision_image_size);
+            return 1;
+        }
+        const uint32_t hm = ppm.height / eff;
+        const uint32_t wm = ppm.width / eff;
+        std::vector<uint32_t> img_seq;
+        img_seq.reserve(static_cast<size_t>(hm) * (wm + 1u));
+        for (uint32_t r = 0; r < hm; ++r) {
+            for (uint32_t c = 0; c < wm; ++c) img_seq.push_back(hcfg.image_token_id);
+            img_seq.push_back((r + 1u < hm) ? hcfg.image_break_token_id : hcfg.image_end_token_id);
+        }
+        // Replace single image_token_id placeholder in prompt, or insert after BOS.
+        size_t pos = prompt.size();
+        size_t img_tok_count = 0u;
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            if (prompt[i] == hcfg.image_token_id) {
+                if (img_tok_count == 0u) pos = i;
+                ++img_tok_count;
+            }
+        }
+        if (img_tok_count > 1u) {
+            std::fprintf(stderr, "prompt contains %zu image_token_id placeholders; --image-ppm supports at most 1\n",
+                         img_tok_count);
+            return 1;
+        }
+        if (pos < prompt.size()) {
+            prompt.erase(prompt.begin() + static_cast<std::ptrdiff_t>(pos));
+            prompt.insert(prompt.begin() + static_cast<std::ptrdiff_t>(pos),
+                          img_seq.begin(), img_seq.end());
+        } else {
+            pos = std::min<size_t>(1u, prompt.size());
+            prompt.insert(prompt.begin() + static_cast<std::ptrdiff_t>(pos),
+                          img_seq.begin(), img_seq.end());
+        }
+        if (pos > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+            std::fprintf(stderr, "image token offset exceeds uint32_t range\n");
+            return 1;
+        }
+        SpuleImageInput im{};
+        im.rgb_bytes = ppm.rgb.data();
+        im.width = ppm.width;
+        im.height = ppm.height;
+        im.token_offset = static_cast<uint32_t>(pos);
+        images.push_back(im);
+    }
+
     if (opt.worker) {
         auto run_worker_once = [&](uint32_t drafts) -> int {
             SpuleEngineConfig cfg{};
@@ -528,6 +692,7 @@ int run_model(const RunModelOptions& opt) {
             cfg.rdma_rails = opt.rdma_rails;
             cfg.kv_fp8 = opt.kv_fp8 ? 1u : 0u;
             cfg.enable_mtp = drafts > 0 ? 1u : 0u;
+            cfg.enable_vision = enable_vision ? 1u : 0u;
             cfg.mtp_drafts = drafts;
             const SpuleStatus wst = spule_run_worker(&cfg);
             if (wst != SPULE_OK) {
@@ -555,6 +720,7 @@ int run_model(const RunModelOptions& opt) {
         cfg.rdma_rails = opt.rdma_rails;
         cfg.kv_fp8 = opt.kv_fp8 ? 1u : 0u;
         cfg.enable_mtp = drafts > 0 ? 1u : 0u;
+        cfg.enable_vision = enable_vision ? 1u : 0u;
         cfg.mtp_drafts = drafts;
 
         const auto tl0 = Clock::now();
@@ -569,11 +735,12 @@ int run_model(const RunModelOptions& opt) {
         SpuleEngineInfo info{};
         (void)spule_info(engine, &info);
         std::printf(
-            "run-model: name=\"%s\" type=\"%s\" vocab=%u max_ctx=%u tp=%u/%u kv_fp8=%u has_mtp=%u drafts=%u "
+            "run-model: name=\"%s\" type=\"%s\" vocab=%u max_ctx=%u tp=%u/%u kv_fp8=%u has_mtp=%u has_vision=%u drafts=%u "
             "load_ms=%.2f weight_bytes=%.2f GiB pool_bytes=%.2f GiB\n",
             info.model_name, info.model_type, info.vocab_size, info.max_context,
             info.rank, info.world_size,
-            static_cast<unsigned>(info.kv_fp8), static_cast<unsigned>(info.has_mtp), drafts,
+            static_cast<unsigned>(info.kv_fp8), static_cast<unsigned>(info.has_mtp),
+            static_cast<unsigned>(info.has_vision), drafts,
             ms_since(tl0, tl1),
             static_cast<double>(info.weight_bytes) / kBytesPerGiB,
             static_cast<double>(info.pool_bytes) / kBytesPerGiB);
@@ -582,7 +749,7 @@ int run_model(const RunModelOptions& opt) {
         for (uint32_t rep = 0; rep < opt.repeat; ++rep) {
             uint32_t decode_steps = 0;
             rc = run_decode_once(
-                engine, prompt, opt.max_tokens, opt.prefix_cache_len, opt.eos_token,
+                engine, prompt, images, opt.max_tokens, opt.prefix_cache_len, opt.eos_token,
                 test_fork && rep == 0, out_toks, stats, wall_dec_ms, decode_steps);
             if (rc != 0) break;
 
@@ -718,6 +885,11 @@ int main(int argc, char** argv) {
             run_opt.verify_mtp = true;
         } else if (std::strcmp(argv[i], "--test-fork") == 0) {
             run_opt.test_fork = true;
+        } else if (std::strcmp(argv[i], "--enable-vision") == 0) {
+            run_opt.enable_vision = true;
+        } else if (std::strcmp(argv[i], "--image-ppm") == 0 && i + 1 < argc) {
+            run_opt.image_ppm = argv[++i];
+            run_opt.enable_vision = true;
         } else if (std::strcmp(argv[i], "--world-size") == 0 && i + 1 < argc) {
             run_opt.world_size = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         } else if (std::strcmp(argv[i], "--rank") == 0 && i + 1 < argc) {
