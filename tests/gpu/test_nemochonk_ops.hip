@@ -1040,6 +1040,73 @@ bool test_mqa_and_indexer() {
         }
     }
 
+    // Part D: TP=2 MQA n_heads=8 fastpaths (WMMA f16/fp8 prefill + split-KV f16/fp8 decode)
+    {
+        const int h8 = 8;
+        const int kv_len = 2500;
+        const int top_k = 2048;
+        std::vector<float> h_k(static_cast<size_t>(kv_len) * head_dim);
+        std::vector<float> h_v(static_cast<size_t>(kv_len) * head_dim);
+        for (auto& x : h_k) x = rand_f32(rng, -0.5f, 0.5f);
+        for (auto& x : h_v) x = rand_f32(rng, -0.5f, 0.5f);
+
+        DevBuf<float> d_k, d_v;
+        DevBuf<uint16_t> d_kc16, d_vc16;
+        DevBuf<uint8_t> d_kvc8;
+        CHECK(d_k.upload(h_k) && d_v.upload(h_v));
+        CHECK(d_kc16.alloc(static_cast<size_t>(kv_len) * head_dim) &&
+              d_vc16.alloc(static_cast<size_t>(kv_len) * head_dim));
+        CHECK(d_kvc8.alloc(static_cast<size_t>(kv_len) * kFp8KvRowBytes));
+        CHECK(launch_kv_cache_append_fp16(d_k.ptr, d_v.ptr, d_kc16.ptr, d_vc16.ptr, 0, kv_len, head_dim, nullptr));
+        CHECK(launch_kv_cache_append_fp8(d_k.ptr, d_v.ptr, d_kvc8.ptr, 0, kv_len, head_dim, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+
+        std::vector<uint8_t> raw_kv8;
+        CHECK(d_kvc8.download(raw_kv8));
+        auto k8_deq = cpu_dequant_kv_fp8(raw_kv8, kv_len, false);
+        auto v8_deq = cpu_dequant_kv_fp8(raw_kv8, kv_len, true);
+
+        for (int nt : {1, 4, 16}) {
+            const int pos0 = kv_len - nt;
+            std::vector<float> h_q(static_cast<size_t>(nt) * h8 * head_dim);
+            for (auto& x : h_q) x = rand_f32(rng, -0.8f, 0.8f);
+            std::vector<int32_t> h_idx(static_cast<size_t>(nt) * top_k);
+            for (int t = 0; t < nt; ++t) {
+                for (int k = 0; k < top_k; ++k) {
+                    h_idx[static_cast<size_t>(t) * top_k + k] = (k * 7 + t * 13) % (pos0 + t + 1);
+                }
+            }
+            DevBuf<float> d_q, d_out;
+            DevBuf<int32_t> d_idx;
+            CHECK(d_q.upload(h_q) && d_idx.upload(h_idx) && d_out.alloc(h_q.size()));
+
+            auto ref16 = cpu_mqa_f32(h_q, h_k, h_v, &h_idx, pos0, nt, h8, head_dim, top_k, mqa_scale);
+            auto ref8 = cpu_mqa_f32(h_q, k8_deq, v8_deq, &h_idx, pos0, nt, h8, head_dim, top_k, mqa_scale);
+
+            CHECK(launch_mqa_attention(d_q.ptr, d_kc16.ptr, d_vc16.ptr, d_idx.ptr, d_out.ptr,
+                                       pos0, nt, h8, head_dim, top_k, mqa_scale,
+                                       nullptr, false, &split_sc, true));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> got16;
+            CHECK(d_out.download(got16));
+            const Metrics m16 = compare_vec(got16, ref16);
+            std::printf("  mqa_tp2_h8_fp16 (kv=%d, topk=%d, N=%d): max_abs=%.3e cos=%.8f\n",
+                        kv_len, top_k, nt, m16.max_abs, m16.cos);
+            CHECK(m16.finite && m16.cos > 0.9995);
+
+            CHECK(launch_mqa_attention_fp8(d_q.ptr, d_kvc8.ptr, d_idx.ptr, d_out.ptr,
+                                           pos0, nt, h8, head_dim, top_k, mqa_scale,
+                                           nullptr, &split_sc, true));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> got8;
+            CHECK(d_out.download(got8));
+            const Metrics m8 = compare_vec(got8, ref8);
+            std::printf("  mqa_tp2_h8_fp8  (kv=%d, topk=%d, N=%d): max_abs=%.3e cos=%.8f\n",
+                        kv_len, top_k, nt, m8.max_abs, m8.cos);
+            CHECK(m8.finite && m8.cos > 0.9995);
+        }
+    }
+
     return true;
 }
 

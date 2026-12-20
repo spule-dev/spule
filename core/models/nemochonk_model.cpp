@@ -2161,6 +2161,14 @@ bool NemoChonkEngine::run_trunk_layer_post_mixer(size_t il, int n_tokens, std::s
             }
             if (aux_joined) *aux_joined = true;
         }
+        if (tp_size_ > 1u && !routed_ready) {
+            prof_end();
+            if (!all_reduce_pair_checked(d_latent_out_, static_cast<size_t>(n_tokens) * latent,
+                                         nullptr, 0u, "trunk_moe_latent", err)) {
+                return false;
+            }
+            prof_begin(PROF_MOE_ROUTER_SHARED);
+        }
         const float* routed_src = d_latent_out_;
         if (tp_size_ > 1u) {
             if (!kernels::launch_rmsnorm_slice(
@@ -2454,19 +2462,14 @@ bool NemoChonkEngine::run_trunk_segment(
 
         bool aux_joined = false;
         bool post_ok = false;
-        if (tp_size_ > 1u && L.spec.ffn == loader::FfnType::Moe) {
-            if (parallel_moe) {
-                if (hipStreamWaitEvent(stream_, ev_join_, 0) != hipSuccess) {
-                    err = "GDP+MoE TP aux-stream join failed";
-                    return false;
-                }
-                aux_guard.disarm();
-                aux_joined = true;
-            } else {
-                if (!launch_moe_routed_branch(L.moe, d_shortcut_, n_tokens, L.moe_slot, false, err,
-                                              false)) {
-                    return false;
-                }
+        // When TP=2 runs routed MoE concurrently on aux_stream_ (parallel_moe), keep aux_stream_
+        // running across GDP o_proj's AllReduce, HC write/read, and shared_w1/w2 so the tail of
+        // routed MoE overlaps both the USB4 RDMA wait and the shared expert branch (late-join).
+        // When aux_stream_ is disabled (serial/profile), coalesce d_upd_ + d_latent_out_ instead.
+        if (tp_size_ > 1u && L.spec.ffn == loader::FfnType::Moe && !parallel_moe) {
+            if (!launch_moe_routed_branch(L.moe, d_shortcut_, n_tokens, L.moe_slot, false, err,
+                                          false)) {
+                return false;
             }
             const size_t latent = static_cast<size_t>(cfg_.moe_expert_latent_dim);
             if (!all_reduce_pair_checked(d_upd_, static_cast<size_t>(n_tokens) * D,
