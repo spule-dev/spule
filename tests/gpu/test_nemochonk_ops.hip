@@ -1661,9 +1661,9 @@ bool test_review_regressions() {
         std::printf("  reg_f16_linear_dual (3072->16+32, N=1..4/16/fallback + guards): ok\n");
     }
 
-    // (12) M4.0.5: GDP conv1d step_mixed_out + snapshot_first_only replay (N=1,2,4) bit-exact
-    {
-        const int N = 4, H = 4, D = 128, V = 128, P = 2, conv_k = 4;
+    // (12) M4.0.5 + M4.0.8: GDP conv1d step_mixed_out + snapshot_first_only replay (P=2,3, N=1,2,4) bit-exact
+    for (int P : {2, 3}) {
+        const int N = 4, H = 4, D = 128, V = 128, conv_k = 4;
         const int q_dim = H * D, k_dim = H * P * D, v_dim = H * P * V;
         const int C = q_dim + k_dim + v_dim;
         const float decay_min = 0.0f;
@@ -1753,14 +1753,14 @@ bool test_review_regressions() {
                 if (nt == 2) CHECK(got_snap0[i] == full_snaps[i]);
             }
         }
-        std::printf("  reg_gdp_snapshot_first_only_replay (conv step_mixed_out + N=1,2,4 bit-exact): ok\n");
+        std::printf("  reg_gdp_snapshot_first_only_replay (P=%d, conv step_mixed_out + N=1,2,4 bit-exact): ok\n", P);
     }
 
-    // (13) M4.0.7: GDP P=2 fused fastpath vs CPU ref (N=1,2,4, update_state=true/false, N=0) & P=1 fallback
+    // (13) M4.0.7 + M4.0.8: GDP P=2,3 fused fastpaths vs CPU ref (N=0..4, update=0/1, Vec4=0/1) & P=1 fallback
     {
         const int H = 4, D = 128, V = 64;
         const float decay_min = -4.0f;
-        for (int P : {1, 2}) {
+        for (int P : {1, 2, 3}) {
             const int q_dim = H * D, k_dim = H * P * D, v_dim = H * P * V;
             const int C = q_dim + k_dim + v_dim;
             std::vector<float> ssm_a(H), dt_bias(H), init_ssm(static_cast<size_t>(H) * D * V);
@@ -1814,7 +1814,7 @@ bool test_review_regressions() {
                 CHECK(ms1.finite && ms1.max_abs < 1e-5);
 
                 // Exercise Vec4=false scalar state load/store path via +1-float unaligned ssm_state
-                if (P == 2 && N == 3) {
+                if ((P == 2 || P == 3) && N == 3) {
                     std::vector<float> pad_ssm(init_ssm.size() + 1, 0.0f);
                     std::copy(init_ssm.begin(), init_ssm.end(), pad_ssm.begin() + 1);
                     DevBuf<float> d_ssm_unaligned;
@@ -1843,7 +1843,7 @@ bool test_review_regressions() {
             CHECK(d_ssm0.download(got_ssm0));
             CHECK(got_ssm0 == init_ssm);
         }
-        std::printf("  reg_gdp_p2_fastpath_and_p1_fallback (N=0..4, update=0/1, Vec4=0/1 vs CPU): ok\n");
+        std::printf("  reg_gdp_p2_p3_fastpath_and_p1_fallback (N=0..4, update=0/1, Vec4=0/1 vs CPU): ok\n");
     }
 
     return true;

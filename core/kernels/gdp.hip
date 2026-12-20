@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 namespace spule::kernels {
 namespace {
@@ -156,7 +157,7 @@ __global__ void gdp_conv1d_silu_kernel(const float* __restrict__ q_in,
 constexpr int kGdpD = 128;
 constexpr int kGdpColChunk = 8;
 
-template <bool Vec4>
+template <bool Vec4, int FixedP = 0>
 __launch_bounds__(128, 4) __global__
     void gdp_recurrence_kernel(const float* __restrict__ mixed_qkv,
                                const float* __restrict__ alpha_proj,
@@ -183,9 +184,10 @@ __launch_bounds__(128, 4) __global__
     const int wave = tid >> 5;                      // 0..3
     const int lane = tid & 31;                      // 0..31
 
+    const int eff_p = (FixedP > 0) ? FixedP : n_householder;
     const int q_dim = n_heads * kGdpD;
-    const int k_dim = n_heads * n_householder * kGdpD;
-    const int v_dim = n_heads * n_householder * v_head_dim;
+    const int k_dim = n_heads * eff_p * kGdpD;
+    const int v_dim = n_heads * eff_p * v_head_dim;
     const int channels = q_dim + k_dim + v_dim;
 
     float s_row[kGdpColChunk];
@@ -211,119 +213,111 @@ __launch_bounds__(128, 4) __global__
         }
     }
 
-    __shared__ float s_norm_red[2][3][4];
-    __shared__ float s_v[2][2][kGdpColChunk];
-    __shared__ float s_wave_red[2][4][kGdpColChunk + 1];
-    __shared__ float s_q_red[2][4][kGdpColChunk + 1];
+    constexpr int kNormSlots = (FixedP > 0) ? (FixedP + 1) : 1;
+    __shared__ float s_norm_red[2][kNormSlots][4];
+    __shared__ float s_delta[kGdpColChunk];
+    __shared__ float s_wave_red[4][kGdpColChunk + 1];
 
     const float a_val = ssm_a[hi];  // precomputed -expf(A_log[hi])
     const float dt_b_val = ssm_dt_b[hi];
     const float q_scale = rsqrtf(static_cast<float>(kGdpD));
     constexpr float kL2Eps = 1e-6f;
 
-    if (n_householder == 2 && n_tokens > 0) {
-        struct TokStage {
-            float k0_raw, k1_raw, q_raw;
-            float decay, beta0, beta1;
-        };
-        auto stage_tok = [&](int t) -> TokStage {
+    if constexpr (FixedP > 0) {
+        for (int t = 0; t < n_tokens; ++t) {
             const int tb = t & 1;
             const float* mix_t = mixed_qkv + static_cast<std::size_t>(t) * channels;
             const float alpha_raw = alpha_proj[static_cast<std::size_t>(t) * n_heads + hi];
             const std::size_t beta_base =
-                static_cast<std::size_t>(t) * (n_heads * 2) + static_cast<std::size_t>(hi) * 2;
-            const float beta0_raw = beta_proj[beta_base + 0];
-            const float beta1_raw = beta_proj[beta_base + 1];
+                static_cast<std::size_t>(t) * (n_heads * FixedP) +
+                static_cast<std::size_t>(hi) * FixedP;
 
-            if (step_alpha_out != nullptr && blockIdx.y == 0 && tid == 0 && t >= 1 && t + 1 < n_tokens) {
+            if (step_alpha_out != nullptr && blockIdx.y == 0 && tid == 0 && t >= 1 &&
+                t + 1 < n_tokens) {
                 step_alpha_out[static_cast<std::size_t>(t - 1) * n_heads + hi] = alpha_raw;
             }
-            if (step_beta_out != nullptr && blockIdx.y == 0 && t >= 1 && t + 1 < n_tokens) {
-                if (tid == 0) {
-                    step_beta_out[static_cast<std::size_t>(t - 1) * (n_heads * 2) + hi * 2 + 0] = beta0_raw;
-                } else if (tid == 1) {
-                    step_beta_out[static_cast<std::size_t>(t - 1) * (n_heads * 2) + hi * 2 + 1] = beta1_raw;
+            if (step_beta_out != nullptr && blockIdx.y == 0 && t >= 1 && t + 1 < n_tokens &&
+                tid < FixedP) {
+                step_beta_out[static_cast<std::size_t>(t - 1) * (n_heads * FixedP) +
+                              hi * FixedP + tid] = beta_proj[beta_base + tid];
+            }
+
+            // Load k[0..FixedP-1] and q ONCE and batch all (FixedP + 1) L2 norms into ONE barrier
+            // (cuts 4 -> 1 norm barriers/token with zero duplicate global reads and zero s_v bloat).
+            float k_raw[FixedP];
+#pragma unroll
+            for (int s = 0; s < FixedP; ++s) {
+                const float kr = mix_t[q_dim + (hi * FixedP + s) * kGdpD + tid];
+                k_raw[s] = kr;
+                const float wk = wave32_sum(kr * kr);
+                if (lane == 0) {
+                    s_norm_red[tb][s][wave] = wk;
                 }
             }
-
-            const float k0_raw = mix_t[q_dim + (hi * 2 + 0) * kGdpD + tid];
-            const float k1_raw = mix_t[q_dim + (hi * 2 + 1) * kGdpD + tid];
             const float q_raw = mix_t[hi * kGdpD + tid];
-            if (tid < kGdpColChunk) {
-                s_v[tb][0][tid] = mix_t[q_dim + k_dim + (hi * 2 + 0) * v_head_dim + col_base + tid];
-                s_v[tb][1][tid] = mix_t[q_dim + k_dim + (hi * 2 + 1) * v_head_dim + col_base + tid];
-            }
-
-            const float wk0 = wave32_sum(k0_raw * k0_raw);
-            const float wk1 = wave32_sum(k1_raw * k1_raw);
             const float wq = wave32_sum(q_raw * q_raw);
             if (lane == 0) {
-                s_norm_red[tb][0][wave] = wk0;
-                s_norm_red[tb][1][wave] = wk1;
-                s_norm_red[tb][2][wave] = wq;
+                s_norm_red[tb][FixedP][wave] = wq;
             }
-
             float g = softplus_f(alpha_raw + dt_b_val) * a_val;
             if (decay_min < 0.0f) {
                 g = fminf(fmaxf(g, decay_min), 0.0f);
             }
-            TokStage st;
-            st.k0_raw = k0_raw;
-            st.k1_raw = k1_raw;
-            st.q_raw = q_raw;
-            st.decay = __expf(g);
-            st.beta0 = 1.0f / (1.0f + __expf(-beta0_raw));
-            st.beta1 = 1.0f / (1.0f + __expf(-beta1_raw));
-            return st;
-        };
-
-        TokStage cur = stage_tok(0);
-        __syncthreads();
-        for (int t = 0; t < n_tokens; ++t) {
-            const int tb = t & 1;
-            const float k0_inv = rsqrtf(
-                (s_norm_red[tb][0][0] + s_norm_red[tb][0][1] +
-                 s_norm_red[tb][0][2] + s_norm_red[tb][0][3]) + kL2Eps);
-            const float k1_inv = rsqrtf(
-                (s_norm_red[tb][1][0] + s_norm_red[tb][1][1] +
-                 s_norm_red[tb][1][2] + s_norm_red[tb][1][3]) + kL2Eps);
-            const float q_inv = rsqrtf(
-                (s_norm_red[tb][2][0] + s_norm_red[tb][2][1] +
-                 s_norm_red[tb][2][2] + s_norm_red[tb][2][3]) + kL2Eps);
-            const float k0_val = cur.k0_raw * k0_inv;
-            const float k1_val = cur.k1_raw * k1_inv;
-            const float q_val = cur.q_raw * q_inv * q_scale;
-
-            // Decay + Householder step 0 dot reduction
-#pragma unroll
-            for (int j = 0; j < kGdpColChunk; ++j) {
-                s_row[j] *= cur.decay;
-                const float part = wave32_sum(s_row[j] * k0_val);
-                if (lane == 0) s_wave_red[0][wave][j] = part;
-            }
+            const float decay = __expf(g);
             __syncthreads();
 
-            // Householder step 0 rank-1 update + step 1 dot reduction (eliminates s_delta barrier)
 #pragma unroll
-            for (int j = 0; j < kGdpColChunk; ++j) {
-                const float v_pred = s_wave_red[0][0][j] + s_wave_red[0][1][j] +
-                                     s_wave_red[0][2][j] + s_wave_red[0][3][j];
-                const float delta = cur.beta0 * (s_v[tb][0][j] - v_pred);
-                s_row[j] = fmaf(k0_val, delta, s_row[j]);
-                const float part = wave32_sum(s_row[j] * k1_val);
-                if (lane == 0) s_wave_red[1][wave][j] = part;
-            }
-            __syncthreads();
+            for (int s = 0; s < FixedP; ++s) {
+                const float k_val =
+                    k_raw[s] *
+                    rsqrtf((s_norm_red[tb][s][0] + s_norm_red[tb][s][1] +
+                            s_norm_red[tb][s][2] + s_norm_red[tb][s][3]) + kL2Eps);
+                const float beta = 1.0f / (1.0f + __expf(-beta_proj[beta_base + s]));
+                if (s == 0) {
+#pragma unroll
+                    for (int j = 0; j < kGdpColChunk; ++j) {
+                        s_row[j] *= decay;
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < kGdpColChunk; ++j) {
+                    const float part = wave32_sum(s_row[j] * k_val);
+                    if (lane == 0) s_wave_red[wave][j] = part;
+                }
+                __syncthreads();
 
-            // Householder step 1 rank-1 update + q readout reduction
+                if (tid < kGdpColChunk) {
+                    const float v_pred = s_wave_red[0][tid] + s_wave_red[1][tid] +
+                                         s_wave_red[2][tid] + s_wave_red[3][tid];
+                    const float v_val =
+                        mix_t[q_dim + k_dim + (hi * FixedP + s) * v_head_dim + col_base + tid];
+                    s_delta[tid] = beta * (v_val - v_pred);
+                }
+                __syncthreads();
+
+#pragma unroll
+                for (int j = 0; j < kGdpColChunk; ++j) {
+                    s_row[j] = fmaf(k_val, s_delta[j], s_row[j]);
+                }
+            }
+
+            const float q_val =
+                q_raw *
+                rsqrtf((s_norm_red[tb][FixedP][0] + s_norm_red[tb][FixedP][1] +
+                        s_norm_red[tb][FixedP][2] + s_norm_red[tb][FixedP][3]) + kL2Eps) *
+                q_scale;
 #pragma unroll
             for (int j = 0; j < kGdpColChunk; ++j) {
-                const float v_pred = s_wave_red[1][0][j] + s_wave_red[1][1][j] +
-                                     s_wave_red[1][2][j] + s_wave_red[1][3][j];
-                const float delta = cur.beta1 * (s_v[tb][1][j] - v_pred);
-                s_row[j] = fmaf(k1_val, delta, s_row[j]);
                 const float qpart = wave32_sum(s_row[j] * q_val);
-                if (lane == 0) s_q_red[tb][wave][j] = qpart;
+                if (lane == 0) s_wave_red[wave][j] = qpart;
+            }
+            __syncthreads();
+
+            if (tid < kGdpColChunk) {
+                const float o_val = s_wave_red[0][tid] + s_wave_red[1][tid] +
+                                    s_wave_red[2][tid] + s_wave_red[3][tid];
+                out[static_cast<std::size_t>(t) * (n_heads * v_head_dim) + hi * v_head_dim +
+                    col_base + tid] = o_val;
             }
 
             const bool save_this_step =
@@ -331,7 +325,8 @@ __launch_bounds__(128, 4) __global__
                 (snapshot_first_only ? (t == 0 && (!update_state || n_tokens > 1))
                                      : (!update_state || t + 1 < n_tokens));
             if (save_this_step) {
-                const std::size_t per_tok = static_cast<std::size_t>(n_heads) * kGdpD * v_head_dim;
+                const std::size_t per_tok =
+                    static_cast<std::size_t>(n_heads) * kGdpD * v_head_dim;
                 float* dst_step = step_ssm_out + static_cast<std::size_t>(t) * per_tok +
                                   static_cast<std::size_t>(hi) * kGdpD * v_head_dim +
                                   static_cast<std::size_t>(tid) * v_head_dim + col_base;
@@ -346,18 +341,6 @@ __launch_bounds__(128, 4) __global__
                         dst_step[j] = s_row[j];
                     }
                 }
-            }
-
-            if (t + 1 < n_tokens) {
-                cur = stage_tok(t + 1);
-            }
-            __syncthreads();
-
-            if (tid < kGdpColChunk) {
-                const float o_val = s_q_red[tb][0][tid] + s_q_red[tb][1][tid] +
-                                    s_q_red[tb][2][tid] + s_q_red[tb][3][tid];
-                out[static_cast<std::size_t>(t) * (n_heads * v_head_dim) + hi * v_head_dim +
-                    col_base + tid] = o_val;
             }
         }
     } else {
@@ -415,22 +398,22 @@ __launch_bounds__(128, 4) __global__
 #pragma unroll
                 for (int j = 0; j < kGdpColChunk; ++j) {
                     const float part = wave32_sum(s_row[j] * k_val);
-                    if (lane == 0) s_wave_red[0][wave][j] = part;
+                    if (lane == 0) s_wave_red[wave][j] = part;
                 }
                 __syncthreads();
 
                 if (tid < kGdpColChunk) {
-                    const float v_pred = s_wave_red[0][0][tid] + s_wave_red[0][1][tid] +
-                                         s_wave_red[0][2][tid] + s_wave_red[0][3][tid];
+                    const float v_pred = s_wave_red[0][tid] + s_wave_red[1][tid] +
+                                         s_wave_red[2][tid] + s_wave_red[3][tid];
                     const float v_val =
                         mix_t[q_dim + k_dim + (hi * n_householder + step) * v_head_dim + col_base + tid];
-                    s_v[0][0][tid] = beta * (v_val - v_pred);
+                    s_delta[tid] = beta * (v_val - v_pred);
                 }
                 __syncthreads();
 
 #pragma unroll
                 for (int j = 0; j < kGdpColChunk; ++j) {
-                    s_row[j] = fmaf(k_val, s_v[0][0][j], s_row[j]);
+                    s_row[j] = fmaf(k_val, s_delta[j], s_row[j]);
                 }
             }
 
@@ -440,13 +423,13 @@ __launch_bounds__(128, 4) __global__
 #pragma unroll
             for (int j = 0; j < kGdpColChunk; ++j) {
                 const float part = wave32_sum(s_row[j] * q_val);
-                if (lane == 0) s_wave_red[0][wave][j] = part;
+                if (lane == 0) s_wave_red[wave][j] = part;
             }
             __syncthreads();
 
             if (tid < kGdpColChunk) {
-                const float o_val = s_wave_red[0][0][tid] + s_wave_red[0][1][tid] +
-                                    s_wave_red[0][2][tid] + s_wave_red[0][3][tid];
+                const float o_val = s_wave_red[0][tid] + s_wave_red[1][tid] +
+                                    s_wave_red[2][tid] + s_wave_red[3][tid];
                 out[static_cast<std::size_t>(t) * (n_heads * v_head_dim) + hi * v_head_dim +
                     col_base + tid] = o_val;
             }
@@ -1188,52 +1171,35 @@ bool launch_gdp_recurrence(const float* mixed_qkv,
         ((reinterpret_cast<std::uintptr_t>(ssm_state) & 15u) == 0u) &&
         (step_ssm_out == nullptr ||
          (reinterpret_cast<std::uintptr_t>(step_ssm_out) & 15u) == 0u);
+    auto dispatch_rec = [&](auto vec4_tag) {
+        constexpr bool kVec4 = decltype(vec4_tag)::value;
+        if (n_householder == 3) {
+            hipLaunchKernelGGL((gdp_recurrence_kernel<kVec4, 3>),
+                               grid, dim3(128), 0, stream,
+                               mixed_qkv, alpha_proj, beta_proj, ssm_a, ssm_dt_b,
+                               ssm_state, out, n_tokens, n_heads, v_head_dim,
+                               n_householder, decay_min, update_state, step_ssm_out,
+                               snapshot_first_only, step_alpha_out, step_beta_out);
+        } else if (n_householder == 2) {
+            hipLaunchKernelGGL((gdp_recurrence_kernel<kVec4, 2>),
+                               grid, dim3(128), 0, stream,
+                               mixed_qkv, alpha_proj, beta_proj, ssm_a, ssm_dt_b,
+                               ssm_state, out, n_tokens, n_heads, v_head_dim,
+                               n_householder, decay_min, update_state, step_ssm_out,
+                               snapshot_first_only, step_alpha_out, step_beta_out);
+        } else {
+            hipLaunchKernelGGL((gdp_recurrence_kernel<kVec4, 0>),
+                               grid, dim3(128), 0, stream,
+                               mixed_qkv, alpha_proj, beta_proj, ssm_a, ssm_dt_b,
+                               ssm_state, out, n_tokens, n_heads, v_head_dim,
+                               n_householder, decay_min, update_state, step_ssm_out,
+                               snapshot_first_only, step_alpha_out, step_beta_out);
+        }
+    };
     if (vec4_ok) {
-        hipLaunchKernelGGL((gdp_recurrence_kernel<true>),
-                           grid,
-                           dim3(128),
-                           0,
-                           stream,
-                           mixed_qkv,
-                           alpha_proj,
-                           beta_proj,
-                           ssm_a,
-                           ssm_dt_b,
-                           ssm_state,
-                           out,
-                           n_tokens,
-                           n_heads,
-                           v_head_dim,
-                           n_householder,
-                           decay_min,
-                           update_state,
-                           step_ssm_out,
-                           snapshot_first_only,
-                           step_alpha_out,
-                           step_beta_out);
+        dispatch_rec(std::true_type{});
     } else {
-        hipLaunchKernelGGL((gdp_recurrence_kernel<false>),
-                           grid,
-                           dim3(128),
-                           0,
-                           stream,
-                           mixed_qkv,
-                           alpha_proj,
-                           beta_proj,
-                           ssm_a,
-                           ssm_dt_b,
-                           ssm_state,
-                           out,
-                           n_tokens,
-                           n_heads,
-                           v_head_dim,
-                           n_householder,
-                           decay_min,
-                           update_state,
-                           step_ssm_out,
-                           snapshot_first_only,
-                           step_alpha_out,
-                           step_beta_out);
+        dispatch_rec(std::false_type{});
     }
     return hipGetLastError() == hipSuccess;
 }
