@@ -48,6 +48,21 @@ bool launch_gdp_conv1d_silu(const float* q_in,
                             float* step_conv_out = nullptr,
                             float* step_mixed_out = nullptr);
 
+// Prefill BF16-input variant of launch_gdp_conv1d_silu (q/k/v stored as uint16_t BF16).
+bool launch_gdp_conv1d_silu_bf16(const std::uint16_t* q_in,
+                                 const std::uint16_t* k_in,
+                                 const std::uint16_t* v_in,
+                                 const float* conv_w,
+                                 float* conv_state,
+                                 float* mixed_out,
+                                 int n_tokens,
+                                 int q_dim,
+                                 int k_dim,
+                                 int v_dim,
+                                 int conv_k,
+                                 bool update_state,
+                                 hipStream_t stream);
+
 // Register-resident Householder Gated DeltaProduct recurrence (d_state == 128).
 // Uses HuggingFace axis order (head before Householder):
 //   q:         [n_tokens, n_heads, d_state]
@@ -97,6 +112,22 @@ bool launch_gdp_gate_rmsnorm(float* out,
                              int v_head_dim,
                              float eps,
                              hipStream_t stream);
+
+// Fused prefill prologue for o_proj: reads FP32 out [n_tokens, H*64] and FP32 or BF16 gate,
+// applies out * silu(gate) -> per-head RMSNorm(64, eps) * ssm_norm -> * o_proj_suh -> hadamard128
+// and writes pre-transformed FP16 directly to out_f16 [n_tokens, H*64] (requires v_head_dim == 64
+// and even n_heads). Bit-identical to gdp_gate_rmsnorm + strix_trellis input_transform.
+bool launch_gdp_gate_rmsnorm_pretransform(const float* out,
+                                          const void* gate,
+                                          bool gate_bf16,
+                                          const float* ssm_norm,
+                                          const std::uint16_t* o_proj_suh,
+                                          void* out_f16,
+                                          int n_tokens,
+                                          int n_heads,
+                                          int v_head_dim,
+                                          float eps,
+                                          hipStream_t stream);
 
 }  // namespace spule::kernels
 

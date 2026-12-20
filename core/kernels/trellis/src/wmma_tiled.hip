@@ -1,6 +1,6 @@
-// Register-blocked, double-buffered WMMA prefill core for gfx1151.
+// Register-blocked, double- or single-buffered WMMA prefill core for gfx1151.
 // Modified by spule-dev (2026): extended policy_tile() dispatch for K=2..8, rows>=32,
-// and 40-block occupancy fallback.
+// 40-block occupancy fallback, and single-buffered 512-thread 256x128 BK=64 XOR-swizzled tile (id 8).
 // Numerics are those of wmma_core (gemm.hip): every output accumulates the
 // split's K16 tiles in ascending order with v_wmma_f32_16x16x16_f16 from +0,
 // on the same decoded FP16 Q and the same FP16 input. Only the decomposition
@@ -12,8 +12,10 @@
 #include "packed_decoder.hpp"
 #include "hadamard.hpp"
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 namespace strix_trellis {
 namespace wmma_tiled {
@@ -71,29 +73,37 @@ template<int CB> __device__ __forceinline__ uint32_t decode_pair(uint32_t first,
     }
 }
 
-template<int BM, int BN, int WM, int WN> struct Geometry {
+template<int BM, int BN, int WM, int WN, bool SwizBk64 = false> struct Geometry {
+    static constexpr int kt = SwizBk64 ? 4 : KT;
+    static constexpr int bk = 16 * kt;
+    static constexpr int stride = SwizBk64 ? bk : (bk + 8);
     static constexpr int waves_m = BM / WM, waves_n = BN / WN, waves = waves_m * waves_n;
     static constexpr int threads = waves * 32;
     static constexpr int MT = WM / 16, NT = WN / 16;
-    static constexpr int a_chunks = BM * (BK / 8);            // 16-byte chunks per stage
+    static constexpr int a_chunks = BM * (bk / 8);            // 16-byte chunks per stage
     static constexpr int a_per_thread = (a_chunks + threads - 1) / threads;
-    static constexpr int q_tiles = (BN / 16) * KT;            // packed tiles per stage
+    static constexpr int q_tiles = (BN / 16) * kt;            // packed tiles per stage
     static constexpr int q_per_wave = (q_tiles + waves - 1) / waves;
-    static constexpr int stage_halves = (BM + BN) * STRIDE;
+    static constexpr int stage_halves = (BM + BN) * stride;
     static_assert(BM % WM == 0 && BN % WN == 0 && WM % 16 == 0 && WN % 16 == 0);
 };
 
 // Probe (benchmark builds only, timing decomposition, wrong outputs):
 // 1 = no Q decode/LDS store, 2 = no WMMA, 3 = WMMA + fragment reads only.
-template<int Bits, int CB, int BM, int BN, int WM, int WN, bool Fused, int Probe = 0>
-__global__ __launch_bounds__((Geometry<BM, BN, WM, WN>::threads)) void tiled_core(
+template<int Bits, int CB, int BM, int BN, int WM, int WN, bool Fused, int Probe = 0,
+         bool SingleBuf = false, bool FusedRelu2 = false, bool SwizBk64 = false>
+__global__ __launch_bounds__((Geometry<BM, BN, WM, WN, SwizBk64>::threads)) void tiled_core(
     const uint32_t* __restrict__ packed, const _Float16* __restrict__ input,
     float* __restrict__ partial, int inputs, int outputs, int rows, int splits,
     const uint16_t* __restrict__ scales, const float* __restrict__ bias,
-    float* __restrict__ output, float alpha, float beta, int raster_m) {
-    using G = Geometry<BM, BN, WM, WN>;
+    float* __restrict__ output, float alpha, float beta, int raster_m,
+    _Float16* __restrict__ relu2_out = nullptr, const uint16_t* __restrict__ w2_suh = nullptr,
+    float clamp_scale = 0.0f, uint16_t* __restrict__ output_bf16 = nullptr) {
+    using G = Geometry<BM, BN, WM, WN, SwizBk64>;
     constexpr int MT = G::MT, NT = G::NT;
-    __shared__ __attribute__((aligned(16))) _Float16 lds[2 * G::stage_halves];
+    constexpr int KT_L = G::kt, BK_L = G::bk, STRIDE_L = G::stride;
+    constexpr int BUFS = SingleBuf ? 1 : 2;
+    __shared__ __attribute__((aligned(16))) _Float16 lds[BUFS * G::stage_halves];
     const int thread = threadIdx.x, lane = thread & 31;
     const int wave = __builtin_amdgcn_readfirstlane(thread / 32);
     const int wave_m = wave / G::waves_n, wave_n = wave % G::waves_n;
@@ -112,19 +122,20 @@ __global__ __launch_bounds__((Geometry<BM, BN, WM, WN>::threads)) void tiled_cor
     int begin = int(int64_t(tiles_k) * blockIdx.z / splits);
     int end = int(int64_t(tiles_k) * (blockIdx.z + 1) / splits);
     asm volatile("" : "+s"(begin), "+s"(end));
-    const int stages = (end - begin + KT - 1) / KT;
+    const int stages = (end - begin + KT_L - 1) / KT_L;
 
     U4 a_reg[G::a_per_thread];
-    RawLane<Bits> q_reg[G::q_per_wave];
+    using QRegT = std::conditional_t<SwizBk64, typename packed_decode::SaddrLane<Bits>::Raw, RawLane<Bits>>;
+    QRegT q_reg[G::q_per_wave];
 
     uint32_t probe_sink = 0;
     auto fetch = [&](int stage) {
         if constexpr (Probe == 3) return;
-        const int k0 = begin + stage * KT;
+        const int k0 = begin + stage * KT_L;
         #pragma unroll
         for (int i = 0; i < G::a_per_thread; ++i) {
             const int chunk = thread + i * G::threads;
-            const int r = chunk / (BK / 8), part = chunk % (BK / 8);
+            const int r = chunk / (BK_L / 8), part = chunk % (BK_L / 8);
             const int row = first_row + r;
             const bool valid = chunk < G::a_chunks && row < rows && k0 + part / 2 < end;
             a_reg[i] = valid ? *reinterpret_cast<const U4*>(input + size_t(row) * inputs + size_t(k0) * 16 + part * 8) : U4{0, 0, 0, 0};
@@ -133,69 +144,115 @@ __global__ __launch_bounds__((Geometry<BM, BN, WM, WN>::threads)) void tiled_cor
         for (int i = 0; i < G::q_per_wave; ++i) {
             const int t = wave + i * G::waves;            // wave-uniform
             const int kt = t / (BN / 16), nt = t % (BN / 16);
-            if (t < G::q_tiles && k0 + kt < end && first_col / 16 + nt < tiles_n)
-                q_reg[i].load(packed + (size_t(k0 + kt) * tiles_n + first_col / 16 + nt) * (Bits * 8));
+            if (t < G::q_tiles && k0 + kt < end && first_col / 16 + nt < tiles_n) {
+                const uint32_t* qptr = packed + (size_t(k0 + kt) * tiles_n + first_col / 16 + nt) * (Bits * 8);
+                if constexpr (SwizBk64) q_reg[i] = packed_decode::SaddrLane<Bits>::issue(qptr);
+                else q_reg[i].load(qptr);
+            }
         }
     };
     auto store = [&](int stage, int buffer) {
         if constexpr (Probe == 3) return;
-        const int k0 = begin + stage * KT;
+        const int k0 = begin + stage * KT_L;
         _Float16* as = lds + buffer * G::stage_halves;
-        _Float16* bs = as + BM * STRIDE;
-        #pragma unroll
-        for (int i = 0; i < G::a_per_thread; ++i) {
-            const int chunk = thread + i * G::threads;
-            if (chunk < G::a_chunks) {
-                const int r = chunk / (BK / 8), part = chunk % (BK / 8);
-                *reinterpret_cast<U4*>(as + r * STRIDE + part * 8) = a_reg[i];
+        _Float16* bs = as + BM * STRIDE_L;
+        if constexpr (SwizBk64) {
+            U4* as_u4 = reinterpret_cast<U4*>(as);
+            U4* bs_u4 = reinterpret_cast<U4*>(bs);
+            #pragma unroll
+            for (int i = 0; i < G::a_per_thread; ++i) {
+                const int chunk = thread + i * G::threads;
+                if (chunk < G::a_chunks) {
+                    const int r = chunk >> 3, part = chunk & 7;
+                    as_u4[r * 8 + (part ^ (r & 7))] = a_reg[i];
+                }
             }
-        }
-        #pragma unroll
-        for (int i = 0; i < G::q_per_wave; ++i) {
-            const int t = wave + i * G::waves;
-            const int kt = t / (BN / 16), nt = t % (BN / 16);
-            if constexpr (Probe == 1) { probe_sink ^= q_reg[i].a ^ q_reg[i].b ^ q_reg[i].c; continue; }
-            if (t < G::q_tiles && k0 + kt < end && first_col / 16 + nt < tiles_n) {
-                Stream<Bits> s(q_reg[i]);
-                const int r0 = 2 * (lane % 4), c = lane / 4;
-                _Float16* base = bs + (nt * 16 + c) * STRIDE + kt * 16 + r0;
-                *reinterpret_cast<uint32_t*>(base) = decode_pair<CB>(s.template state<0>(), s.template state<1>());
-                *reinterpret_cast<uint32_t*>(base + 8) = decode_pair<CB>(s.template state<2>(), s.template state<3>());
-                *reinterpret_cast<uint32_t*>(base + 8 * STRIDE) = decode_pair<CB>(s.template state<4>(), s.template state<5>());
-                *reinterpret_cast<uint32_t*>(base + 8 * STRIDE + 8) = decode_pair<CB>(s.template state<6>(), s.template state<7>());
+            #pragma unroll
+            for (int i = 0; i < G::q_per_wave; ++i) {
+                const int t = wave + i * G::waves;
+                const int kt = t / (BN / 16), nt = t % (BN / 16);
+                if constexpr (Probe == 1) { probe_sink ^= q_reg[i].a ^ q_reg[i].b ^ q_reg[i].c; continue; }
+                if (t < G::q_tiles && k0 + kt < end && first_col / 16 + nt < tiles_n) {
+                    const packed_decode::SaddrLane<Bits> s(q_reg[i]);
+                    const int r0 = lane & 3;
+                    const int c0 = nt * 16 + (lane >> 2);
+                    const int c1 = c0 + 8;
+                    const int sw0 = (kt * 2) ^ (c0 & 7);
+                    const int sw1 = (kt * 2 + 1) ^ (c0 & 7);
+                    reinterpret_cast<uint32_t*>(&bs_u4[c0 * 8 + sw0])[r0] = decode_pair<CB>(s.template state<0>(), s.template state<1>());
+                    reinterpret_cast<uint32_t*>(&bs_u4[c0 * 8 + sw1])[r0] = decode_pair<CB>(s.template state<2>(), s.template state<3>());
+                    reinterpret_cast<uint32_t*>(&bs_u4[c1 * 8 + sw0])[r0] = decode_pair<CB>(s.template state<4>(), s.template state<5>());
+                    reinterpret_cast<uint32_t*>(&bs_u4[c1 * 8 + sw1])[r0] = decode_pair<CB>(s.template state<6>(), s.template state<7>());
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < G::a_per_thread; ++i) {
+                const int chunk = thread + i * G::threads;
+                if (chunk < G::a_chunks) {
+                    const int r = chunk / (BK_L / 8), part = chunk % (BK_L / 8);
+                    *reinterpret_cast<U4*>(as + r * STRIDE_L + part * 8) = a_reg[i];
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < G::q_per_wave; ++i) {
+                const int t = wave + i * G::waves;
+                const int kt = t / (BN / 16), nt = t % (BN / 16);
+                if constexpr (Probe == 1) { probe_sink ^= q_reg[i].a ^ q_reg[i].b ^ q_reg[i].c; continue; }
+                if (t < G::q_tiles && k0 + kt < end && first_col / 16 + nt < tiles_n) {
+                    Stream<Bits> s(q_reg[i]);
+                    const int r0 = 2 * (lane % 4), c = lane / 4;
+                    _Float16* base = bs + (nt * 16 + c) * STRIDE_L + kt * 16 + r0;
+                    *reinterpret_cast<uint32_t*>(base) = decode_pair<CB>(s.template state<0>(), s.template state<1>());
+                    *reinterpret_cast<uint32_t*>(base + 8) = decode_pair<CB>(s.template state<2>(), s.template state<3>());
+                    *reinterpret_cast<uint32_t*>(base + 8 * STRIDE_L) = decode_pair<CB>(s.template state<4>(), s.template state<5>());
+                    *reinterpret_cast<uint32_t*>(base + 8 * STRIDE_L + 8) = decode_pair<CB>(s.template state<6>(), s.template state<7>());
+                }
             }
         }
     };
 
     if constexpr (Probe != 0) {
-        for (int j = thread; j < 2 * G::stage_halves; j += G::threads) lds[j] = _Float16(0.0f);
+        for (int j = thread; j < BUFS * G::stage_halves; j += G::threads) lds[j] = _Float16(0.0f);
         __syncthreads();
     }
     Float8 acc[MT][NT] = {};
-    if (stages > 0) {
-        fetch(0);
-        store(0, 0);
-        __syncthreads();
-    }
-    for (int stage = 0; stage < stages; ++stage) {
-        const int buffer = stage & 1;
-        if (stage + 1 < stages) fetch(stage + 1);
+    auto load_swiz_frag = [](const U4* base_u4, int row, int kt) -> Frag {
+        const int sw0 = (kt * 2) ^ (row & 7);
+        const int sw1 = (kt * 2 + 1) ^ (row & 7);
+        const U4 lo = base_u4[row * 8 + sw0];
+        const U4 hi = base_u4[row * 8 + sw1];
+        return Frag{lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]};
+    };
+    auto compute_stage = [&](int stage, int buffer) {
         const _Float16* as = lds + buffer * G::stage_halves;
-        const _Float16* bs = as + BM * STRIDE;
-        const int k0 = begin + stage * KT;
+        const _Float16* bs = as + BM * STRIDE_L;
+        const int k0 = begin + stage * KT_L;
         #pragma unroll
-        for (int kt = 0; kt < KT; ++kt) {
+        for (int kt = 0; kt < KT_L; ++kt) {
             if (k0 + kt < end) {                          // uniform; never multiply zeros into acc
                 Frag right[NT];
                 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) {
-                    const _Float16* p = bs + (wave_n * WN + nt * 16 + lane % 16) * STRIDE + kt * 16;
-                    right[nt] = *reinterpret_cast<const Frag*>(p);
+                    const int b_row = wave_n * WN + nt * 16 + (lane & 15);
+                    if constexpr (SwizBk64) {
+                        right[nt] = load_swiz_frag(reinterpret_cast<const U4*>(bs), b_row, kt);
+                    } else {
+                        const _Float16* p = bs + b_row * STRIDE_L + kt * 16;
+                        right[nt] = *reinterpret_cast<const Frag*>(p);
+                    }
                 }
                 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
-                    const _Float16* p = as + (wave_m * WM + mt * 16 + lane % 16) * STRIDE + kt * 16;
-                    const Frag left = *reinterpret_cast<const Frag*>(p);
+                    const int a_row = wave_m * WM + mt * 16 + (lane & 15);
+                    const Frag left = [&]() -> Frag {
+                        if constexpr (SwizBk64) {
+                            return load_swiz_frag(reinterpret_cast<const U4*>(as), a_row, kt);
+                        } else {
+                            const _Float16* p = as + a_row * STRIDE_L + kt * 16;
+                            return *reinterpret_cast<const Frag*>(p);
+                        }
+                    }();
                     #pragma unroll
                     for (int nt = 0; nt < NT; ++nt) {
                         if constexpr (Probe == 2) {   // consume both whole fragments, no WMMA
@@ -209,8 +266,29 @@ __global__ __launch_bounds__((Geometry<BM, BN, WM, WN>::threads)) void tiled_cor
                 }
             }
         }
-        if (stage + 1 < stages) store(stage + 1, buffer ^ 1);
-        __syncthreads();
+    };
+    if constexpr (SingleBuf) {
+        if (stages > 0) fetch(0);
+        for (int stage = 0; stage < stages; ++stage) {
+            store(stage, 0);
+            __syncthreads();
+            if (stage + 1 < stages) fetch(stage + 1);
+            compute_stage(stage, 0);
+            __syncthreads();
+        }
+    } else {
+        if (stages > 0) {
+            fetch(0);
+            store(0, 0);
+            __syncthreads();
+        }
+        for (int stage = 0; stage < stages; ++stage) {
+            const int buffer = stage & 1;
+            if (stage + 1 < stages) fetch(stage + 1);
+            compute_stage(stage, buffer);
+            if (stage + 1 < stages) store(stage + 1, buffer ^ 1);
+            __syncthreads();
+        }
     }
 
     if constexpr (Probe == 1) acc[0][0][0] += float(probe_sink & 1u);
@@ -230,42 +308,93 @@ __global__ __launch_bounds__((Geometry<BM, BN, WM, WN>::threads)) void tiled_cor
             }
     } else {
         // splits == 1, BN % 128 == 0 and outputs % BN == 0 (checked by the launcher).
-        // Per 16-row slice of every wave row, stage FP32 [waves_m*16][BN] in LDS
+        // Per 16-row slice of STEP_WM wave rows, stage FP32 [STEP_WM*16][BN] in LDS
         // and run output_transform's per-group arithmetic in its exact order.
-        constexpr int SLICE = G::waves_m * 16, FSTRIDE = BN + 4;
-        static_assert(SLICE * FSTRIDE * 4 <= 2 * G::stage_halves * 2, "epilogue staging exceeds LDS");
+        constexpr int FSTRIDE = BN + 4;
+        constexpr int MAX_WM = (BUFS * G::stage_halves * 2) / (16 * FSTRIDE * 4);
+        constexpr int STEP_WM = (MAX_WM >= G::waves_m) ? G::waves_m
+                              : ((G::waves_m % 2 == 0 && MAX_WM >= G::waves_m / 2) ? (G::waves_m / 2) : 1);
+        constexpr int SLICE = STEP_WM * 16;
+        static_assert(G::waves_m % STEP_WM == 0 && SLICE * FSTRIDE * 4 <= BUFS * G::stage_halves * 2,
+                      "epilogue staging exceeds LDS");
         float* f = reinterpret_cast<float*>(lds);
         #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
             #pragma unroll
-            for (int nt = 0; nt < NT; ++nt)
-                #pragma unroll
-                for (int j = 0; j < 8; ++j)
-                    f[(wave_m * 16 + 2 * j + lane / 16) * FSTRIDE + wave_n * WN + nt * 16 + lane % 16] = acc[mt][nt][j];
-            __syncthreads();
-            constexpr int groups = SLICE * (BN / 128);
-            for (int g = wave; g < groups; g += G::waves) {
-                const int local = g / (BN / 128), group = g % (BN / 128);
-                const int row = first_row + (local / 16) * WM + mt * 16 + local % 16;
-                if (row < rows) {
-                    const int begin_col = first_col + group * 128;
-                    float values[4] = {};
+            for (int wm0 = 0; wm0 < G::waves_m; wm0 += STEP_WM) {
+                if (wave_m >= wm0 && wave_m < wm0 + STEP_WM) {
                     #pragma unroll
-                    for (int j = 0; j < 4; ++j) values[j] += f[local * FSTRIDE + group * 128 + lane + 32 * j];
-                    hadamard128(values);
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const int channel = begin_col + lane + 32 * j;
-                        const size_t index = size_t(row) * outputs + channel;
-                        float value = values[j] * __half2float(__ushort_as_half(scales[channel]));
-                        if (bias) value += bias[channel];
-                        value *= alpha;
-                        if (beta != 0) value += beta * output[index];
-                        output[index] = value;
+                    for (int nt = 0; nt < NT; ++nt)
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j)
+                            f[((wave_m - wm0) * 16 + 2 * j + lane / 16) * FSTRIDE + wave_n * WN + nt * 16 + lane % 16] = acc[mt][nt][j];
+                }
+                __syncthreads();
+                constexpr int groups = SLICE * (BN / 128);
+                for (int g = wave; g < groups; g += G::waves) {
+                    const int local = g / (BN / 128), group = g % (BN / 128);
+                    const int row = first_row + (wm0 + local / 16) * WM + mt * 16 + local % 16;
+                    if (row < rows) {
+                        const int begin_col = first_col + group * 128;
+                        float values[4] = {};
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) values[j] += f[local * FSTRIDE + group * 128 + lane + 32 * j];
+                        hadamard128(values);
+                        if constexpr (FusedRelu2) {
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                const int channel = begin_col + lane + 32 * j;
+                                float value = values[j] * __half2float(__ushort_as_half(scales[channel]));
+                                if (bias) value += bias[channel];
+                                float act = 0.0f;
+                                if (value > 0.0f) {
+                                    const float t = (clamp_scale > 0.0f)
+                                                        ? (clamp_scale * tanhf(value / clamp_scale))
+                                                        : value;
+                                    act = t * t;
+                                }
+                                const float scaled = materialize_fp32(
+                                    act * __half2float(__ushort_as_half(w2_suh[channel])));
+                                values[j] = float(_Float16(scaled));
+                            }
+                            hadamard128(values);
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                const int channel = begin_col + lane + 32 * j;
+                                relu2_out[size_t(row) * outputs + channel] = _Float16(values[j]);
+                            }
+                        } else if (SwizBk64 && output_bf16) {
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                const int channel = begin_col + lane + 32 * j;
+                                const size_t index = size_t(row) * outputs + channel;
+                                float value = values[j] * __half2float(__ushort_as_half(scales[channel]));
+                                if (bias) value += bias[channel];
+                                value *= alpha;
+                                uint32_t bits = __float_as_uint(value);
+                                if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
+                                    output_bf16[index] = 0x7FC0u;
+                                } else {
+                                    bits += 0x7FFFu + ((bits >> 16) & 1u);
+                                    output_bf16[index] = static_cast<uint16_t>(bits >> 16);
+                                }
+                            }
+                        } else {
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                const int channel = begin_col + lane + 32 * j;
+                                const size_t index = size_t(row) * outputs + channel;
+                                float value = values[j] * __half2float(__ushort_as_half(scales[channel]));
+                                if (bias) value += bias[channel];
+                                value *= alpha;
+                                if (beta != 0) value += beta * output[index];
+                                output[index] = value;
+                            }
+                        }
                     }
                 }
+                __syncthreads();
             }
-            __syncthreads();
         }
     }
 }
@@ -281,32 +410,50 @@ int raster_rows(int tile_default) {
     }();
     return value ? value : tile_default;
 }
-struct Config { int bm, bn, wm, wn, raster; };
+struct Config { int bm, bn, wm, wn, raster; bool single_buf; };
 // Index = tile id accepted by launch_wmma_tiled(tile=...).
 constexpr Config configs[] = {
-    {128, 128, 64, 32, 2},   // 0: 8 waves
-    {64, 128, 64, 32, 8},    // 1: 4 waves
-    {128, 64, 64, 32, 8},    // 2: 4 waves
-    {64, 64, 32, 32, 8},     // 3: 4 waves
-    {256, 128, 64, 64, 2},   // 4: 8 waves, 16 accumulators per wave
-    {128, 128, 64, 64, 8},   // 5: 4 waves, 16 accumulators per wave
-    {128, 256, 64, 64, 8},   // 6: 8 waves
-    {32, 128, 32, 32, 8},    // 7: 4 waves
+    {128, 128, 64, 32, 2, false},   // 0: 8 waves
+    {64, 128, 64, 32, 8, false},    // 1: 4 waves
+    {128, 64, 64, 32, 8, false},    // 2: 4 waves
+    {64, 64, 32, 32, 8, false},     // 3: 4 waves
+    {256, 128, 64, 64, 2, false},   // 4: 8 waves, 16 accumulators per wave
+    {128, 128, 64, 64, 8, false},   // 5: 4 waves, 16 accumulators per wave
+    {128, 256, 64, 64, 8, false},   // 6: 8 waves
+    {32, 128, 32, 32, 8, false},    // 7: 4 waves
+    {256, 128, 64, 32, 2, true},    // 8: 16 waves (512t), single-buffered BK=64 XOR-swizzled 48 KiB LDS
 };
 constexpr int config_count = int(sizeof(configs) / sizeof(configs[0]));
 
-template<int Bits, int CB, int BM, int BN, int WM, int WN>
+template<int Bits, int CB, int BM, int BN, int WM, int WN, bool SingleBuf = false, bool SwizBk64 = false>
 hipError_t launch_one(const DeviceWeights& w, const _Float16* input, float* partial, int rows, int splits,
                       hipStream_t stream, const WmmaFusedOutput* fused, int raster) {
-    using G = Geometry<BM, BN, WM, WN>;
+    using G = Geometry<BM, BN, WM, WN, SwizBk64>;
     dim3 grid(((rows + BM - 1) / BM) * (w.output / BN), 1, splits);   // N % BN == 0 (launcher)
-    if (fused && fused->output) {
+    if (fused && fused->relu2_out_f16 && fused->w2_suh) {
+        if constexpr (SingleBuf && SwizBk64 && CB == 2 && Bits >= 2 && Bits <= 8 && BN % 128 == 0) {
+            tiled_core<Bits, CB, BM, BN, WM, WN, true, 0, true, true, true><<<grid, G::threads, 0, stream>>>(
+                w.trellis, input, partial, w.input, w.output, rows, splits, w.svh, w.bias,
+                nullptr, 1.f, 0.f, raster, fused->relu2_out_f16, fused->w2_suh, fused->clamp_scale);
+        } else {
+            return hipErrorNotSupported;
+        }
+    } else if (fused && fused->output_bf16) {
+        if constexpr (SingleBuf && SwizBk64 && CB == 2 && Bits >= 2 && Bits <= 8 && BN % 128 == 0) {
+            if (fused->output != nullptr || fused->beta != 0.0f) return hipErrorNotSupported;
+            tiled_core<Bits, CB, BM, BN, WM, WN, true, 0, true, false, true><<<grid, G::threads, 0, stream>>>(
+                w.trellis, input, partial, w.input, w.output, rows, splits, w.svh, w.bias,
+                nullptr, fused->alpha, 0.f, raster, nullptr, nullptr, 0.f, fused->output_bf16);
+        } else {
+            return hipErrorNotSupported;
+        }
+    } else if (fused && fused->output) {
         if constexpr (BN % 128 == 0)
-            tiled_core<Bits, CB, BM, BN, WM, WN, true><<<grid, G::threads, 0, stream>>>(w.trellis, input, partial,
+            tiled_core<Bits, CB, BM, BN, WM, WN, true, 0, SingleBuf, false, SwizBk64><<<grid, G::threads, 0, stream>>>(w.trellis, input, partial,
                 w.input, w.output, rows, splits, w.svh, w.bias, fused->output, fused->alpha, fused->beta, raster);
         else return hipErrorNotSupported;
     } else {
-        tiled_core<Bits, CB, BM, BN, WM, WN, false><<<grid, G::threads, 0, stream>>>(w.trellis, input, partial,
+        tiled_core<Bits, CB, BM, BN, WM, WN, false, 0, SingleBuf, false, SwizBk64><<<grid, G::threads, 0, stream>>>(w.trellis, input, partial,
             w.input, w.output, rows, splits, nullptr, nullptr, nullptr, 1.f, 0.f, raster);
     }
     return hipGetLastError();
@@ -337,8 +484,13 @@ template<int Bits, int CB>
 hipError_t launch_bits(const DeviceWeights& w, const _Float16* input, float* partial, int rows, int splits,
                        hipStream_t stream, const WmmaFusedOutput* fused, int tile) {
     switch (tile) {
-#define TILE_CASE(I) case I: return launch_one<Bits, CB, configs[I].bm, configs[I].bn, configs[I].wm, configs[I].wn>(w, input, partial, rows, splits, stream, fused, raster_rows(configs[I].raster))
+#define TILE_CASE(I) case I: return launch_one<Bits, CB, configs[I].bm, configs[I].bn, configs[I].wm, configs[I].wn, configs[I].single_buf>(w, input, partial, rows, splits, stream, fused, raster_rows(configs[I].raster))
     TILE_CASE(0); TILE_CASE(1); TILE_CASE(2); TILE_CASE(3); TILE_CASE(4); TILE_CASE(5); TILE_CASE(6); TILE_CASE(7);
+    case 8:
+        if constexpr (CB == 2 && Bits >= 2 && Bits <= 8)
+            return launch_one<Bits, CB, configs[8].bm, configs[8].bn, configs[8].wm, configs[8].wn, true, true>(
+                w, input, partial, rows, splits, stream, fused, raster_rows(configs[8].raster));
+        return hipErrorNotSupported;
 #undef TILE_CASE
     }
     return hipErrorNotSupported;
@@ -346,8 +498,8 @@ hipError_t launch_bits(const DeviceWeights& w, const _Float16* input, float* par
 } // namespace
 
 // Measured policy (7 EAQ tensors x M128-4096, cb2 K5/K6, every tile; README per-rank shapes
-// confirmed in the final ABA). Within 1.2 % of the best tile on average, worst 1.19x, and faster
-// than wmma_core in every measured cell. -1 = keep wmma_core (rows < 32).
+// confirmed in the final ABA) plus single-buffered 512-thread 256x128 tile (id 8, 30 KiB LDS)
+// for rows >= 256. -1 = keep wmma_core (rows < 32).
 int policy_tile(const DeviceWeights& w, int rows, int splits) {
     if (rows < 32 || w.codebook != 2 || w.bits < 2 || w.bits > 8) return -1;
     auto blk = [&](int t) -> long {
@@ -357,7 +509,7 @@ int policy_tile(const DeviceWeights& w, int rows, int splits) {
                    : 0L;
     };
     if (rows >= 256) {
-        if (rows <= 1024 && blk(4) >= 40) return 4;
+        if (blk(8) >= 40) return 8;
         if (blk(0) >= 40) return 0;
         if (blk(1) >= 40) return 1;
         return 7;
@@ -457,7 +609,7 @@ hipError_t launch_wmma_tiled(const DeviceWeights& w, const _Float16* input, floa
     if (tile < 0) tile = wmma_tiled::policy_tile(w, rows, splits);
     if (tile < 0 || tile >= wmma_tiled::config_count) return hipErrorNotSupported;
     if (w.output % wmma_tiled::configs[tile].bn) return hipErrorNotSupported;   // whole N blocks only
-    if (fused && fused->output) {
+    if (fused && (fused->output || fused->output_bf16 || (fused->relu2_out_f16 && fused->w2_suh))) {
         if (!wmma_tiled_fuses_output(w, rows, splits, tile)) return hipErrorNotSupported;
     } else if (!partial) return hipErrorNotSupported;
 #define BITS_CASE(B) case B: switch (w.codebook) { \

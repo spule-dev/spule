@@ -1421,6 +1421,170 @@ bool run_group_prologue_rejects(strix_context ctx) {
     return rejects;
 }
 
+// M5.2 prefill fusions: BK=64 XOR-swizzled tile 8 (non-multiple rows=515),
+// input_transform_multi (count=3), launch_linear_fused_w1_relu2 + pretransformed,
+// launch_linear_pretransformed_bf16, and gdp_gate_rmsnorm_pretransform + o_proj.
+bool run_m52_prefill_fusions(strix_context ctx) {
+    using strix_trellis::DeviceWeights;
+    const int rows = 515;
+    const int I = 512;
+    const int Mid = 2560;  // 3 * 20 = 60 blocks >= 40 -> triggers tile 8 BK=64
+    const int Out = 512;
+    SynthWeights w1, w2, w3, w_down;
+    bool ok = make_synth_weights(ctx, I, Mid, 4, 0x6101ull, false, w1) &&
+              make_synth_weights(ctx, I, Mid, 6, 0x6102ull, false, w2) &&
+              make_synth_weights(ctx, I, Mid, 8, 0x6103ull, false, w3) &&
+              make_synth_weights(ctx, Mid, Out, 4, 0x6104ull, false, w_down);
+    if (!ok) {
+        destroy_synth(w1); destroy_synth(w2); destroy_synth(w3); destroy_synth(w_down);
+        std::printf("FAIL m52_prefill_fusions (synth setup)\n");
+        return false;
+    }
+
+    uint64_t rng = 0x6202026ull;
+    const std::vector<float> h_x = random_floats(rng, static_cast<size_t>(rows) * I, 0.5f);
+    const std::vector<float> h_gate = random_floats(rng, static_cast<size_t>(rows) * Mid, 1.0f);
+    const std::vector<float> h_norm = random_floats(rng, static_cast<size_t>(Mid), 1.0f);
+
+    const size_t x_bytes = h_x.size() * sizeof(float);
+    const size_t mid_bytes = static_cast<size_t>(rows) * Mid * sizeof(float);
+    const size_t out_bytes = static_cast<size_t>(rows) * Out * sizeof(float);
+    const size_t f16_stride = ((static_cast<size_t>(rows) * I * 2u) + 255u) & ~size_t(255u);
+    const size_t mid_f16_bytes = ((static_cast<size_t>(rows) * Mid * 2u) + 255u) & ~size_t(255u);
+    const size_t ws_bytes = std::max<size_t>(
+        f16_stride * 4u,
+        std::max(strix_trellis::linear_workspace_bytes(w1.dw, rows),
+                 strix_trellis::linear_workspace_bytes(w_down.dw, rows)));
+
+    DevBuf d_x, d_y1_ref, d_y2_ref, d_y3_ref, d_y1_got, d_y2_got, d_y3_got;
+    DevBuf d_bf16, d_ws, d_mid_f16, d_ffn_ref, d_ffn_got, d_act, d_gate, d_gate_bf16, d_norm;
+    ok = d_x.alloc(x_bytes) && d_y1_ref.alloc(mid_bytes) && d_y2_ref.alloc(mid_bytes) &&
+         d_y3_ref.alloc(mid_bytes) && d_y1_got.alloc(mid_bytes) && d_y2_got.alloc(mid_bytes) &&
+         d_y3_got.alloc(mid_bytes) && d_bf16.alloc(static_cast<size_t>(rows) * Mid * 2u) &&
+         d_ws.alloc(ws_bytes) && d_mid_f16.alloc(mid_f16_bytes) && d_ffn_ref.alloc(out_bytes) &&
+         d_ffn_got.alloc(out_bytes) && d_act.alloc(mid_bytes) && d_gate.alloc(mid_bytes) &&
+         d_gate_bf16.alloc(static_cast<size_t>(rows) * Mid * 2u) &&
+         d_norm.alloc(static_cast<size_t>(Mid) * sizeof(float)) &&
+         to_device(d_x.f(), h_x) && to_device(d_gate.f(), h_gate) && to_device(d_norm.f(), h_norm);
+
+    // 1) input_transform_multi (count=3) + launch_linear_pretransformed vs standalone launch_linear
+    if (ok) {
+        ok &= strix_trellis::launch_linear(w1.dw, d_x.f(), d_y1_ref.f(), rows, d_ws.p, nullptr, 1.f, 0.f, true) == hipSuccess;
+        ok &= strix_trellis::launch_linear(w2.dw, d_x.f(), d_y2_ref.f(), rows, d_ws.p, nullptr, 1.f, 0.f, true) == hipSuccess;
+        ok &= strix_trellis::launch_linear(w3.dw, d_x.f(), d_y3_ref.f(), rows, d_ws.p, nullptr, 1.f, 0.f, true) == hipSuccess;
+        const uint16_t* suhs[3] = {w1.dw.suh, w2.dw.suh, w3.dw.suh};
+        void* outs_f16[3] = {
+            d_ws.p,
+            static_cast<char*>(d_ws.p) + f16_stride,
+            static_cast<char*>(d_ws.p) + 2u * f16_stride,
+        };
+        ok &= strix_trellis::launch_input_transform_multi(d_x.f(), suhs, outs_f16, 3, I, rows, nullptr) == hipSuccess;
+        ok &= strix_trellis::launch_linear_pretransformed(w1.dw, outs_f16[0], d_y1_got.f(), rows, d_ws.p, nullptr, 1.f, 0.f) == hipSuccess;
+        ok &= strix_trellis::launch_linear_pretransformed(w2.dw, outs_f16[1], d_y2_got.f(), rows, d_ws.p, nullptr, 1.f, 0.f) == hipSuccess;
+        ok &= strix_trellis::launch_linear_pretransformed(w3.dw, outs_f16[2], d_y3_got.f(), rows, d_ws.p, nullptr, 1.f, 0.f) == hipSuccess;
+        // 2) launch_linear_pretransformed_bf16 vs FP32 rounded to BF16 RNE
+        ok &= strix_trellis::linear_pretransformed_bf16_eligible(w1.dw, rows);
+        ok &= strix_trellis::launch_linear_pretransformed_bf16(
+                  w1.dw, outs_f16[0], reinterpret_cast<uint16_t*>(d_bf16.p), rows, nullptr, 1.f) == hipSuccess;
+        ok &= hipDeviceSynchronize() == hipSuccess;
+        std::vector<float> r1, r2, r3, g1, g2, g3;
+        std::vector<uint16_t> got_bf16(static_cast<size_t>(rows) * Mid);
+        ok &= to_host(d_y1_ref.f(), static_cast<size_t>(rows) * Mid, r1) &&
+              to_host(d_y2_ref.f(), static_cast<size_t>(rows) * Mid, r2) &&
+              to_host(d_y3_ref.f(), static_cast<size_t>(rows) * Mid, r3) &&
+              to_host(d_y1_got.f(), static_cast<size_t>(rows) * Mid, g1) &&
+              to_host(d_y2_got.f(), static_cast<size_t>(rows) * Mid, g2) &&
+              to_host(d_y3_got.f(), static_cast<size_t>(rows) * Mid, g3) &&
+              hipMemcpy(got_bf16.data(), d_bf16.p, got_bf16.size() * 2u, hipMemcpyDeviceToHost) == hipSuccess;
+        bool fin = true;
+        ok &= (max_abs_diff(r1, g1, fin) == 0.0 && fin);
+        ok &= (max_abs_diff(r2, g2, fin) == 0.0 && fin);
+        ok &= (max_abs_diff(r3, g3, fin) == 0.0 && fin);
+        for (size_t i = 0; ok && i < r1.size(); ++i) {
+            uint32_t u = 0;
+            std::memcpy(&u, &r1[i], 4);
+            uint16_t exp_bf16 = ((u & 0x7FFFFFFFu) > 0x7F800000u)
+                                    ? 0x7FC0u
+                                    : static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+            if (got_bf16[i] != exp_bf16) ok = false;
+        }
+    }
+
+    // 3) launch_linear_fused_w1_relu2 + launch_linear_pretransformed vs standalone FFN
+    if (ok) {
+        const float clamp = 16.0f;
+        ok &= strix_trellis::linear_fused_w1_relu2_eligible(w1.dw, w_down.dw, rows);
+        ok &= spule::kernels::launch_clamped_relu_sqr(
+            d_y1_ref.f(), d_act.f(), static_cast<size_t>(rows) * Mid, clamp, nullptr);
+        ok &= strix_trellis::launch_linear(w_down.dw, d_act.f(), d_ffn_ref.f(), rows, d_ws.p, nullptr, 1.f, 0.f, true) == hipSuccess;
+        ok &= strix_trellis::launch_linear_fused_w1_relu2(
+                  w1.dw, w_down.dw, d_x.f(), d_mid_f16.p, rows, clamp, d_ws.p, nullptr) == hipSuccess;
+        ok &= strix_trellis::launch_linear_pretransformed(
+                  w_down.dw, d_mid_f16.p, d_ffn_got.f(), rows, d_ws.p, nullptr, 1.f, 0.f) == hipSuccess;
+        ok &= hipDeviceSynchronize() == hipSuccess;
+        std::vector<float> fref, fgot;
+        ok &= to_host(d_ffn_ref.f(), static_cast<size_t>(rows) * Out, fref) &&
+              to_host(d_ffn_got.f(), static_cast<size_t>(rows) * Out, fgot);
+        bool fin = true;
+        ok &= (max_abs_diff(fref, fgot, fin) == 0.0 && fin);
+    }
+
+    // 4) gdp_gate_rmsnorm_pretransform (FP32 and BF16 gate) + launch_linear_pretransformed
+    if (ok) {
+        const float eps = 1e-6f;
+        ok &= hipMemcpy(d_act.p, d_y1_ref.p, mid_bytes, hipMemcpyDeviceToDevice) == hipSuccess;
+        ok &= spule::kernels::launch_gdp_gate_rmsnorm(
+            d_act.f(), d_gate.f(), d_norm.f(), rows, Mid / 64, 64, eps, nullptr);
+        ok &= strix_trellis::launch_linear(w_down.dw, d_act.f(), d_ffn_ref.f(), rows, d_ws.p, nullptr, 1.f, 0.f, true) == hipSuccess;
+        ok &= spule::kernels::launch_gdp_gate_rmsnorm_pretransform(
+            d_y1_ref.f(), d_gate.p, false, d_norm.f(), w_down.dw.suh, d_mid_f16.p,
+            rows, Mid / 64, 64, eps, nullptr);
+        ok &= strix_trellis::launch_linear_pretransformed(
+                  w_down.dw, d_mid_f16.p, d_ffn_got.f(), rows, d_ws.p, nullptr, 1.f, 0.f) == hipSuccess;
+        ok &= hipDeviceSynchronize() == hipSuccess;
+        std::vector<float> fref, fgot;
+        ok &= to_host(d_ffn_ref.f(), static_cast<size_t>(rows) * Out, fref) &&
+              to_host(d_ffn_got.f(), static_cast<size_t>(rows) * Out, fgot);
+        bool fin = true;
+        ok &= (max_abs_diff(fref, fgot, fin) == 0.0 && fin);
+
+        // BF16 gate variant vs FP32 reference fed with BF16-rounded gate
+        std::vector<uint16_t> h_gbf16(h_gate.size());
+        std::vector<float> h_gf32_from_bf16(h_gate.size());
+        for (size_t i = 0; i < h_gate.size(); ++i) {
+            uint32_t u = 0;
+            std::memcpy(&u, &h_gate[i], 4);
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            h_gbf16[i] = static_cast<uint16_t>(u >> 16);
+            uint32_t r = static_cast<uint32_t>(h_gbf16[i]) << 16;
+            std::memcpy(&h_gf32_from_bf16[i], &r, 4);
+        }
+        ok &= hipMemcpy(d_gate_bf16.p, h_gbf16.data(), h_gbf16.size() * 2u, hipMemcpyHostToDevice) == hipSuccess &&
+              to_device(d_gate.f(), h_gf32_from_bf16) &&
+              hipMemcpy(d_act.p, d_y1_ref.p, mid_bytes, hipMemcpyDeviceToDevice) == hipSuccess;
+        ok &= spule::kernels::launch_gdp_gate_rmsnorm(
+            d_act.f(), d_gate.f(), d_norm.f(), rows, Mid / 64, 64, eps, nullptr);
+        ok &= strix_trellis::launch_linear(w_down.dw, d_act.f(), d_ffn_ref.f(), rows, d_ws.p, nullptr, 1.f, 0.f, true) == hipSuccess;
+        ok &= spule::kernels::launch_gdp_gate_rmsnorm_pretransform(
+            d_y1_ref.f(), d_gate_bf16.p, true, d_norm.f(), w_down.dw.suh, d_mid_f16.p,
+            rows, Mid / 64, 64, eps, nullptr);
+        ok &= strix_trellis::launch_linear_pretransformed(
+                  w_down.dw, d_mid_f16.p, d_ffn_got.f(), rows, d_ws.p, nullptr, 1.f, 0.f) == hipSuccess;
+        ok &= hipDeviceSynchronize() == hipSuccess;
+        ok &= to_host(d_ffn_ref.f(), static_cast<size_t>(rows) * Out, fref) &&
+              to_host(d_ffn_got.f(), static_cast<size_t>(rows) * Out, fgot);
+        ok &= (max_abs_diff(fref, fgot, fin) == 0.0 && fin);
+    }
+
+    destroy_synth(w1);
+    destroy_synth(w2);
+    destroy_synth(w3);
+    destroy_synth(w_down);
+    std::printf("%s m52_prefill_fusions (BK64 tile8, multi-xform, bf16, fused_w1_relu2, gate_pretransform)\n",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1593,6 +1757,8 @@ int main() {
     all_ok &= run_prologue_case(ctx, 3072, 768, 8, 4, 2, 0.0f, 1.0f, 0.0f, true);
     all_ok &= run_group_case(ctx, 1152, {384, 512}, 4, 4);
     all_ok &= run_group_case(ctx, 1408, {384, 512}, 3, 3);
+    // M5.2 prefill fusions: BK=64 tile 8, input_transform_multi, bf16 output, fused w1->relu2->w2, gate pretransform
+    all_ok &= run_m52_prefill_fusions(ctx);
 
     (void)strix_context_destroy(ctx);
     std::printf("test_trellis_parity: %s\n", all_ok ? "PASS" : "FAIL");

@@ -185,4 +185,113 @@ hipError_t launch_linear(const DeviceWeights& w,const float* input,float* output
     output_transform<<<(size_t(rows)*(w.output/128)+3)/4,128,0,stream>>>(partial,w.svh,w.bias,output,w.output,rows,splits,alpha,beta);
     return hipGetLastError();
 }
+
+bool linear_fused_w1_relu2_eligible(const DeviceWeights& w1,const DeviceWeights& w2,int rows) {
+    if(rows<256 || !wmma_tiled_enabled() || !wmma_tiled_fused_output_enabled()) return false;
+    if(!w1.trellis || !w1.suh || !w1.svh || !w2.suh) return false;
+    if(w1.codebook!=2 || w1.bits<2 || w1.bits>8) return false;
+    if(w1.input<=0 || w1.output<=0 || (w1.input%128)!=0 || (w1.output%128)!=0) return false;
+    if(w2.input!=w1.output) return false;
+    const int splits=linear_split_count(w1,rows);
+    if(splits!=1) return false;
+    // Only tile 8 (256x128 512t single-buf) instantiates FusedRelu2=true.
+    const long blks=((long(rows)+255)/256)*(w1.output/128);
+    return blks>=40 && wmma_tiled_fuse_selected(w1,rows,splits);
+}
+
+bool linear_pretransformed_no_partial(const DeviceWeights& w,int rows) {
+    if(rows<=0 || !wmma_tiled_enabled() || !wmma_tiled_fused_output_enabled()) return false;
+    if(!w.trellis || !w.suh || !w.svh) return false;
+    if(w.input<=0 || w.output<=0 || (w.input%128)!=0 || (w.output%128)!=0) return false;
+    const int splits=linear_split_count(w,rows);
+    return splits==1 && wmma_tiled_fuse_selected(w,rows,splits);
+}
+
+bool linear_pretransformed_bf16_eligible(const DeviceWeights& w,int rows) {
+    if(rows<256 || !linear_pretransformed_no_partial(w,rows)) return false;
+    if(w.codebook!=2 || w.bits<2 || w.bits>8) return false;
+    const long blks=((long(rows)+255)/256)*(w.output/128);
+    return blks>=40;
+}
+
+hipError_t launch_linear_fused_w1_relu2(const DeviceWeights& w1,const DeviceWeights& w2,
+    const float* input,void* out_w2_transformed_f16,int rows,float clamp_scale,
+    void* workspace,hipStream_t stream) {
+    if(rows==0) return hipSuccess;
+    if(!input || !out_w2_transformed_f16 || !workspace ||
+       (reinterpret_cast<uintptr_t>(out_w2_transformed_f16)&15u)!=0u ||
+       !linear_fused_w1_relu2_eligible(w1,w2,rows)) return hipErrorNotSupported;
+    const size_t bytes=linear_workspace_bytes(w1,rows);
+    if(bytes==SIZE_MAX) return hipErrorInvalidValue;
+    auto* transformed=reinterpret_cast<_Float16*>(workspace);
+    input_transform<<<(size_t(rows)*(w1.input/128)+3)/4,128,0,stream>>>(input,w1.suh,transformed,w1.input,rows);
+    hipError_t status=hipGetLastError();
+    if(status!=hipSuccess) return status;
+    WmmaFusedOutput fused{};
+    fused.relu2_out_f16=reinterpret_cast<_Float16*>(out_w2_transformed_f16);
+    fused.w2_suh=w2.suh;
+    fused.clamp_scale=clamp_scale;
+    return launch_wmma_tiled(w1,transformed,nullptr,rows,1,stream,&fused,8);
+}
+
+hipError_t launch_linear_pretransformed(const DeviceWeights& w,const void* transformed_f16,
+    float* output,int rows,void* workspace,hipStream_t stream,float alpha,float beta) {
+    if(rows==0) return hipSuccess;
+    if(!transformed_f16 || !output || !workspace ||
+       (reinterpret_cast<uintptr_t>(transformed_f16)&15u)!=0u) return hipErrorInvalidValue;
+    const size_t bytes=linear_workspace_bytes(w,rows);
+    if(bytes==SIZE_MAX || w.bits<1 || w.bits>8 || w.codebook<0 || w.codebook>2) return hipErrorInvalidValue;
+    const auto* transformed=reinterpret_cast<const _Float16*>(transformed_f16);
+    auto* partial=reinterpret_cast<float*>(reinterpret_cast<char*>(workspace)+align256(size_t(rows)*w.input*2));
+    const int splits=linear_split_count(w,rows);
+    hipError_t status=hipErrorNotSupported;
+    if(wmma_tiled_enabled()) {
+        if(wmma_tiled_fuse_selected(w,rows,splits)) {
+            WmmaFusedOutput fused_out{};
+            fused_out.output=output;
+            fused_out.alpha=alpha;
+            fused_out.beta=beta;
+            status=launch_wmma_tiled(w,transformed,partial,rows,splits,stream,&fused_out);
+            if(status!=hipErrorNotSupported) return status;
+        }
+        status=launch_wmma_tiled(w,transformed,partial,rows,splits,stream);
+    }
+    if(status==hipErrorNotSupported) status=launch_wmma_core(w,transformed,partial,rows,splits,stream);
+    if(status!=hipSuccess) return status;
+    output_transform<<<(size_t(rows)*(w.output/128)+3)/4,128,0,stream>>>(partial,w.svh,w.bias,output,w.output,rows,splits,alpha,beta);
+    return hipGetLastError();
+}
+
+hipError_t launch_linear_pretransformed_bf16(const DeviceWeights& w,const void* transformed_f16,
+    uint16_t* output_bf16,int rows,hipStream_t stream,float alpha) {
+    if(rows==0) return hipSuccess;
+    if(!transformed_f16 || !output_bf16 || (reinterpret_cast<uintptr_t>(transformed_f16)&15u)!=0u)
+        return hipErrorInvalidValue;
+    if(!linear_pretransformed_bf16_eligible(w,rows)) return hipErrorNotSupported;
+    WmmaFusedOutput fused_out{};
+    fused_out.output_bf16=output_bf16;
+    fused_out.alpha=alpha;
+    fused_out.beta=0.0f;
+    return launch_wmma_tiled(w,reinterpret_cast<const _Float16*>(transformed_f16),
+        nullptr,rows,1,stream,&fused_out,8);
+}
+
+hipError_t launch_input_transform_multi(const float* input,const uint16_t* const* suhs,
+    void* const* outs_f16,int count,int input_size,int rows,hipStream_t stream) {
+    if(rows==0) return hipSuccess;
+    if(!input || !suhs || !outs_f16 || count<2 || count>4 ||
+       input_size<=0 || (input_size%128)!=0 || rows<0) return hipErrorInvalidValue;
+    MultiTransformArgs args{};
+    for(int i=0;i<count;++i) {
+        if(!suhs[i] || !outs_f16[i] || (reinterpret_cast<uintptr_t>(outs_f16[i])&15u)!=0u)
+            return hipErrorInvalidValue;
+        args.suhs[i]=suhs[i];
+        args.outs[i]=reinterpret_cast<_Float16*>(outs_f16[i]);
+    }
+    const size_t blocks=(size_t(rows)*(input_size/128)+3)/4;
+    if(count==2) input_transform_multi<2><<<blocks,128,0,stream>>>(input,args,input_size,rows);
+    else if(count==3) input_transform_multi<3><<<blocks,128,0,stream>>>(input,args,input_size,rows);
+    else input_transform_multi<4><<<blocks,128,0,stream>>>(input,args,input_size,rows);
+    return hipGetLastError();
+}
 }

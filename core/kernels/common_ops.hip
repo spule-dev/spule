@@ -346,98 +346,145 @@ bool is_rdna3_common_device() {
     return cached;
 }
 
-__launch_bounds__(128) __global__
+template <bool DualOut, int BM, int BN, int BK>
+__launch_bounds__(2 * (BN / 32) * 32) __global__
     void f16_linear_wmma_kernel(const uint16_t* __restrict__ w_f16,
                                 const float* __restrict__ x,
-                                float* __restrict__ y,
+                                float* __restrict__ y_a,
+                                float* __restrict__ y_b,
                                 int n_tokens,
                                 int in_dim,
-                                int out_dim,
+                                int out_a,
+                                int out_b,
                                 bool add_to_y) {
-    constexpr int BM = 64;
-    constexpr int BN = 64;
-    constexpr int BK = 32;
-    constexpr int STRIDE = BK + 8;  // 40 halves = 80 B (16 B aligned)
+    static_assert((BM == 64 && BN == 64 && BK == 32) || (BM == 32 && BN == 64 && BK == 64) ||
+                      (BM == 32 && BN == 128 && BK == 64) || (BM == 64 && BN == 128 && BK == 64),
+                  "unsupported f16_linear_wmma tile");
+    constexpr int WM = BM / 2;                 // 16 or 32
+    constexpr int WN = 32;
+    constexpr int WAVES_M = 2;
+    constexpr int WAVES_N = BN / WN;           // 2 or 4
+    constexpr int THREADS = WAVES_M * WAVES_N * 32;  // 128 or 256
+    constexpr int MT = WM / 16;                // 1 or 2
+    constexpr int KT = BK / 16;                // 2 or 4
+    constexpr int STRIDE = BK + 8;             // 40 or 72 halves (16 B aligned)
+    constexpr int A_PER_T = (BM * (BK / 4)) / THREADS;  // 2 or 4
+    constexpr int B_PER_T = (BN * (BK / 8)) / THREADS;  // 2 or 4
+    constexpr int A_SHIFT = (BK == 64) ? 4 : 3;
+    constexpr int A_MASK = (BK / 4) - 1;
+    constexpr int B_SHIFT = (BK == 64) ? 3 : 2;
+    constexpr int B_MASK = (BK / 8) - 1;
+    constexpr int K_SHIFT = (BK == 64) ? 6 : 5;
 
     __shared__ alignas(16) _Float16 sA[BM][STRIDE];
     __shared__ alignas(16) _Float16 sB[BN][STRIDE];
 
+    const int total_out = DualOut ? (out_a + out_b) : out_a;
     const int m0 = static_cast<int>(blockIdx.y) * BM;
     const int n0 = static_cast<int>(blockIdx.x) * BN;
     const int tid = static_cast<int>(threadIdx.x);
     const int wave = tid >> 5;
     const int lane = tid & 31;
-    const int wave_m = wave >> 1;  // 0..1
-    const int wave_n = wave & 1;   // 0..1
+    const int wave_m = wave / WAVES_N;  // 0..1
+    const int wave_n = wave % WAVES_N;  // 0..1 or 0..3
     const int l16 = lane & 15;
     const int half = lane >> 4;
 
-    LinFloatx8 acc[2][2] = {};
+    LinFloatx8 acc[MT][2] = {};
+    float4 a_raw[A_PER_T];
+    uint4 b_raw[B_PER_T];
 
-    for (int k0 = 0; k0 < in_dim; k0 += BK) {
-        // Load A: 64 * 32 F32 -> F16 via 512 float4 loads (4 per thread)
+    auto fetch = [&](int k0) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int idx = tid + i * 128;
-            const int r = idx >> 3;
-            const int c4 = (idx & 7) << 2;
+        for (int i = 0; i < A_PER_T; ++i) {
+            const int idx = tid + i * THREADS;
+            const int r = idx >> A_SHIFT;
+            const int c4 = (idx & A_MASK) << 2;
             const int t = m0 + r;
-            _Float16 h4[4] = {_Float16(0.0f), _Float16(0.0f), _Float16(0.0f), _Float16(0.0f)};
-            if (t < n_tokens) {
-                const float4 xv = *reinterpret_cast<const float4*>(
-                    x + static_cast<std::size_t>(t) * in_dim + k0 + c4);
-                h4[0] = static_cast<_Float16>(xv.x);
-                h4[1] = static_cast<_Float16>(xv.y);
-                h4[2] = static_cast<_Float16>(xv.z);
-                h4[3] = static_cast<_Float16>(xv.w);
-            }
+            a_raw[i] = (t < n_tokens)
+                           ? *reinterpret_cast<const float4*>(
+                                 x + static_cast<std::size_t>(t) * in_dim + k0 + c4)
+                           : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+#pragma unroll
+        for (int i = 0; i < B_PER_T; ++i) {
+            const int idx = tid + i * THREADS;
+            const int r = idx >> B_SHIFT;
+            const int c8 = (idx & B_MASK) << 3;
+            const int col = n0 + r;
+            b_raw[i] = (col < total_out)
+                           ? *reinterpret_cast<const uint4*>(
+                                 w_f16 + static_cast<std::size_t>(col) * in_dim + k0 + c8)
+                           : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+
+    auto store = [&]() {
+#pragma unroll
+        for (int i = 0; i < A_PER_T; ++i) {
+            const int idx = tid + i * THREADS;
+            const int r = idx >> A_SHIFT;
+            const int c4 = (idx & A_MASK) << 2;
+            const float4 xv = a_raw[i];
+            const _Float16 h4[4] = {static_cast<_Float16>(xv.x), static_cast<_Float16>(xv.y),
+                                    static_cast<_Float16>(xv.z), static_cast<_Float16>(xv.w)};
             uint2 pk;
             std::memcpy(&pk, h4, 8);
             *reinterpret_cast<uint2*>(&sA[r][c4]) = pk;
         }
-        // Load B: 64 * 32 F16 via 256 uint4 loads (2 per thread)
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int idx = tid + i * 128;
-            const int r = idx >> 2;
-            const int c8 = (idx & 3) << 3;
-            const int col = n0 + r;
-            uint4 wv = make_uint4(0u, 0u, 0u, 0u);
-            if (col < out_dim) {
-                wv = *reinterpret_cast<const uint4*>(
-                    w_f16 + static_cast<std::size_t>(col) * in_dim + k0 + c8);
-            }
-            *reinterpret_cast<uint4*>(&sB[r][c8]) = wv;
+        for (int i = 0; i < B_PER_T; ++i) {
+            const int idx = tid + i * THREADS;
+            const int r = idx >> B_SHIFT;
+            const int c8 = (idx & B_MASK) << 3;
+            *reinterpret_cast<uint4*>(&sB[r][c8]) = b_raw[i];
         }
-        __syncthreads();
+    };
 
-#pragma unroll
-        for (int kk = 0; kk < 2; ++kk) {
-            const LinFrag a0 = *reinterpret_cast<const LinFrag*>(&sA[wave_m * 32 + l16][kk * 16]);
-            const LinFrag a1 = *reinterpret_cast<const LinFrag*>(&sA[wave_m * 32 + 16 + l16][kk * 16]);
-            const LinFrag b0 = *reinterpret_cast<const LinFrag*>(&sB[wave_n * 32 + l16][kk * 16]);
-            const LinFrag b1 = *reinterpret_cast<const LinFrag*>(&sB[wave_n * 32 + 16 + l16][kk * 16]);
-            acc[0][0] = lin_wmma_f16(a0, b0, acc[0][0]);
-            acc[0][1] = lin_wmma_f16(a0, b1, acc[0][1]);
-            acc[1][0] = lin_wmma_f16(a1, b0, acc[1][0]);
-            acc[1][1] = lin_wmma_f16(a1, b1, acc[1][1]);
-        }
+    const int stages = in_dim >> K_SHIFT;
+    if (stages > 0) fetch(0);
+    for (int s = 0; s < stages; ++s) {
+        store();
         __syncthreads();
+        if (s + 1 < stages) fetch((s + 1) << K_SHIFT);
+
+#pragma unroll 1
+        for (int kk = 0; kk < KT; ++kk) {
+            const LinFrag b0 = *reinterpret_cast<const LinFrag*>(&sB[wave_n * 32 + l16][kk * 16]);
+            const LinFrag b1 =
+                *reinterpret_cast<const LinFrag*>(&sB[wave_n * 32 + 16 + l16][kk * 16]);
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                const LinFrag a =
+                    *reinterpret_cast<const LinFrag*>(&sA[wave_m * WM + mt * 16 + l16][kk * 16]);
+                acc[mt][0] = lin_wmma_f16(a, b0, acc[mt][0]);
+                acc[mt][1] = lin_wmma_f16(a, b1, acc[mt][1]);
+            }
+        }
+        if (s + 1 < stages) __syncthreads();
     }
 
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt) {
+    for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             const int col = n0 + wave_n * 32 + nt * 16 + l16;
-            if (col < out_dim) {
+            if (col < total_out) {
 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
-                    const int t = m0 + wave_m * 32 + mt * 16 + 2 * r + half;
+                    const int t = m0 + wave_m * WM + mt * 16 + 2 * r + half;
                     if (t < n_tokens) {
-                        float* dst = y + static_cast<std::size_t>(t) * out_dim + col;
                         const float val = acc[mt][nt][r];
-                        *dst = add_to_y ? (*dst + val) : val;
+                        if constexpr (DualOut) {
+                            if (col < out_a) {
+                                y_a[static_cast<std::size_t>(t) * out_a + col] = val;
+                            } else {
+                                y_b[static_cast<std::size_t>(t) * out_b + (col - out_a)] = val;
+                            }
+                        } else {
+                            float* dst = y_a + static_cast<std::size_t>(t) * out_a + col;
+                            *dst = add_to_y ? (*dst + val) : val;
+                        }
                     }
                 }
             }
@@ -446,6 +493,40 @@ __launch_bounds__(128) __global__
 }
 
 // ---------------- 3-Stream Hyper-Connections & Norms ----------------
+
+__device__ __forceinline__ std::uint32_t f32_to_bf16_rne(float f) {
+    std::uint32_t u = __float_as_uint(f);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return u >> 16;
+}
+
+__device__ __forceinline__ uint2 f32x4_to_bf16x4(float4 v) {
+    return make_uint2(f32_to_bf16_rne(v.x) | (f32_to_bf16_rne(v.y) << 16),
+                      f32_to_bf16_rne(v.z) | (f32_to_bf16_rne(v.w) << 16));
+}
+
+__device__ __forceinline__ float4 bf16x4_to_f32x4(uint2 p) {
+    return make_float4(__uint_as_float((p.x & 0xFFFFu) << 16),
+                       __uint_as_float(p.x & 0xFFFF0000u),
+                       __uint_as_float((p.y & 0xFFFFu) << 16),
+                       __uint_as_float(p.y & 0xFFFF0000u));
+}
+
+__global__ void hc_init_streams_bf16_kernel(const float* __restrict__ x,
+                                            std::uint16_t* __restrict__ streams_bf16,
+                                            int n_tokens,
+                                            int d) {
+    const int t = static_cast<int>(blockIdx.y);
+    const int i4 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int d4 = d >> 2;
+    if (t >= n_tokens || i4 >= d4) return;
+    const auto* src4 = reinterpret_cast<const float4*>(x + static_cast<std::size_t>(t) * d);
+    const uint2 b = f32x4_to_bf16x4(src4[i4]);
+    std::uint16_t* st = streams_bf16 + static_cast<std::size_t>(t) * 3 * d;
+    reinterpret_cast<uint2*>(st)[i4] = b;
+    reinterpret_cast<uint2*>(st + d)[i4] = b;
+    reinterpret_cast<uint2*>(st + 2 * d)[i4] = b;
+}
 
 __global__ void hc_init_streams_kernel(const float* __restrict__ x,
                                        float* __restrict__ streams,
@@ -539,7 +620,68 @@ __global__ void hc_read_rmsnorm_kernel(const float* __restrict__ streams,
     }
 }
 
-__global__ void hc_read_rmsnorm_pair_kernel(const float* __restrict__ streams,
+template <bool StreamsBf16>
+__global__ void hc_read_rmsnorm_vec4_kernel(const void* __restrict__ streams_raw,
+                                            const float* __restrict__ hc_w,
+                                            const float* __restrict__ norm_w,
+                                            float* __restrict__ out,
+                                            int n_tokens,
+                                            int d,
+                                            float eps) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= n_tokens) return;
+    const float w0 = hc_w[0], w1 = hc_w[1], w2 = hc_w[2];
+    const int d4 = d >> 2;
+    const auto* nw = reinterpret_cast<const float4*>(norm_w);
+    auto* dst4 = reinterpret_cast<float4*>(out + static_cast<std::size_t>(t) * d);
+
+    float4 vals[4];
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = static_cast<int>(threadIdx.x) + k * 256;
+        if (i < d4) {
+            float4 a, b, c;
+            if constexpr (StreamsBf16) {
+                const auto* st = static_cast<const std::uint16_t*>(streams_raw) +
+                                 static_cast<std::size_t>(t) * 3 * d;
+                a = bf16x4_to_f32x4(reinterpret_cast<const uint2*>(st)[i]);
+                b = bf16x4_to_f32x4(reinterpret_cast<const uint2*>(st + d)[i]);
+                c = bf16x4_to_f32x4(reinterpret_cast<const uint2*>(st + 2 * d)[i]);
+            } else {
+                const auto* st =
+                    static_cast<const float*>(streams_raw) + static_cast<std::size_t>(t) * 3 * d;
+                a = reinterpret_cast<const float4*>(st)[i];
+                b = reinterpret_cast<const float4*>(st + d)[i];
+                c = reinterpret_cast<const float4*>(st + 2 * d)[i];
+            }
+            float4 v;
+            v.x = fmaf(w2, c.x, fmaf(w1, b.x, w0 * a.x));
+            v.y = fmaf(w2, c.y, fmaf(w1, b.y, w0 * a.y));
+            v.z = fmaf(w2, c.z, fmaf(w1, b.z, w0 * a.z));
+            v.w = fmaf(w2, c.w, fmaf(w1, b.w, w0 * a.w));
+            vals[k] = v;
+            ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+        }
+    }
+    __shared__ float s_wave[8];
+    const float inv_rms = rsqrtf(block_sum_256(ss, s_wave) / static_cast<float>(d) + eps);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int i = static_cast<int>(threadIdx.x) + k * 256;
+        if (i < d4) {
+            const float4 v = vals[k];
+            const float4 w = nw[i];
+            dst4[i] = make_float4(v.x * inv_rms * w.x,
+                                  v.y * inv_rms * w.y,
+                                  v.z * inv_rms * w.z,
+                                  v.w * inv_rms * w.w);
+        }
+    }
+}
+
+template <bool StreamsBf16>
+__global__ void hc_read_rmsnorm_pair_kernel(const void* __restrict__ streams_raw,
                                             const float* __restrict__ hc_w_a,
                                             const float* __restrict__ norm_w_a,
                                             float* __restrict__ out_a,
@@ -554,11 +696,7 @@ __global__ void hc_read_rmsnorm_pair_kernel(const float* __restrict__ streams,
 
     const float wa0 = hc_w_a[0], wa1 = hc_w_a[1], wa2 = hc_w_a[2];
     const float wb0 = hc_w_b[0], wb1 = hc_w_b[1], wb2 = hc_w_b[2];
-    const float* st = streams + static_cast<std::size_t>(t) * 3 * d;
     const int d4 = d >> 2;
-    const auto* s0 = reinterpret_cast<const float4*>(st);
-    const auto* s1 = reinterpret_cast<const float4*>(st + d);
-    const auto* s2 = reinterpret_cast<const float4*>(st + 2 * d);
     const auto* nwa = reinterpret_cast<const float4*>(norm_w_a);
     const auto* nwb = reinterpret_cast<const float4*>(norm_w_b);
     auto* dsta = reinterpret_cast<float4*>(out_a + static_cast<std::size_t>(t) * d);
@@ -572,9 +710,20 @@ __global__ void hc_read_rmsnorm_pair_kernel(const float* __restrict__ streams,
     for (int k = 0; k < 4; ++k) {
         const int i = static_cast<int>(threadIdx.x) + k * 256;
         if (i < d4) {
-            const float4 x0 = s0[i];
-            const float4 x1 = s1[i];
-            const float4 x2 = s2[i];
+            float4 x0, x1, x2;
+            if constexpr (StreamsBf16) {
+                const auto* st = static_cast<const std::uint16_t*>(streams_raw) +
+                                 static_cast<std::size_t>(t) * 3 * d;
+                x0 = bf16x4_to_f32x4(reinterpret_cast<const uint2*>(st)[i]);
+                x1 = bf16x4_to_f32x4(reinterpret_cast<const uint2*>(st + d)[i]);
+                x2 = bf16x4_to_f32x4(reinterpret_cast<const uint2*>(st + 2 * d)[i]);
+            } else {
+                const auto* st =
+                    static_cast<const float*>(streams_raw) + static_cast<std::size_t>(t) * 3 * d;
+                x0 = reinterpret_cast<const float4*>(st)[i];
+                x1 = reinterpret_cast<const float4*>(st + d)[i];
+                x2 = reinterpret_cast<const float4*>(st + 2 * d)[i];
+            }
             float4 a;
             a.x = fmaf(wa2, x2.x, fmaf(wa1, x1.x, wa0 * x0.x));
             a.y = fmaf(wa2, x2.y, fmaf(wa1, x1.y, wa0 * x0.y));
@@ -686,7 +835,8 @@ __global__ void hc_write_kernel(float* __restrict__ streams,
     st[2 * d + i] = m20 * s0 + m21 * s1 + m22 * s2 + w2 * u;
 }
 
-__global__ void hc_write_read_rmsnorm_kernel(float* __restrict__ streams,
+template <bool StreamsBf16>
+__global__ void hc_write_read_rmsnorm_kernel(void* __restrict__ streams_raw,
                                              const float* __restrict__ mix,
                                              const float* __restrict__ hc_write_w,
                                              const float* __restrict__ update,
@@ -706,10 +856,6 @@ __global__ void hc_write_read_rmsnorm_kernel(float* __restrict__ streams,
     const float r0 = hc_read_w[0], r1 = hc_read_w[1], r2 = hc_read_w[2];
 
     const int d4 = d >> 2;
-    float* st = streams + static_cast<std::size_t>(t) * 3 * d;
-    auto* st0 = reinterpret_cast<float4*>(st);
-    auto* st1 = reinterpret_cast<float4*>(st + d);
-    auto* st2 = reinterpret_cast<float4*>(st + 2 * d);
     const auto* upd =
         reinterpret_cast<const float4*>(update + static_cast<std::size_t>(t) * d);
     const auto* nw = reinterpret_cast<const float4*>(norm_w);
@@ -721,9 +867,19 @@ __global__ void hc_write_read_rmsnorm_kernel(float* __restrict__ streams,
     for (int k = 0; k < 4; ++k) {
         const int i = static_cast<int>(threadIdx.x) + k * 256;
         if (i < d4) {
-            const float4 s0 = st0[i];
-            const float4 s1 = st1[i];
-            const float4 s2 = st2[i];
+            float4 s0, s1, s2;
+            if constexpr (StreamsBf16) {
+                auto* st =
+                    static_cast<std::uint16_t*>(streams_raw) + static_cast<std::size_t>(t) * 3 * d;
+                s0 = bf16x4_to_f32x4(reinterpret_cast<const uint2*>(st)[i]);
+                s1 = bf16x4_to_f32x4(reinterpret_cast<const uint2*>(st + d)[i]);
+                s2 = bf16x4_to_f32x4(reinterpret_cast<const uint2*>(st + 2 * d)[i]);
+            } else {
+                auto* st = static_cast<float*>(streams_raw) + static_cast<std::size_t>(t) * 3 * d;
+                s0 = reinterpret_cast<const float4*>(st)[i];
+                s1 = reinterpret_cast<const float4*>(st + d)[i];
+                s2 = reinterpret_cast<const float4*>(st + 2 * d)[i];
+            }
             const float4 u = upd[i];
             const float4 n0 = make_float4(
                 fmaf(w0, u.x, fmaf(m02, s2.x, fmaf(m01, s1.x, m00 * s0.x))),
@@ -740,9 +896,18 @@ __global__ void hc_write_read_rmsnorm_kernel(float* __restrict__ streams,
                 fmaf(w2, u.y, fmaf(m22, s2.y, fmaf(m21, s1.y, m20 * s0.y))),
                 fmaf(w2, u.z, fmaf(m22, s2.z, fmaf(m21, s1.z, m20 * s0.z))),
                 fmaf(w2, u.w, fmaf(m22, s2.w, fmaf(m21, s1.w, m20 * s0.w))));
-            st0[i] = n0;
-            st1[i] = n1;
-            st2[i] = n2;
+            if constexpr (StreamsBf16) {
+                auto* st =
+                    static_cast<std::uint16_t*>(streams_raw) + static_cast<std::size_t>(t) * 3 * d;
+                reinterpret_cast<uint2*>(st)[i] = f32x4_to_bf16x4(n0);
+                reinterpret_cast<uint2*>(st + d)[i] = f32x4_to_bf16x4(n1);
+                reinterpret_cast<uint2*>(st + 2 * d)[i] = f32x4_to_bf16x4(n2);
+            } else {
+                auto* st = static_cast<float*>(streams_raw) + static_cast<std::size_t>(t) * 3 * d;
+                reinterpret_cast<float4*>(st)[i] = n0;
+                reinterpret_cast<float4*>(st + d)[i] = n1;
+                reinterpret_cast<float4*>(st + 2 * d)[i] = n2;
+            }
             float4 v;
             v.x = fmaf(r2, n2.x, fmaf(r1, n1.x, r0 * n0.x));
             v.y = fmaf(r2, n2.y, fmaf(r1, n1.y, r0 * n0.y));
@@ -768,8 +933,9 @@ __global__ void hc_write_read_rmsnorm_kernel(float* __restrict__ streams,
     }
 }
 
+template <bool StreamsBf16>
 __global__ void hc_write_read_rmsnorm_pair_kernel(
-    float* __restrict__ streams,
+    void* __restrict__ streams_raw,
     const float* __restrict__ mix,
     const float* __restrict__ hc_write_w,
     const float* __restrict__ update,
@@ -793,10 +959,6 @@ __global__ void hc_write_read_rmsnorm_pair_kernel(
     const float rb0 = hc_read_w_b[0], rb1 = hc_read_w_b[1], rb2 = hc_read_w_b[2];
 
     const int d4 = d >> 2;
-    float* st = streams + static_cast<std::size_t>(t) * 3 * d;
-    auto* st0 = reinterpret_cast<float4*>(st);
-    auto* st1 = reinterpret_cast<float4*>(st + d);
-    auto* st2 = reinterpret_cast<float4*>(st + 2 * d);
     const auto* upd =
         reinterpret_cast<const float4*>(update + static_cast<std::size_t>(t) * d);
     const auto* nwa = reinterpret_cast<const float4*>(norm_w_a);
@@ -812,9 +974,19 @@ __global__ void hc_write_read_rmsnorm_pair_kernel(
     for (int k = 0; k < 4; ++k) {
         const int i = static_cast<int>(threadIdx.x) + k * 256;
         if (i < d4) {
-            const float4 s0 = st0[i];
-            const float4 s1 = st1[i];
-            const float4 s2 = st2[i];
+            float4 s0, s1, s2;
+            if constexpr (StreamsBf16) {
+                auto* st =
+                    static_cast<std::uint16_t*>(streams_raw) + static_cast<std::size_t>(t) * 3 * d;
+                s0 = bf16x4_to_f32x4(reinterpret_cast<const uint2*>(st)[i]);
+                s1 = bf16x4_to_f32x4(reinterpret_cast<const uint2*>(st + d)[i]);
+                s2 = bf16x4_to_f32x4(reinterpret_cast<const uint2*>(st + 2 * d)[i]);
+            } else {
+                auto* st = static_cast<float*>(streams_raw) + static_cast<std::size_t>(t) * 3 * d;
+                s0 = reinterpret_cast<const float4*>(st)[i];
+                s1 = reinterpret_cast<const float4*>(st + d)[i];
+                s2 = reinterpret_cast<const float4*>(st + 2 * d)[i];
+            }
             const float4 u = upd[i];
             const float4 n0 = make_float4(
                 fmaf(w0, u.x, fmaf(m02, s2.x, fmaf(m01, s1.x, m00 * s0.x))),
@@ -831,9 +1003,18 @@ __global__ void hc_write_read_rmsnorm_pair_kernel(
                 fmaf(w2, u.y, fmaf(m22, s2.y, fmaf(m21, s1.y, m20 * s0.y))),
                 fmaf(w2, u.z, fmaf(m22, s2.z, fmaf(m21, s1.z, m20 * s0.z))),
                 fmaf(w2, u.w, fmaf(m22, s2.w, fmaf(m21, s1.w, m20 * s0.w))));
-            st0[i] = n0;
-            st1[i] = n1;
-            st2[i] = n2;
+            if constexpr (StreamsBf16) {
+                auto* st =
+                    static_cast<std::uint16_t*>(streams_raw) + static_cast<std::size_t>(t) * 3 * d;
+                reinterpret_cast<uint2*>(st)[i] = f32x4_to_bf16x4(n0);
+                reinterpret_cast<uint2*>(st + d)[i] = f32x4_to_bf16x4(n1);
+                reinterpret_cast<uint2*>(st + 2 * d)[i] = f32x4_to_bf16x4(n2);
+            } else {
+                auto* st = static_cast<float*>(streams_raw) + static_cast<std::size_t>(t) * 3 * d;
+                reinterpret_cast<float4*>(st)[i] = n0;
+                reinterpret_cast<float4*>(st + d)[i] = n1;
+                reinterpret_cast<float4*>(st + 2 * d)[i] = n2;
+            }
             float4 a;
             a.x = fmaf(ra2, n2.x, fmaf(ra1, n1.x, ra0 * n0.x));
             a.y = fmaf(ra2, n2.y, fmaf(ra1, n1.y, ra0 * n0.y));
@@ -1585,10 +1766,33 @@ bool launch_f16_linear(const uint16_t* d_w_f16,
 
     const bool can_vec =
         (in_dim & 7) == 0 && ptr_aligned_16(d_w_f16) && ptr_aligned_16(d_x);
-    if (can_vec && n_tokens >= 16 && (in_dim & 31) == 0 && (out_dim & 15) == 0 &&
-        is_rdna3_common_device()) {
+    if (can_vec && n_tokens >= 16 && (in_dim & 31) == 0 && is_rdna3_common_device()) {
+        if (n_tokens >= 256 && (in_dim & 63) == 0) {
+            if (out_dim > 128) {
+                const dim3 grid((out_dim + 127) / 128, (n_tokens + 63) / 64);
+                hipLaunchKernelGGL((f16_linear_wmma_kernel<false, 64, 128, 64>),
+                                   grid, dim3(256), 0, stream,
+                                   d_w_f16, d_x, d_y, nullptr,
+                                   n_tokens, in_dim, out_dim, 0, add_to_y);
+                return hipGetLastError() == hipSuccess;
+            }
+            if (out_dim > 64) {
+                const dim3 grid((out_dim + 127) / 128, (n_tokens + 31) / 32);
+                hipLaunchKernelGGL((f16_linear_wmma_kernel<false, 32, 128, 64>),
+                                   grid, dim3(256), 0, stream,
+                                   d_w_f16, d_x, d_y, nullptr,
+                                   n_tokens, in_dim, out_dim, 0, add_to_y);
+                return hipGetLastError() == hipSuccess;
+            }
+            const dim3 grid((out_dim + 63) / 64, (n_tokens + 31) / 32);
+            hipLaunchKernelGGL((f16_linear_wmma_kernel<false, 32, 64, 64>),
+                               grid, dim3(128), 0, stream,
+                               d_w_f16, d_x, d_y, nullptr,
+                               n_tokens, in_dim, out_dim, 0, add_to_y);
+            return hipGetLastError() == hipSuccess;
+        }
         const dim3 grid((out_dim + 63) / 64, (n_tokens + 63) / 64);
-        hipLaunchKernelGGL(f16_linear_wmma_kernel,
+        hipLaunchKernelGGL((f16_linear_wmma_kernel<false, 64, 64, 32>),
                            grid,
                            dim3(128),
                            0,
@@ -1596,9 +1800,11 @@ bool launch_f16_linear(const uint16_t* d_w_f16,
                            d_w_f16,
                            d_x,
                            d_y,
+                           nullptr,
                            n_tokens,
                            in_dim,
                            out_dim,
+                           0,
                            add_to_y);
         return hipGetLastError() == hipSuccess;
     }
@@ -1706,6 +1912,48 @@ bool launch_f16_linear_dual(const uint16_t* d_w_ab_f16,
     const int total_out = out_a + out_b;
     const bool can_vec =
         (in_dim & 7) == 0 && ptr_aligned_16(d_w_ab_f16) && ptr_aligned_16(d_x);
+    if (can_vec && n_tokens >= 16 && (in_dim & 31) == 0 && is_rdna3_common_device()) {
+        if (n_tokens >= 256 && (in_dim & 63) == 0) {
+            if (total_out > 128) {
+                const dim3 grid((total_out + 127) / 128, (n_tokens + 63) / 64);
+                hipLaunchKernelGGL((f16_linear_wmma_kernel<true, 64, 128, 64>),
+                                   grid, dim3(256), 0, stream,
+                                   d_w_ab_f16, d_x, d_y_a, d_y_b,
+                                   n_tokens, in_dim, out_a, out_b, false);
+                return hipGetLastError() == hipSuccess;
+            }
+            if (total_out > 64) {
+                const dim3 grid((total_out + 127) / 128, (n_tokens + 31) / 32);
+                hipLaunchKernelGGL((f16_linear_wmma_kernel<true, 32, 128, 64>),
+                                   grid, dim3(256), 0, stream,
+                                   d_w_ab_f16, d_x, d_y_a, d_y_b,
+                                   n_tokens, in_dim, out_a, out_b, false);
+                return hipGetLastError() == hipSuccess;
+            }
+            const dim3 grid((total_out + 63) / 64, (n_tokens + 31) / 32);
+            hipLaunchKernelGGL((f16_linear_wmma_kernel<true, 32, 64, 64>),
+                               grid, dim3(128), 0, stream,
+                               d_w_ab_f16, d_x, d_y_a, d_y_b,
+                               n_tokens, in_dim, out_a, out_b, false);
+            return hipGetLastError() == hipSuccess;
+        }
+        const dim3 grid((total_out + 63) / 64, (n_tokens + 63) / 64);
+        hipLaunchKernelGGL((f16_linear_wmma_kernel<true, 64, 64, 32>),
+                           grid,
+                           dim3(128),
+                           0,
+                           stream,
+                           d_w_ab_f16,
+                           d_x,
+                           d_y_a,
+                           d_y_b,
+                           n_tokens,
+                           in_dim,
+                           out_a,
+                           out_b,
+                           false);
+        return hipGetLastError() == hipSuccess;
+    }
     if (can_vec && n_tokens < 16 && total_out <= 256 && in_dim >= 512) {
         if (n_tokens == 1) {
             hipLaunchKernelGGL((f16_linear_row_coop_kernel<1, true>),
@@ -1793,12 +2041,12 @@ bool launch_hc_read_rmsnorm_pair(const float* streams,
         ptr_aligned_16(norm_w_b) && ptr_aligned_16(out_a) &&
         ptr_aligned_16(out_b);
     if (aligned && (d & 3) == 0 && d <= 4096) {
-        hipLaunchKernelGGL(hc_read_rmsnorm_pair_kernel,
+        hipLaunchKernelGGL((hc_read_rmsnorm_pair_kernel<false>),
                            dim3(n_tokens),
                            dim3(256),
                            0,
                            stream,
-                           streams,
+                           static_cast<const void*>(streams),
                            hc_w_a,
                            norm_w_a,
                            out_a,
@@ -1869,12 +2117,12 @@ bool launch_hc_write_read_rmsnorm(float* streams,
         ptr_aligned_16(streams) && ptr_aligned_16(update) &&
         ptr_aligned_16(norm_w) && ptr_aligned_16(out);
     if (aligned && (d & 3) == 0 && d <= 4096) {
-        hipLaunchKernelGGL(hc_write_read_rmsnorm_kernel,
+        hipLaunchKernelGGL((hc_write_read_rmsnorm_kernel<false>),
                            dim3(n_tokens),
                            dim3(256),
                            0,
                            stream,
-                           streams,
+                           static_cast<void*>(streams),
                            mix_3x3,
                            hc_write_w,
                            update,
@@ -1911,12 +2159,12 @@ bool launch_hc_write_read_rmsnorm_pair(float* streams,
         ptr_aligned_16(norm_w_a) && ptr_aligned_16(norm_w_b) &&
         ptr_aligned_16(out_a) && ptr_aligned_16(out_b);
     if (aligned && (d & 3) == 0 && d <= 4096) {
-        hipLaunchKernelGGL(hc_write_read_rmsnorm_pair_kernel,
+        hipLaunchKernelGGL((hc_write_read_rmsnorm_pair_kernel<false>),
                            dim3(n_tokens),
                            dim3(256),
                            0,
                            stream,
-                           streams,
+                           static_cast<void*>(streams),
                            mix_3x3,
                            hc_write_w,
                            update,
@@ -1934,6 +2182,166 @@ bool launch_hc_write_read_rmsnorm_pair(float* streams,
     return launch_hc_write(streams, mix_3x3, hc_write_w, update, n_tokens, d, stream) &&
            launch_hc_read_rmsnorm_pair(streams, hc_read_w_a, norm_w_a, out_a,
                                        hc_read_w_b, norm_w_b, out_b, n_tokens, d, eps, stream);
+}
+
+bool launch_hc_init_streams_bf16(const float* x,
+                                 uint16_t* streams_bf16,
+                                 int n_tokens,
+                                 int d,
+                                 hipStream_t stream) {
+    if (n_tokens <= 0) return true;
+    if (d <= 0 || (d & 7) != 0 || d > 4096 || !ptr_aligned_16(x) || !ptr_aligned_16(streams_bf16)) {
+        return false;
+    }
+    const int d4 = d >> 2;
+    hipLaunchKernelGGL(hc_init_streams_bf16_kernel,
+                       dim3((d4 + 255) / 256, n_tokens),
+                       dim3(256),
+                       0,
+                       stream,
+                       x,
+                       streams_bf16,
+                       n_tokens,
+                       d);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool launch_hc_read_rmsnorm_bf16(const uint16_t* streams_bf16,
+                                 const float* hc_w,
+                                 const float* norm_w,
+                                 float* out,
+                                 int n_tokens,
+                                 int d,
+                                 float eps,
+                                 hipStream_t stream) {
+    if (n_tokens <= 0) return true;
+    if (d <= 0 || (d & 7) != 0 || d > 4096 || !ptr_aligned_16(streams_bf16) ||
+        !ptr_aligned_16(norm_w) || !ptr_aligned_16(out)) {
+        return false;
+    }
+    hipLaunchKernelGGL((hc_read_rmsnorm_vec4_kernel<true>),
+                       dim3(n_tokens),
+                       dim3(256),
+                       0,
+                       stream,
+                       static_cast<const void*>(streams_bf16),
+                       hc_w,
+                       norm_w,
+                       out,
+                       n_tokens,
+                       d,
+                       eps);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool launch_hc_read_rmsnorm_pair_bf16(const uint16_t* streams_bf16,
+                                      const float* hc_w_a,
+                                      const float* norm_w_a,
+                                      float* out_a,
+                                      const float* hc_w_b,
+                                      const float* norm_w_b,
+                                      float* out_b,
+                                      int n_tokens,
+                                      int d,
+                                      float eps,
+                                      hipStream_t stream) {
+    if (n_tokens <= 0) return true;
+    if (d <= 0 || (d & 7) != 0 || d > 4096 || !ptr_aligned_16(streams_bf16) ||
+        !ptr_aligned_16(norm_w_a) || !ptr_aligned_16(norm_w_b) ||
+        !ptr_aligned_16(out_a) || !ptr_aligned_16(out_b)) {
+        return false;
+    }
+    hipLaunchKernelGGL((hc_read_rmsnorm_pair_kernel<true>),
+                       dim3(n_tokens),
+                       dim3(256),
+                       0,
+                       stream,
+                       static_cast<const void*>(streams_bf16),
+                       hc_w_a,
+                       norm_w_a,
+                       out_a,
+                       hc_w_b,
+                       norm_w_b,
+                       out_b,
+                       n_tokens,
+                       d,
+                       eps);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool launch_hc_write_read_rmsnorm_bf16(uint16_t* streams_bf16,
+                                       const float* mix_3x3,
+                                       const float* hc_write_w,
+                                       const float* update,
+                                       const float* hc_read_w,
+                                       const float* norm_w,
+                                       float* out,
+                                       int n_tokens,
+                                       int d,
+                                       float eps,
+                                       hipStream_t stream) {
+    if (n_tokens <= 0) return true;
+    if (d <= 0 || (d & 7) != 0 || d > 4096 || !ptr_aligned_16(streams_bf16) ||
+        !ptr_aligned_16(update) || !ptr_aligned_16(norm_w) || !ptr_aligned_16(out)) {
+        return false;
+    }
+    hipLaunchKernelGGL((hc_write_read_rmsnorm_kernel<true>),
+                       dim3(n_tokens),
+                       dim3(256),
+                       0,
+                       stream,
+                       static_cast<void*>(streams_bf16),
+                       mix_3x3,
+                       hc_write_w,
+                       update,
+                       hc_read_w,
+                       norm_w,
+                       out,
+                       n_tokens,
+                       d,
+                       eps);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool launch_hc_write_read_rmsnorm_pair_bf16(uint16_t* streams_bf16,
+                                            const float* mix_3x3,
+                                            const float* hc_write_w,
+                                            const float* update,
+                                            const float* hc_read_w_a,
+                                            const float* norm_w_a,
+                                            float* out_a,
+                                            const float* hc_read_w_b,
+                                            const float* norm_w_b,
+                                            float* out_b,
+                                            int n_tokens,
+                                            int d,
+                                            float eps,
+                                            hipStream_t stream) {
+    if (n_tokens <= 0) return true;
+    if (d <= 0 || (d & 7) != 0 || d > 4096 || !ptr_aligned_16(streams_bf16) ||
+        !ptr_aligned_16(update) || !ptr_aligned_16(norm_w_a) || !ptr_aligned_16(norm_w_b) ||
+        !ptr_aligned_16(out_a) || !ptr_aligned_16(out_b)) {
+        return false;
+    }
+    hipLaunchKernelGGL((hc_write_read_rmsnorm_pair_kernel<true>),
+                       dim3(n_tokens),
+                       dim3(256),
+                       0,
+                       stream,
+                       static_cast<void*>(streams_bf16),
+                       mix_3x3,
+                       hc_write_w,
+                       update,
+                       hc_read_w_a,
+                       norm_w_a,
+                       out_a,
+                       hc_read_w_b,
+                       norm_w_b,
+                       out_b,
+                       n_tokens,
+                       d,
+                       eps);
+    return hipGetLastError() == hipSuccess;
 }
 
 bool launch_rmsnorm(const float* x,

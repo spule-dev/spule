@@ -862,6 +862,9 @@ int main(int argc, char** argv) {
         "synth_moe_multichunk_gridstride_t4", 1024, 4608, 32, std::vector<int>(32, 4), 8, 4, 16.0f, 3.16f, stream, true);
     all_ok &= test_synth_moe(
         "synth_moe_multichunk_r8_t6", 512, 256, 4, std::vector<int>(4, 4), 2, 6, 16.0f, 3.16f, stream);
+    // M5.2 regression: 3-bucket multi-sort (BM=256 BK=64 swizzled + BM=128 + BM=64)
+    all_ok &= test_synth_moe(
+        "synth_moe_3bucket_bk64_t400", 128, 256, 4, std::vector<int>(4, 4), 2, 400, 16.0f, 3.16f, stream);
 
     if (!real_model_dir.empty()) {
         all_ok &= test_real_model(real_model_dir, stream);

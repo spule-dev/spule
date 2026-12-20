@@ -123,6 +123,59 @@ bool launch_hc_write_read_rmsnorm_pair(float* streams,
                                        float eps,
                                        hipStream_t stream);
 
+// BF16 wide-residual stream variants (residual_in_fp32=false) for prefill bandwidth reduction.
+// All HC mixing, writing, reading, and RMSNorm stay in FP32 registers; only streams [n_tokens, 3, d]
+// are stored in BF16 (half the DRAM traffic). Requires (d & 7) == 0, d <= 4096, 16B alignment.
+bool launch_hc_init_streams_bf16(const float* x,
+                                 uint16_t* streams_bf16,
+                                 int n_tokens,
+                                 int d,
+                                 hipStream_t stream);
+bool launch_hc_read_rmsnorm_bf16(const uint16_t* streams_bf16,
+                                 const float* hc_w,
+                                 const float* norm_w,
+                                 float* out,
+                                 int n_tokens,
+                                 int d,
+                                 float eps,
+                                 hipStream_t stream);
+bool launch_hc_read_rmsnorm_pair_bf16(const uint16_t* streams_bf16,
+                                      const float* hc_w_a,
+                                      const float* norm_w_a,
+                                      float* out_a,
+                                      const float* hc_w_b,
+                                      const float* norm_w_b,
+                                      float* out_b,
+                                      int n_tokens,
+                                      int d,
+                                      float eps,
+                                      hipStream_t stream);
+bool launch_hc_write_read_rmsnorm_bf16(uint16_t* streams_bf16,
+                                       const float* mix_3x3,
+                                       const float* hc_write_w,
+                                       const float* update,
+                                       const float* hc_read_w,
+                                       const float* norm_w,
+                                       float* out,
+                                       int n_tokens,
+                                       int d,
+                                       float eps,
+                                       hipStream_t stream);
+bool launch_hc_write_read_rmsnorm_pair_bf16(uint16_t* streams_bf16,
+                                            const float* mix_3x3,
+                                            const float* hc_write_w,
+                                            const float* update,
+                                            const float* hc_read_w_a,
+                                            const float* norm_w_a,
+                                            float* out_a,
+                                            const float* hc_read_w_b,
+                                            const float* norm_w_b,
+                                            float* out_b,
+                                            int n_tokens,
+                                            int d,
+                                            float eps,
+                                            hipStream_t stream);
+
 // Standard RMSNorm: out[t, d] = x[t, d] * rsqrt(mean(x^2) + eps) * w[d].
 bool launch_rmsnorm(const float* x,
                     const float* w,

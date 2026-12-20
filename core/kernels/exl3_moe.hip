@@ -107,7 +107,7 @@ MoeWorkspace layout_workspace(
     off = align_up_sz(off + R * sizeof(MoeTask), kWsAlign);
 
     ws.num_tasks = ptr ? reinterpret_cast<uint32_t*>(ptr + off) : nullptr;
-    off = align_up_sz(off + sizeof(uint32_t), kWsAlign);
+    off = align_up_sz(off + 4u * sizeof(uint32_t), kWsAlign);
 
     ws.total_bytes = off;
     return ws;
@@ -374,6 +374,137 @@ __global__ __launch_bounds__(512) void moe_bucket_sort_kernel(
 
     if (tid == 0u) {
         d_num_tasks[0] = run_task;
+    }
+    for (uint32_t e = tid; e < num_experts; e += 512u) {
+        s_counts[e] = s_offsets[e];
+    }
+    for (uint32_t p = run_off + tid; p < num_routes; p += 512u) {
+        d_sorted_routes[p] = -1;
+    }
+    __syncthreads();
+
+    for (uint32_t r = tid; r < num_routes; r += 512u) {
+        const int32_t e = d_expert_ids[r];
+        if (e >= 0 && static_cast<uint32_t>(e) < num_experts) {
+            const uint32_t pos = atomicAdd(&s_counts[e], 1u);
+            d_sorted_routes[pos] = static_cast<int32_t>(r);
+        }
+    }
+}
+
+// 3-bucket deterministic device-side sort for large prefill batches: splits each expert's
+// routes into tight BM=256 (129..256), BM=128 (65..128), and BM=64 (1..64) task queues with
+// zero extra weight reads and zero host sync.
+__global__ __launch_bounds__(512) void moe_bucket_sort_multi_kernel(
+    const int32_t* __restrict__ d_expert_ids,
+    uint32_t num_routes,
+    uint32_t num_experts,
+    int32_t* __restrict__ d_sorted_routes,
+    MoeTask* __restrict__ d_tasks_256,
+    MoeTask* __restrict__ d_tasks_128,
+    MoeTask* __restrict__ d_tasks_64,
+    uint32_t* __restrict__ d_num_tasks) {
+    __shared__ uint32_t s_counts[kMaxFastExperts];
+    __shared__ uint32_t s_offsets[kMaxFastExperts];
+    __shared__ uint32_t s_wave_c[16];
+    __shared__ uint32_t s_wave_256[16];
+    __shared__ uint32_t s_wave_128[16];
+    __shared__ uint32_t s_wave_64[16];
+
+    const uint32_t tid = threadIdx.x;
+    const int wave = static_cast<int>(tid >> 5);
+    const int lane = static_cast<int>(tid & 31);
+
+    for (uint32_t e = tid; e < num_experts; e += 512u) {
+        s_counts[e] = 0u;
+    }
+    __syncthreads();
+
+    for (uint32_t r = tid; r < num_routes; r += 512u) {
+        const int32_t e = d_expert_ids[r];
+        if (e >= 0 && static_cast<uint32_t>(e) < num_experts) {
+            atomicAdd(&s_counts[e], 1u);
+        }
+    }
+    __syncthreads();
+
+    uint32_t run_off = 0u;
+    uint32_t run_256 = 0u;
+    uint32_t run_128 = 0u;
+    uint32_t run_64 = 0u;
+    for (uint32_t base = 0u; base < num_experts; base += 512u) {
+        const uint32_t e = base + tid;
+        const uint32_t c = (e < num_experts) ? s_counts[e] : 0u;
+        const uint32_t full256 = c >> 8;
+        const uint32_t rem = c & 255u;
+        const uint32_t n256 = full256 + ((rem > 128u) ? 1u : 0u);
+        const uint32_t n128 = (rem > 64u && rem <= 128u) ? 1u : 0u;
+        const uint32_t n64 = (rem > 0u && rem <= 64u) ? 1u : 0u;
+
+        const uint32_t inc_c = wave32_scan_inc(c, lane);
+        const uint32_t inc_256 = wave32_scan_inc(n256, lane);
+        const uint32_t inc_128 = wave32_scan_inc(n128, lane);
+        const uint32_t inc_64 = wave32_scan_inc(n64, lane);
+        if (lane == 31) {
+            s_wave_c[wave] = inc_c;
+            s_wave_256[wave] = inc_256;
+            s_wave_128[wave] = inc_128;
+            s_wave_64[wave] = inc_64;
+        }
+        __syncthreads();
+
+        if (wave == 0) {
+            const uint32_t sc = wave32_scan_inc((lane < 16) ? s_wave_c[lane] : 0u, lane);
+            const uint32_t s2 = wave32_scan_inc((lane < 16) ? s_wave_256[lane] : 0u, lane);
+            const uint32_t s1 = wave32_scan_inc((lane < 16) ? s_wave_128[lane] : 0u, lane);
+            const uint32_t s0 = wave32_scan_inc((lane < 16) ? s_wave_64[lane] : 0u, lane);
+            if (lane < 16) {
+                s_wave_c[lane] = sc;
+                s_wave_256[lane] = s2;
+                s_wave_128[lane] = s1;
+                s_wave_64[lane] = s0;
+            }
+        }
+        __syncthreads();
+
+        const uint32_t w_c = (wave > 0) ? s_wave_c[wave - 1] : 0u;
+        const uint32_t w_256 = (wave > 0) ? s_wave_256[wave - 1] : 0u;
+        const uint32_t w_128 = (wave > 0) ? s_wave_128[wave - 1] : 0u;
+        const uint32_t w_64 = (wave > 0) ? s_wave_64[wave - 1] : 0u;
+        if (e < num_experts) {
+            const uint32_t e_off = run_off + w_c + inc_c - c;
+            s_offsets[e] = e_off;
+            const uint32_t t2 = run_256 + w_256 + inc_256 - n256;
+            for (uint32_t k = 0u; k < n256; ++k) {
+                const uint32_t st = e_off + k * 256u;
+                const uint32_t cnt = min(256u, c - k * 256u);
+                d_tasks_256[t2 + k] = MoeTask{static_cast<int32_t>(e), static_cast<int32_t>(st),
+                                              static_cast<int32_t>(cnt), 0};
+            }
+            if (n128 != 0u) {
+                const uint32_t t1 = run_128 + w_128 + inc_128 - 1u;
+                d_tasks_128[t1] = MoeTask{static_cast<int32_t>(e),
+                                          static_cast<int32_t>(e_off + full256 * 256u),
+                                          static_cast<int32_t>(rem), 0};
+            }
+            if (n64 != 0u) {
+                const uint32_t t0 = run_64 + w_64 + inc_64 - 1u;
+                d_tasks_64[t0] = MoeTask{static_cast<int32_t>(e),
+                                         static_cast<int32_t>(e_off + full256 * 256u),
+                                         static_cast<int32_t>(rem), 0};
+            }
+        }
+        run_off += s_wave_c[15];
+        run_256 += s_wave_256[15];
+        run_128 += s_wave_128[15];
+        run_64 += s_wave_64[15];
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        d_num_tasks[0] = run_256;
+        d_num_tasks[1] = run_128;
+        d_num_tasks[2] = run_64;
     }
     for (uint32_t e = tid; e < num_experts; e += 512u) {
         s_counts[e] = s_offsets[e];
@@ -1636,29 +1767,34 @@ __global__ __launch_bounds__(256) void moe_w2_grouped_split_decode_kernel(
     }
 }
 
-// ---------------- Path B2: 2D Wave-Tiled Grouped WMMA Prefill (BM=32/64/128) ----------------
+// ---------------- Path B2: 2D Wave-Tiled Grouped WMMA Prefill (BM=32/64/128/256) ----------------
 
 template <int BM>
 struct MoeWmmaGeom {
-    static_assert(BM == 32 || BM == 64 || BM == 128, "unsupported MoeWmmaGeom BM");
+    static_assert(BM == 32 || BM == 64 || BM == 128 || BM == 256, "unsupported MoeWmmaGeom BM");
+    static constexpr bool kSwizBk64 = (BM == 256);
     static constexpr int BN = 128;
-    static constexpr int KT = 2;
-    static constexpr int BK = 16 * KT;                       // 32
-    static constexpr int STRIDE = BK + 8;                    // 40 halves = 80 B
-    static constexpr int WM = (BM == 128) ? 64 : 32;
+    static constexpr int KT = kSwizBk64 ? 4 : 2;
+    static constexpr int BK = 16 * KT;                       // 32 or 64
+    static constexpr int STRIDE = kSwizBk64 ? BK : (BK + 8); // 40 (BK=32) or 64 (BK=64 swizzled)
+    static constexpr int WM = (BM >= 128) ? 64 : 32;
     static constexpr int WN = 32;
-    static constexpr int kWavesM = BM / WM;                  // 1 (BM=32), 2 (BM=64/128)
+    static constexpr int kWavesM = BM / WM;                  // 1 (32), 2 (64/128), 4 (256)
     static constexpr int kWavesN = BN / WN;                  // 4
-    static constexpr int kWaves = kWavesM * kWavesN;         // 4 (BM=32), 8 (BM=64/128)
-    static constexpr int kThreads = kWaves * 32;             // 128 (BM=32), 256 (BM=64/128)
-    static constexpr int MT = WM / 16;                       // 2 (BM=32/64), 4 (BM=128)
+    static constexpr int kWaves = kWavesM * kWavesN;         // 4 (32), 8 (64/128), 16 (256)
+    static constexpr int kThreads = kWaves * 32;             // 128 (32), 256 (64/128), 512 (256)
+    static constexpr int MT = WM / 16;                       // 2 (32/64), 4 (128/256)
     static constexpr int NT = WN / 16;                       // 2
-    static constexpr int kAChunks = BM * (BK / 8);           // 128 / 256 / 512
-    static constexpr int kAPerThread = kAChunks / kThreads;  // 1 / 1 / 2
-    static constexpr int kQTiles = (BN / 16) * KT;           // 16
-    static constexpr int kQPerWave = kQTiles / kWaves;       // 4 / 2 / 2
-    static constexpr int kStageHalves = (BM + BN) * STRIDE;  // 6400 / 7680 / 10240
-    static constexpr int kSlice = kWavesM * 16;              // 16 / 32 / 32
+    static constexpr int kAChunks = BM * (BK / 8);           // 128 / 256 / 512 / 2048
+    static constexpr int kAPerThread = kAChunks / kThreads;  // 1 / 1 / 2 / 4
+    static constexpr int kQTiles = (BN / 16) * KT;           // 16 / 16 / 16 / 32
+    static constexpr int kQPerWave = kQTiles / kWaves;       // 4 / 2 / 2 / 2
+    static constexpr int kStageHalves = (BM + BN) * STRIDE;  // 6400 / 7680 / 10240 / 24576
+    static constexpr bool kSingleBuf = (BM >= 128);          // 21 KiB (BM=128) / 48 KiB (BM=256 BK=64)
+    static constexpr int kLdsBufs = kSingleBuf ? 1 : 2;
+    static constexpr int kStepWm = kWavesM;                  // full slice: 16 / 32 / 32 / 64 rows
+    static constexpr int kEpiSlice = kStepWm * 16;           // 16 (32), 32 (64/128), 64 (256)
+    static constexpr int kSlice = kWavesM * 16;              // 16 / 32 / 32 / 64
     static constexpr int FSTRIDE = BN + 4;                   // 132 floats
 };
 
@@ -1679,17 +1815,20 @@ __global__ __launch_bounds__(MoeWmmaGeom<BM>::kThreads) void moe_grouped_wmma_ke
     uint32_t top_k,
     bool shared_suh_index,
     float clamp_scale) {
-    if (blockIdx.y >= d_num_tasks[0]) return;
-    const MoeTask task = d_tasks[blockIdx.y];
+    const uint32_t n_tasks = d_num_tasks[0];
+    const uint32_t task_idx = blockIdx.y;
+    if (task_idx >= n_tasks) return;
+    const MoeTask task = d_tasks[task_idx];
     const int32_t e = task.expert_id;
     const int start = task.start;
     const int count = task.count;
 
     using G = MoeWmmaGeom<BM>;
-    static_assert(G::kSlice * G::FSTRIDE * 4 <= 2 * G::kStageHalves * 2,
+    static_assert(G::kWavesM % G::kStepWm == 0 &&
+                      G::kEpiSlice * G::FSTRIDE * 4 <= G::kLdsBufs * G::kStageHalves * 2,
                   "epilogue staging exceeds LDS");
 
-    __shared__ alignas(16) _Float16 lds[2 * G::kStageHalves];
+    __shared__ alignas(16) _Float16 lds[G::kLdsBufs * G::kStageHalves];
     __shared__ int s_row_idx[BM];
 
     const int tid = threadIdx.x;
@@ -1728,10 +1867,11 @@ __global__ __launch_bounds__(MoeWmmaGeom<BM>::kThreads) void moe_grouped_wmma_ke
         #pragma unroll
         for (int i = 0; i < G::kAPerThread; ++i) {
             const int chunk = tid + i * G::kThreads;
-            const int r = chunk >> 2;
-            const int part = chunk & 3;
+            const int r = G::kSwizBk64 ? (chunk >> 3) : (chunk >> 2);
+            const int part = G::kSwizBk64 ? (chunk & 7) : (chunk & 3);
             const bool valid = (r < count) && (k0 + (part >> 1) < tiles_k);
-            const int a_row = (FusedW1 && shared_suh_index) ? s_row_idx[r] : (start + r);
+            const int a_row = FusedW1 ? (shared_suh_index ? s_row_idx[r] : (start + r))
+                                      : (start + r);
             a_reg[i] = valid ? *reinterpret_cast<const U4*>(
                                    d_a + static_cast<size_t>(a_row) * K_dim +
                                    static_cast<size_t>(k0) * 16u + part * 8)
@@ -1754,51 +1894,86 @@ __global__ __launch_bounds__(MoeWmmaGeom<BM>::kThreads) void moe_grouped_wmma_ke
         const int k0 = stage * G::KT;
         _Float16* as = lds + buffer * G::kStageHalves;
         _Float16* bs = as + BM * G::STRIDE;
-        #pragma unroll
-        for (int i = 0; i < G::kAPerThread; ++i) {
-            const int chunk = tid + i * G::kThreads;
-            const int r = chunk >> 2;
-            const int part = chunk & 3;
-            *reinterpret_cast<U4*>(as + r * G::STRIDE + part * 8) = a_reg[i];
-        }
-        #pragma unroll
-        for (int i = 0; i < G::kQPerWave; ++i) {
-            const int t = wave + i * G::kWaves;
-            const int kt = t >> 3;
-            const int nt = t & 7;
-            if (k0 + kt < tiles_k) {
-                const strix_trellis::packed_decode::SaddrLane<Bits> s(q_reg[i]);
-                const int r0 = 2 * (lane & 3);
-                const int c = lane >> 2;
-                _Float16* base = bs + (nt * 16 + c) * G::STRIDE + kt * 16 + r0;
-                *reinterpret_cast<uint32_t*>(base) = __builtin_bit_cast(
-                    uint32_t, strix_trellis::packed_decode::mul1_half2(
-                                  s.template state<0>(), s.template state<1>()));
-                *reinterpret_cast<uint32_t*>(base + 8) = __builtin_bit_cast(
-                    uint32_t, strix_trellis::packed_decode::mul1_half2(
-                                  s.template state<2>(), s.template state<3>()));
-                *reinterpret_cast<uint32_t*>(base + 8 * G::STRIDE) = __builtin_bit_cast(
-                    uint32_t, strix_trellis::packed_decode::mul1_half2(
-                                  s.template state<4>(), s.template state<5>()));
-                *reinterpret_cast<uint32_t*>(base + 8 * G::STRIDE + 8) = __builtin_bit_cast(
-                    uint32_t, strix_trellis::packed_decode::mul1_half2(
-                                  s.template state<6>(), s.template state<7>()));
+        if constexpr (G::kSwizBk64) {
+            U4* as_u4 = reinterpret_cast<U4*>(as);
+            U4* bs_u4 = reinterpret_cast<U4*>(bs);
+            #pragma unroll
+            for (int i = 0; i < G::kAPerThread; ++i) {
+                const int chunk = tid + i * G::kThreads;
+                const int r = chunk >> 3;
+                const int part = chunk & 7;
+                as_u4[r * 8 + (part ^ (r & 7))] = a_reg[i];
+            }
+            #pragma unroll
+            for (int i = 0; i < G::kQPerWave; ++i) {
+                const int t = wave + i * G::kWaves;
+                const int kt = t >> 3;
+                const int nt = t & 7;
+                if (k0 + kt < tiles_k) {
+                    const strix_trellis::packed_decode::SaddrLane<Bits> s(q_reg[i]);
+                    const int r0 = lane & 3;
+                    const int c0 = nt * 16 + (lane >> 2);
+                    const int c1 = c0 + 8;
+                    const int sw0 = (kt * 2) ^ (c0 & 7);
+                    const int sw1 = (kt * 2 + 1) ^ (c0 & 7);
+                    reinterpret_cast<uint32_t*>(&bs_u4[c0 * 8 + sw0])[r0] = __builtin_bit_cast(
+                        uint32_t, strix_trellis::packed_decode::mul1_half2(
+                                      s.template state<0>(), s.template state<1>()));
+                    reinterpret_cast<uint32_t*>(&bs_u4[c0 * 8 + sw1])[r0] = __builtin_bit_cast(
+                        uint32_t, strix_trellis::packed_decode::mul1_half2(
+                                      s.template state<2>(), s.template state<3>()));
+                    reinterpret_cast<uint32_t*>(&bs_u4[c1 * 8 + sw0])[r0] = __builtin_bit_cast(
+                        uint32_t, strix_trellis::packed_decode::mul1_half2(
+                                      s.template state<4>(), s.template state<5>()));
+                    reinterpret_cast<uint32_t*>(&bs_u4[c1 * 8 + sw1])[r0] = __builtin_bit_cast(
+                        uint32_t, strix_trellis::packed_decode::mul1_half2(
+                                      s.template state<6>(), s.template state<7>()));
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < G::kAPerThread; ++i) {
+                const int chunk = tid + i * G::kThreads;
+                const int r = chunk >> 2;
+                const int part = chunk & 3;
+                *reinterpret_cast<U4*>(as + r * G::STRIDE + part * 8) = a_reg[i];
+            }
+            #pragma unroll
+            for (int i = 0; i < G::kQPerWave; ++i) {
+                const int t = wave + i * G::kWaves;
+                const int kt = t >> 3;
+                const int nt = t & 7;
+                if (k0 + kt < tiles_k) {
+                    const strix_trellis::packed_decode::SaddrLane<Bits> s(q_reg[i]);
+                    const int r0 = 2 * (lane & 3);
+                    const int c = lane >> 2;
+                    _Float16* base = bs + (nt * 16 + c) * G::STRIDE + kt * 16 + r0;
+                    *reinterpret_cast<uint32_t*>(base) = __builtin_bit_cast(
+                        uint32_t, strix_trellis::packed_decode::mul1_half2(
+                                      s.template state<0>(), s.template state<1>()));
+                    *reinterpret_cast<uint32_t*>(base + 8) = __builtin_bit_cast(
+                        uint32_t, strix_trellis::packed_decode::mul1_half2(
+                                      s.template state<2>(), s.template state<3>()));
+                    *reinterpret_cast<uint32_t*>(base + 8 * G::STRIDE) = __builtin_bit_cast(
+                        uint32_t, strix_trellis::packed_decode::mul1_half2(
+                                      s.template state<4>(), s.template state<5>()));
+                    *reinterpret_cast<uint32_t*>(base + 8 * G::STRIDE + 8) = __builtin_bit_cast(
+                        uint32_t, strix_trellis::packed_decode::mul1_half2(
+                                      s.template state<6>(), s.template state<7>()));
+                }
             }
         }
     };
 
     Float8 acc[G::MT][G::NT] = {};
-    if (stages > 0) {
-        fetch(0);
-        store(0, 0);
-        __syncthreads();
-    }
-
-    for (int stage = 0; stage < stages; ++stage) {
-        const int buffer = stage & 1;
-        if (stage + 1 < stages) {
-            fetch(stage + 1);
-        }
+    auto load_swiz_frag = [](const U4* base_u4, int row, int kt) -> Frag {
+        const int sw0 = (kt * 2) ^ (row & 7);
+        const int sw1 = (kt * 2 + 1) ^ (row & 7);
+        const U4 lo = base_u4[row * 8 + sw0];
+        const U4 hi = base_u4[row * 8 + sw1];
+        return Frag{lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]};
+    };
+    auto compute_stage = [&](int stage, int buffer) {
         const _Float16* as = lds + buffer * G::kStageHalves;
         const _Float16* bs = as + BM * G::STRIDE;
         const int k0 = stage * G::KT;
@@ -1808,14 +1983,26 @@ __global__ __launch_bounds__(MoeWmmaGeom<BM>::kThreads) void moe_grouped_wmma_ke
                 Frag right[G::NT];
                 #pragma unroll
                 for (int nt = 0; nt < G::NT; ++nt) {
-                    right[nt] = *reinterpret_cast<const Frag*>(
-                        bs + (wave_n * G::WN + nt * 16 + (lane & 15)) * G::STRIDE + kt * 16);
+                    const int b_row = wave_n * G::WN + nt * 16 + (lane & 15);
+                    if constexpr (G::kSwizBk64) {
+                        right[nt] = load_swiz_frag(reinterpret_cast<const U4*>(bs), b_row, kt);
+                    } else {
+                        right[nt] = *reinterpret_cast<const Frag*>(
+                            bs + b_row * G::STRIDE + kt * 16);
+                    }
                 }
                 #pragma unroll
                 for (int mt = 0; mt < G::MT; ++mt) {
                     if ((mt * G::kWavesM + wave_m) * 16 < count) {
-                        const Frag left = *reinterpret_cast<const Frag*>(
-                            as + ((mt * G::kWavesM + wave_m) * 16 + (lane & 15)) * G::STRIDE + kt * 16);
+                        const int a_row = (mt * G::kWavesM + wave_m) * 16 + (lane & 15);
+                        const Frag left = [&]() -> Frag {
+                            if constexpr (G::kSwizBk64) {
+                                return load_swiz_frag(reinterpret_cast<const U4*>(as), a_row, kt);
+                            } else {
+                                return *reinterpret_cast<const Frag*>(
+                                    as + a_row * G::STRIDE + kt * 16);
+                            }
+                        }();
                         #pragma unroll
                         for (int nt = 0; nt < G::NT; ++nt) {
                             acc[mt][nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
@@ -1827,10 +2014,38 @@ __global__ __launch_bounds__(MoeWmmaGeom<BM>::kThreads) void moe_grouped_wmma_ke
                 }
             }
         }
-        if (stage + 1 < stages) {
-            store(stage + 1, buffer ^ 1);
+    };
+
+    if constexpr (G::kSingleBuf) {
+        if (stages > 0) {
+            fetch(0);
         }
-        __syncthreads();
+        for (int stage = 0; stage < stages; ++stage) {
+            store(stage, 0);
+            __syncthreads();
+            if (stage + 1 < stages) {
+                fetch(stage + 1);
+            }
+            compute_stage(stage, 0);
+            __syncthreads();
+        }
+    } else {
+        if (stages > 0) {
+            fetch(0);
+            store(0, 0);
+            __syncthreads();
+        }
+        for (int stage = 0; stage < stages; ++stage) {
+            const int buffer = stage & 1;
+            if (stage + 1 < stages) {
+                fetch(stage + 1);
+            }
+            compute_stage(stage, buffer);
+            if (stage + 1 < stages) {
+                store(stage + 1, buffer ^ 1);
+            }
+            __syncthreads();
+        }
     }
 
     float* f = reinterpret_cast<float*>(lds);
@@ -1841,58 +2056,64 @@ __global__ __launch_bounds__(MoeWmmaGeom<BM>::kThreads) void moe_grouped_wmma_ke
 
     #pragma unroll
     for (int mt = 0; mt < G::MT; ++mt) {
-        if (mt * G::kSlice < count) {
-            #pragma unroll
-            for (int nt = 0; nt < G::NT; ++nt) {
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    f[(wave_m * 16 + 2 * j + (lane >> 4)) * G::FSTRIDE +
-                      wave_n * G::WN + nt * 16 + (lane & 15)] = acc[mt][nt][j];
-                }
-            }
-            __syncthreads();
-
-            for (int g = wave; g < G::kSlice; g += G::kWaves) {
-                const int row_in_task = mt * G::kSlice + g;
-                if (row_in_task < count) {
-                    float v[4];
+        #pragma unroll
+        for (int wm0 = 0; wm0 < G::kWavesM; wm0 += G::kStepWm) {
+            const int slice_row0 = (mt * G::kWavesM + wm0) * 16;
+            if (slice_row0 < count) {
+                if (wave_m >= wm0 && wave_m < wm0 + G::kStepWm) {
                     #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        v[j] = f[g * G::FSTRIDE + lane + 32 * j];
+                    for (int nt = 0; nt < G::NT; ++nt) {
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            f[((wave_m - wm0) * 16 + 2 * j + (lane >> 4)) * G::FSTRIDE +
+                              wave_n * G::WN + nt * 16 + (lane & 15)] = acc[mt][nt][j];
+                        }
                     }
-                    strix_trellis::hadamard128(v);
-                    if constexpr (FusedW1) {
-                        auto* dst = static_cast<_Float16*>(d_out) +
-                                    static_cast<size_t>(start + row_in_task) * N_dim + first_col;
+                }
+                __syncthreads();
+
+                for (int g = wave; g < G::kEpiSlice; g += G::kWaves) {
+                    const int row_in_task = slice_row0 + g;
+                    if (row_in_task < count) {
+                        float v[4];
                         #pragma unroll
                         for (int j = 0; j < 4; ++j) {
-                            const int idx = lane + 32 * j;
-                            const float act_in =
-                                v[j] * __half2float(__ushort_as_half(d_svh[svh_base + idx]));
-                            const float act_out = clamped_relu2(act_in, clamp_scale);
-                            v[j] = act_out * __half2float(__ushort_as_half(d_w2_suh[suh_base + idx]));
+                            v[j] = f[g * G::FSTRIDE + lane + 32 * j];
                         }
                         strix_trellis::hadamard128(v);
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            dst[lane + 32 * j] = _Float16(v[j]);
-                        }
-                    } else {
-                        const int orig_route = s_row_idx[row_in_task];
-                        if (orig_route >= 0) {
-                            auto* dst = static_cast<float*>(d_out) +
-                                        static_cast<size_t>(orig_route) * N_dim + first_col;
+                        if constexpr (FusedW1) {
+                            auto* dst = static_cast<_Float16*>(d_out) +
+                                        static_cast<size_t>(start + row_in_task) * N_dim + first_col;
                             #pragma unroll
                             for (int j = 0; j < 4; ++j) {
                                 const int idx = lane + 32 * j;
-                                dst[idx] = v[j] * __half2float(__ushort_as_half(d_svh[svh_base + idx]));
+                                const float act_in =
+                                    v[j] * __half2float(__ushort_as_half(d_svh[svh_base + idx]));
+                                const float act_out = clamped_relu2(act_in, clamp_scale);
+                                v[j] = act_out * __half2float(__ushort_as_half(d_w2_suh[suh_base + idx]));
+                            }
+                            strix_trellis::hadamard128(v);
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                dst[lane + 32 * j] = _Float16(v[j]);
+                            }
+                        } else {
+                            const int orig_route = s_row_idx[row_in_task];
+                            if (orig_route >= 0) {
+                                auto* dst = static_cast<float*>(d_out) +
+                                            static_cast<size_t>(orig_route) * N_dim + first_col;
+                                #pragma unroll
+                                for (int j = 0; j < 4; ++j) {
+                                    const int idx = lane + 32 * j;
+                                    dst[idx] = v[j] * __half2float(__ushort_as_half(d_svh[svh_base + idx]));
+                                }
                             }
                         }
                     }
                 }
-            }
-            if ((mt + 1) * G::kSlice < count) {
-                __syncthreads();
+                if (slice_row0 + G::kEpiSlice < count) {
+                    __syncthreads();
+                }
             }
         }
     }
@@ -2257,22 +2478,25 @@ hipError_t launch_w2_grouped_split(const Exl3MoeParams& params, const MoeWorkspa
 
 template <int Bits, bool FusedW1, int BM>
 hipError_t launch_grouped_wmma(const Exl3MoeParams& params, const MoeWorkspace& ws,
-                               uint32_t max_tasks, uint32_t K_dim, uint32_t N_dim,
+                               const MoeTask* d_tasks, const uint32_t* d_num_tasks,
+                               uint32_t grid_tasks,
+                               uint32_t K_dim, uint32_t N_dim,
                                bool shared_suh_idx, hipStream_t stream) {
+    if (grid_tasks == 0u) return hipSuccess;
     constexpr uint32_t kThreads = MoeWmmaGeom<BM>::kThreads;
     if constexpr (FusedW1) {
         moe_grouped_wmma_kernel<Bits, true, BM><<<
-            dim3(N_dim / 128u, max_tasks), dim3(kThreads), 0, stream>>>(
+            dim3(N_dim / 128u, grid_tasks), dim3(kThreads), 0, stream>>>(
             params.w1_bank->d_trellis, params.w1_bank->d_descriptors, params.w1_bank->d_svh,
             params.w2_bank->d_descriptors, params.w2_bank->d_suh, ws.x_rot,
-            ws.sorted_routes, ws.tasks, ws.num_tasks, ws.h_rot,
+            ws.sorted_routes, d_tasks, d_num_tasks, ws.h_rot,
             K_dim, N_dim, params.top_k, shared_suh_idx, params.act_clamp_scale);
     } else {
         moe_grouped_wmma_kernel<Bits, false, BM><<<
-            dim3(N_dim / 128u, max_tasks), dim3(kThreads), 0, stream>>>(
+            dim3(N_dim / 128u, grid_tasks), dim3(kThreads), 0, stream>>>(
             params.w2_bank->d_trellis, params.w2_bank->d_descriptors, params.w2_bank->d_svh,
             nullptr, nullptr, ws.h_rot,
-            ws.sorted_routes, ws.tasks, ws.num_tasks, ws.out_routes,
+            ws.sorted_routes, d_tasks, d_num_tasks, ws.out_routes,
             K_dim, N_dim, params.top_k, false, 0.0f);
     }
     return hipGetLastError();
@@ -2472,44 +2696,93 @@ hipError_t launch_exl3_moe(
                 return hipGetLastError();
             }
         } else {
-            // Path B2: Device bucket sort + 2D wave-tiled double-buffered WMMA prefill (BM=32/64/128).
-            const uint32_t task_bm = (avg_rows < 24u) ? 32u : ((avg_rows < 56u) ? 64u : 128u);
-            moe_bucket_sort_kernel<<<dim3(1), dim3(512), 0, stream>>>(
-                params.d_expert_ids, num_routes, l1.num_experts, task_bm,
-                ws.sorted_routes, ws.tasks, ws.num_tasks);
-            rc = hipGetLastError();
-            if (rc != hipSuccess) return rc;
+            // Path B2: Device bucket sort + 2D wave-tiled WMMA prefill (BM=32/64/128/256).
+            const uint32_t cap_256 = std::min<uint32_t>(num_routes, l1.num_experts + (num_routes / 256u));
+            const uint32_t cap_128 = std::min<uint32_t>(l1.num_experts, num_routes / 65u);
+            const uint32_t cap_64 = std::min<uint32_t>(l1.num_experts, num_routes);
+            const bool use_multi = (avg_rows >= 80u) &&
+                                   (static_cast<uint64_t>(cap_256) + cap_128 + cap_64 <= num_routes) &&
+                                   (cap_256 <= 65535u && cap_128 <= 65535u && cap_64 <= 65535u);
+            if (use_multi) {
+                MoeTask* t256 = ws.tasks;
+                MoeTask* t128 = ws.tasks + cap_256;
+                MoeTask* t64 = ws.tasks + cap_256 + cap_128;
+                moe_bucket_sort_multi_kernel<<<dim3(1), dim3(512), 0, stream>>>(
+                    params.d_expert_ids, num_routes, l1.num_experts,
+                    ws.sorted_routes, t256, t128, t64, ws.num_tasks);
+                rc = hipGetLastError();
+                if (rc != hipSuccess) return rc;
 
-            if (shared_suh) {
-                moe_prepare_input_shared_kernel<<<
-                    dim3(I / 128u, (params.num_tokens + 3u) / 4u), dim3(128), 0, stream>>>(
-                    params.d_input, params.w1_bank->d_suh, ws.x_rot, params.num_tokens, I);
-            } else {
-                moe_prepare_input_sorted_kernel<<<
-                    dim3(I / 128u, (num_routes + 3u) / 4u), dim3(128), 0, stream>>>(
-                    params.d_input, params.d_expert_ids, ws.sorted_routes,
-                    params.w1_bank->d_descriptors, params.w1_bank->d_suh, ws.x_rot,
-                    num_routes, l1.num_experts, params.top_k, I);
-            }
-            rc = hipGetLastError();
-            if (rc != hipSuccess) return rc;
+                if (shared_suh) {
+                    moe_prepare_input_shared_kernel<<<
+                        dim3(I / 128u, (params.num_tokens + 3u) / 4u), dim3(128), 0, stream>>>(
+                        params.d_input, params.w1_bank->d_suh, ws.x_rot, params.num_tokens, I);
+                } else {
+                    moe_prepare_input_sorted_kernel<<<
+                        dim3(I / 128u, (num_routes + 3u) / 4u), dim3(128), 0, stream>>>(
+                        params.d_input, params.d_expert_ids, ws.sorted_routes,
+                        params.w1_bank->d_descriptors, params.w1_bank->d_suh, ws.x_rot,
+                        num_routes, l1.num_experts, params.top_k, I);
+                }
+                rc = hipGetLastError();
+                if (rc != hipSuccess) return rc;
 
-            const uint32_t max_tasks = std::min<uint32_t>(num_routes, l1.num_experts + (num_routes / task_bm));
-            if (max_tasks > 65535u) return hipErrorInvalidValue;
-            if (task_bm == 128u) {
-                DISPATCH_B2_8_WMMA(l1.min_bits, true, 128, params, ws, max_tasks, I, H, shared_suh, stream);
+                // Run smaller remainder buckets paired (w1+w2) while their h_rot (~10-25 MB) is
+                // hot in the 32 MB MALL, then the dense BM=256 bucket.
+                DISPATCH_B2_8_WMMA(l1.min_bits, true, 64, params, ws, t64, ws.num_tasks + 2, cap_64, I, H, shared_suh, stream);
                 if (rc != hipSuccess) return rc;
-                DISPATCH_B2_8_WMMA(l2.min_bits, false, 128, params, ws, max_tasks, H, I, false, stream);
-            } else if (task_bm == 64u) {
-                DISPATCH_B2_8_WMMA(l1.min_bits, true, 64, params, ws, max_tasks, I, H, shared_suh, stream);
+                DISPATCH_B2_8_WMMA(l2.min_bits, false, 64, params, ws, t64, ws.num_tasks + 2, cap_64, H, I, false, stream);
                 if (rc != hipSuccess) return rc;
-                DISPATCH_B2_8_WMMA(l2.min_bits, false, 64, params, ws, max_tasks, H, I, false, stream);
+
+                DISPATCH_B2_8_WMMA(l1.min_bits, true, 128, params, ws, t128, ws.num_tasks + 1, cap_128, I, H, shared_suh, stream);
+                if (rc != hipSuccess) return rc;
+                DISPATCH_B2_8_WMMA(l2.min_bits, false, 128, params, ws, t128, ws.num_tasks + 1, cap_128, H, I, false, stream);
+                if (rc != hipSuccess) return rc;
+
+                DISPATCH_B2_8_WMMA(l1.min_bits, true, 256, params, ws, t256, ws.num_tasks, cap_256, I, H, shared_suh, stream);
+                if (rc != hipSuccess) return rc;
+                DISPATCH_B2_8_WMMA(l2.min_bits, false, 256, params, ws, t256, ws.num_tasks, cap_256, H, I, false, stream);
+                if (rc != hipSuccess) return rc;
             } else {
-                DISPATCH_B2_8_WMMA(l1.min_bits, true, 32, params, ws, max_tasks, I, H, shared_suh, stream);
+                const uint32_t task_bm = (avg_rows < 24u) ? 32u
+                                       : ((avg_rows < 56u) ? 64u : 128u);
+                moe_bucket_sort_kernel<<<dim3(1), dim3(512), 0, stream>>>(
+                    params.d_expert_ids, num_routes, l1.num_experts, task_bm,
+                    ws.sorted_routes, ws.tasks, ws.num_tasks);
+                rc = hipGetLastError();
                 if (rc != hipSuccess) return rc;
-                DISPATCH_B2_8_WMMA(l2.min_bits, false, 32, params, ws, max_tasks, H, I, false, stream);
+
+                if (shared_suh) {
+                    moe_prepare_input_shared_kernel<<<
+                        dim3(I / 128u, (params.num_tokens + 3u) / 4u), dim3(128), 0, stream>>>(
+                        params.d_input, params.w1_bank->d_suh, ws.x_rot, params.num_tokens, I);
+                } else {
+                    moe_prepare_input_sorted_kernel<<<
+                        dim3(I / 128u, (num_routes + 3u) / 4u), dim3(128), 0, stream>>>(
+                        params.d_input, params.d_expert_ids, ws.sorted_routes,
+                        params.w1_bank->d_descriptors, params.w1_bank->d_suh, ws.x_rot,
+                        num_routes, l1.num_experts, params.top_k, I);
+                }
+                rc = hipGetLastError();
+                if (rc != hipSuccess) return rc;
+
+                const uint32_t max_tasks = std::min<uint32_t>(num_routes, l1.num_experts + (num_routes / task_bm));
+                if (max_tasks > 65535u) return hipErrorInvalidValue;
+                if (task_bm == 128u) {
+                    DISPATCH_B2_8_WMMA(l1.min_bits, true, 128, params, ws, ws.tasks, ws.num_tasks, max_tasks, I, H, shared_suh, stream);
+                    if (rc != hipSuccess) return rc;
+                    DISPATCH_B2_8_WMMA(l2.min_bits, false, 128, params, ws, ws.tasks, ws.num_tasks, max_tasks, H, I, false, stream);
+                } else if (task_bm == 64u) {
+                    DISPATCH_B2_8_WMMA(l1.min_bits, true, 64, params, ws, ws.tasks, ws.num_tasks, max_tasks, I, H, shared_suh, stream);
+                    if (rc != hipSuccess) return rc;
+                    DISPATCH_B2_8_WMMA(l2.min_bits, false, 64, params, ws, ws.tasks, ws.num_tasks, max_tasks, H, I, false, stream);
+                } else {
+                    DISPATCH_B2_8_WMMA(l1.min_bits, true, 32, params, ws, ws.tasks, ws.num_tasks, max_tasks, I, H, shared_suh, stream);
+                    if (rc != hipSuccess) return rc;
+                    DISPATCH_B2_8_WMMA(l2.min_bits, false, 32, params, ws, ws.tasks, ws.num_tasks, max_tasks, H, I, false, stream);
+                }
+                if (rc != hipSuccess) return rc;
             }
-            if (rc != hipSuccess) return rc;
         }
 
         const bool vec4_ok =

@@ -6,8 +6,15 @@ namespace strix_trellis {
 // order into an FP32 WMMA accumulator that starts at +0. Only the work
 // decomposition differs (block tile, LDS layout, pipelining).
 struct WmmaFusedOutput {
-    float* output = nullptr;   // non-null: apply the output transform in the epilogue
+    float* output = nullptr;   // non-null: apply the output transform in the epilogue (FP32)
     float alpha = 1, beta = 0; // same meaning as output_transform
+    // Optional BF16 output epilogue (tile 8 only, when output == nullptr and beta == 0).
+    uint16_t* output_bf16 = nullptr;
+    // Optional fused FFN W1 -> clamped_relu_sqr -> W2.suh -> hadamard128 -> FP16 epilogue
+    // (when output == nullptr and both pointers are non-null, writes pre-transformed FP16 [rows, outputs]).
+    _Float16* relu2_out_f16 = nullptr;
+    const uint16_t* w2_suh = nullptr;
+    float clamp_scale = 0.0f;
 };
 // Returns hipErrorNotSupported when the geometry is outside the tiled path;
 // the caller then uses launch_wmma_core. tile < 0 selects the policy.

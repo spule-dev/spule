@@ -251,6 +251,15 @@ __launch_bounds__(128, 3) __global__
     const int k_max_valid = min(pos0 + q_base + q_cnt, stride);
 
     const int tid = static_cast<int>(threadIdx.x);
+    if (k_base >= k_max_valid) {
+        const int k_cnt = min(32, stride - k_base);
+        for (int idx = tid; idx < q_cnt * k_cnt; idx += 128) {
+            const int u = idx / k_cnt;
+            const int k = idx % k_cnt;
+            scores[static_cast<std::size_t>(q_base + u) * stride + k_base + k] = -FLT_MAX;
+        }
+        return;
+    }
     const int wave = tid >> 5;
     const int lane = tid & 31;
     const int wm = wave >> 1;
@@ -676,8 +685,10 @@ __launch_bounds__(128, 2) __global__
     __shared__ alignas(16) _Float16 sh_p[kHQ * kPRow];
     __shared__ float sh_m[kHQ];
     __shared__ float sh_l[kHQ];
-    __shared__ float sh_alpha[kHQ];
+    __shared__ float sh_wm[kHQ][4];
+    __shared__ float sh_wl[kHQ][4];
     __shared__ int sh_pos[kBK];
+    __shared__ unsigned int sh_any[2];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int wave = tid >> 5;
@@ -726,8 +737,14 @@ __launch_bounds__(128, 2) __global__
                 if (p < 0 || p >= valid_kv) p = -1;
             }
             sh_pos[tid] = p;
+            const unsigned int ballot = static_cast<unsigned int>(__ballot(p >= 0));
+            if (lane == 0) sh_any[wave] = ballot;
         }
         __syncthreads();
+        if ((sh_any[0] | sh_any[1]) == 0u) {
+            if (k0 + kBK < n_keys) __syncthreads();
+            continue;
+        }
 
         IdxFloatx8 s_acc = {};
         for (int kh = 0; kh < 2; ++kh) {
@@ -758,67 +775,64 @@ __launch_bounds__(128, 2) __global__
                 s_acc = idx_wmma_f16(qa, kb_frag, s_acc);
             }
         }
+
+        const int ki = wave * 16 + l16;
+        const bool key_valid = (sh_pos[ki] >= 0);
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float sv = key_valid ? s_acc[r] : -FLT_MAX;
+            s_acc[r] = sv;
+            float wm = sv;
+            wm = fmaxf(wm, __shfl_xor(wm, 1, 32));
+            wm = fmaxf(wm, __shfl_xor(wm, 2, 32));
+            wm = fmaxf(wm, __shfl_xor(wm, 4, 32));
+            wm = fmaxf(wm, __shfl_xor(wm, 8, 32));
+            if (l16 == 0) {
+                sh_wm[2 * r + half][wave] = wm;
+            }
+        }
         __syncthreads();
 
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            const int hr = 2 * r + half;
-            const int kc = wave * 16 + l16;
-            sh_kv.s[hr * kBK + kc] = s_acc[r];
-        }
-        __syncthreads();
-
-        {
-            const int h = tid >> 3;
-            const int l8 = tid & 7;
-            const int c0 = l8 * 8;
-            float sv[8];
-            float tm = -FLT_MAX;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const float v = (sh_pos[c0 + j] >= 0) ? sh_kv.s[h * kBK + c0 + j] : -FLT_MAX;
-                sv[j] = v;
-                tm = fmaxf(tm, v);
-            }
-            tm = fmaxf(tm, __shfl_xor(tm, 1, 32));
-            tm = fmaxf(tm, __shfl_xor(tm, 2, 32));
-            tm = fmaxf(tm, __shfl_xor(tm, 4, 32));
-
+            const int h = 2 * r + half;
+            const float tile_m = fmaxf(fmaxf(sh_wm[h][0], sh_wm[h][1]),
+                                       fmaxf(sh_wm[h][2], sh_wm[h][3]));
             const float m_old = sh_m[h];
-            const float m_new = fmaxf(m_old, tm);
+            const float m_new = fmaxf(m_old, tile_m);
             const bool has_any = (m_new > -FLT_MAX * 0.5f);
-            const float alpha = (has_any && m_old > -FLT_MAX * 0.5f) ? expf(m_old - m_new) : 0.0f;
-            float tl = 0.0f;
-            _Float16 ph[8];
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const float p = (has_any && sh_pos[c0 + j] >= 0) ? expf(sv[j] - m_new) : 0.0f;
-                tl += p;
-                ph[j] = static_cast<_Float16>(p);
+            const float p = (has_any && key_valid) ? __expf(s_acc[r] - m_new) : 0.0f;
+            sh_p[h * kPRow + ki] = static_cast<_Float16>(p);
+            float wl = p;
+            wl += __shfl_xor(wl, 1, 32);
+            wl += __shfl_xor(wl, 2, 32);
+            wl += __shfl_xor(wl, 4, 32);
+            wl += __shfl_xor(wl, 8, 32);
+            if (l16 == 0) {
+                sh_wl[h][wave] = wl;
             }
-            uint4 p_packed;
-            std::memcpy(&p_packed, ph, 16);
-            *reinterpret_cast<uint4*>(sh_p + h * kPRow + c0) = p_packed;
-            tl += __shfl_xor(tl, 1, 32);
-            tl += __shfl_xor(tl, 2, 32);
-            tl += __shfl_xor(tl, 4, 32);
-            if (l8 == 0) {
-                sh_m[h] = m_new;
-                sh_l[h] = fmaf(sh_l[h], alpha, tl);
-                sh_alpha[h] = alpha;
+            if (k0 > 0 && r < (kActiveHQ / 2)) {
+                const float alpha =
+                    (has_any && m_old > -FLT_MAX * 0.5f) ? __expf(m_old - m_new) : 0.0f;
+                o_acc[0][r] *= alpha;
+                o_acc[1][r] *= alpha;
+                o_acc[2][r] *= alpha;
+                o_acc[3][r] *= alpha;
             }
         }
         __syncthreads();
 
-        if (k0 > 0) {
-#pragma unroll
-            for (int r = 0; r < (kActiveHQ / 2); ++r) {
-                const float a = sh_alpha[2 * r + half];
-                o_acc[0][r] *= a;
-                o_acc[1][r] *= a;
-                o_acc[2][r] *= a;
-                o_acc[3][r] *= a;
-            }
+        if (tid < kHQ) {
+            const float tile_m = fmaxf(fmaxf(sh_wm[tid][0], sh_wm[tid][1]),
+                                       fmaxf(sh_wm[tid][2], sh_wm[tid][3]));
+            const float m_old = sh_m[tid];
+            const float m_new = fmaxf(m_old, tile_m);
+            const bool has_any = (m_new > -FLT_MAX * 0.5f);
+            const float alpha =
+                (has_any && m_old > -FLT_MAX * 0.5f) ? __expf(m_old - m_new) : 0.0f;
+            const float tl = sh_wl[tid][0] + sh_wl[tid][1] + sh_wl[tid][2] + sh_wl[tid][3];
+            sh_m[tid] = m_new;
+            sh_l[tid] = fmaf(sh_l[tid], alpha, tl);
         }
 
         const int k_odd = k_loc & 1;
@@ -1500,6 +1514,15 @@ __launch_bounds__(128, 3) __global__
     const int k_max_valid = min(pos0 + q_base + q_cnt, stride);
 
     const int tid = static_cast<int>(threadIdx.x);
+    if (k_base >= k_max_valid) {
+        const int k_cnt = min(32, stride - k_base);
+        for (int idx = tid; idx < q_cnt * k_cnt; idx += 128) {
+            const int u = idx / k_cnt;
+            const int k = idx % k_cnt;
+            scores[static_cast<std::size_t>(q_base + u) * stride + k_base + k] = -FLT_MAX;
+        }
+        return;
+    }
     const int wave = tid >> 5;
     const int lane = tid & 31;
     const int wm = wave >> 1;
@@ -1596,7 +1619,7 @@ __launch_bounds__(128, 3) __global__
 }
 
 template <int kActiveHQ>
-__launch_bounds__(128, 2) __global__
+__launch_bounds__(256, 2) __global__
     void mqa_attention_wmma_fp8_kernel(const float* __restrict__ q,
                                        const std::uint8_t* __restrict__ kv_cache,
                                        const std::int32_t* __restrict__ topk_indices,
@@ -1620,27 +1643,31 @@ __launch_bounds__(128, 2) __global__
     __shared__ alignas(16) union {
         _Float16 k[kBK * kKRow];
         _Float16 vt[128 * kVTRow];
-        float s[kHQ * kBK];
+        float s_half[kHQ][kBK];
     } sh_kv;
     __shared__ alignas(16) _Float16 sh_p[kHQ * kPRow];
     __shared__ float sh_m[kHQ];
     __shared__ float sh_l[kHQ];
-    __shared__ float sh_alpha[kHQ];
+    __shared__ float sh_wm[kHQ][4];
+    __shared__ float sh_wl[kHQ][4];
     __shared__ int sh_pos[kBK];
-    __shared__ float sh_sc[4][kBK];
+    __shared__ unsigned int sh_any[2];
     __shared__ std::uint32_t sh_s2[4][kBK];
 
     const int tid = static_cast<int>(threadIdx.x);
-    const int wave = tid >> 5;
+    const int wave = tid >> 5;       // 0..7
+    const int wave_k = wave >> 2;    // 0..1 (K-split for Q@K^T)
+    const int wave_n = wave & 3;     // 0..3 (16 keys each)
     const int lane = tid & 31;
     const int l16 = lane & 15;
     const int half = lane >> 4;
-    const int k_loc = lane >> 3;
-    const int d16 = lane & 7;
+    const int k_loc = lane >> 3;     // 0..3
+    const int d16 = lane & 7;        // 0..7
+    const int k_odd = k_loc & 1;
 
     const auto* q4 =
         reinterpret_cast<const float4*>(q + static_cast<std::size_t>(t) * kActiveHQ * kHD);
-    for (int i = tid; i < kHQ * (kHD / 4); i += 128) {
+    for (int i = tid; i < kHQ * (kHD / 4); i += 256) {
         const int h = i >> 6;
         const int d4 = i & 63;
         uint2 packed = make_uint2(0u, 0u);
@@ -1666,7 +1693,8 @@ __launch_bounds__(128, 2) __global__
     const std::int32_t* idx_row =
         sparse ? (topk_indices + static_cast<std::size_t>(t) * top_k) : nullptr;
 
-    IdxFloatx8 o_acc[4] = {};
+    IdxFloatx8 o_acc0 = {};
+    IdxFloatx8 o_acc1 = {};
 
     for (int k0 = 0; k0 < n_keys; k0 += kBK) {
         const int cnt = min(kBK, n_keys - k0);
@@ -1677,13 +1705,11 @@ __launch_bounds__(128, 2) __global__
                 if (p < 0 || p >= valid_kv) p = -1;
             }
             sh_pos[tid] = p;
+            const unsigned int ballot = static_cast<unsigned int>(__ballot(p >= 0));
+            if (lane == 0) sh_any[wave] = ballot;
             if (p >= 0) {
                 const float4 sc = *reinterpret_cast<const float4*>(
                     kv_cache + static_cast<std::size_t>(p) * kFp8KvRowBytes + 512u);
-                sh_sc[0][tid] = sc.x;
-                sh_sc[1][tid] = sc.y;
-                sh_sc[2][tid] = sc.z;
-                sh_sc[3][tid] = sc.w;
                 sh_s2[0][tid] = fp8_kv_scale_s2(sc.x);
                 sh_s2[1][tid] = fp8_kv_scale_s2(sc.y);
                 sh_s2[2][tid] = fp8_kv_scale_s2(sc.z);
@@ -1691,20 +1717,27 @@ __launch_bounds__(128, 2) __global__
             }
         }
         __syncthreads();
+        if ((sh_any[0] | sh_any[1]) == 0u) {
+            if (k0 + kBK < n_keys) __syncthreads();
+            continue;
+        }
 
         IdxFloatx8 s_acc = {};
+        const int kc0 = wave_k * 4;
+        const int kn_row = wave_n * 16 + l16;
         for (int kh = 0; kh < 2; ++kh) {
             if (kh > 0) __syncthreads();
 #pragma unroll 1
-            for (int kb = 0; kb < kBK; kb += 16) {
+            for (int kb = 0; kb < kBK; kb += 32) {
                 const int ki = kb + wave * 4 + k_loc;
                 const int p = sh_pos[ki];
                 uint4 lo8 = make_uint4(0u, 0u, 0u, 0u);
                 uint4 hi8 = make_uint4(0u, 0u, 0u, 0u);
                 if (p >= 0) {
-                    const uint4 k16 = *reinterpret_cast<const uint4*>(
-                        kv_cache + static_cast<std::size_t>(p) * kFp8KvRowBytes +
-                        kh * 128 + d16 * 16);
+                    const std::uint8_t* row =
+                        kv_cache + static_cast<std::size_t>(p) * kFp8KvRowBytes;
+                    const uint4 k16 =
+                        *reinterpret_cast<const uint4*>(row + kh * 128 + d16 * 16);
                     const std::uint32_t s2 = sh_s2[kh][ki];
                     if (__builtin_expect(s2 != 0xFFFFFFFFu, 1)) {
                         const uint2 a0 = decode_fp8x4_f16_fast(k16.x, s2);
@@ -1714,7 +1747,8 @@ __launch_bounds__(128, 2) __global__
                         lo8 = make_uint4(a0.x, a0.y, a1.x, a1.y);
                         hi8 = make_uint4(a2.x, a2.y, a3.x, a3.y);
                     } else {
-                        const float sk = sh_sc[kh][ki];
+                        const float sk =
+                            reinterpret_cast<const float*>(row + 512u)[kh];
                         const uint2 a0 = decode_fp8x4_f16_slow(k16.x, sk);
                         const uint2 a1 = decode_fp8x4_f16_slow(k16.y, sk);
                         const uint2 a2 = decode_fp8x4_f16_slow(k16.z, sk);
@@ -1730,90 +1764,100 @@ __launch_bounds__(128, 2) __global__
             __syncthreads();
 
 #pragma unroll 1
-            for (int kc = 0; kc < 8; ++kc) {
-                const IdxF16x16 qa = load_f16x16(sh_q + l16 * kQRow + kh * 128 + kc * 16);
+            for (int kc = 0; kc < 4; ++kc) {
+                const IdxF16x16 qa =
+                    load_f16x16(sh_q + l16 * kQRow + kh * 128 + (kc0 + kc) * 16);
                 const IdxF16x16 kb_frag =
-                    load_f16x16(sh_kv.k + (wave * 16 + l16) * kKRow + kc * 16);
+                    load_f16x16(sh_kv.k + kn_row * kKRow + (kc0 + kc) * 16);
                 s_acc = idx_wmma_f16(qa, kb_frag, s_acc);
+            }
+        }
+        __syncthreads();
+
+        const int ki = wave_n * 16 + l16;
+        if (wave_k == 1) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                sh_kv.s_half[2 * r + half][ki] = s_acc[r];
+            }
+        }
+        __syncthreads();
+
+        const bool key_valid = (sh_pos[ki] >= 0);
+        if (wave_k == 0) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int h = 2 * r + half;
+                const float sv = key_valid ? (s_acc[r] + sh_kv.s_half[h][ki]) : -FLT_MAX;
+                s_acc[r] = sv;
+                float wm = sv;
+                wm = fmaxf(wm, __shfl_xor(wm, 1, 32));
+                wm = fmaxf(wm, __shfl_xor(wm, 2, 32));
+                wm = fmaxf(wm, __shfl_xor(wm, 4, 32));
+                wm = fmaxf(wm, __shfl_xor(wm, 8, 32));
+                if (l16 == 0) {
+                    sh_wm[h][wave_n] = wm;
+                }
             }
         }
         __syncthreads();
 
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            const int hr = 2 * r + half;
-            const int kc = wave * 16 + l16;
-            sh_kv.s[hr * kBK + kc] = s_acc[r];
-        }
-        __syncthreads();
-
-        {
-            const int h = tid >> 3;
-            const int l8 = tid & 7;
-            const int c0 = l8 * 8;
-            float sv[8];
-            float tm = -FLT_MAX;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const float v = (sh_pos[c0 + j] >= 0) ? sh_kv.s[h * kBK + c0 + j] : -FLT_MAX;
-                sv[j] = v;
-                tm = fmaxf(tm, v);
-            }
-            tm = fmaxf(tm, __shfl_xor(tm, 1, 32));
-            tm = fmaxf(tm, __shfl_xor(tm, 2, 32));
-            tm = fmaxf(tm, __shfl_xor(tm, 4, 32));
-
+            const int h = 2 * r + half;
+            const float tile_m = fmaxf(fmaxf(sh_wm[h][0], sh_wm[h][1]),
+                                       fmaxf(sh_wm[h][2], sh_wm[h][3]));
             const float m_old = sh_m[h];
-            const float m_new = fmaxf(m_old, tm);
+            const float m_new = fmaxf(m_old, tile_m);
             const bool has_any = (m_new > -FLT_MAX * 0.5f);
-            const float alpha = (has_any && m_old > -FLT_MAX * 0.5f) ? expf(m_old - m_new) : 0.0f;
-            float tl = 0.0f;
-            _Float16 ph[8];
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const float p = (has_any && sh_pos[c0 + j] >= 0) ? expf(sv[j] - m_new) : 0.0f;
-                tl += p;
-                ph[j] = static_cast<_Float16>(p);
+            if (k0 > 0 && r < (kActiveHQ / 2)) {
+                const float alpha =
+                    (has_any && m_old > -FLT_MAX * 0.5f) ? __expf(m_old - m_new) : 0.0f;
+                o_acc0[r] *= alpha;
+                o_acc1[r] *= alpha;
             }
-            uint4 p_packed;
-            std::memcpy(&p_packed, ph, 16);
-            *reinterpret_cast<uint4*>(sh_p + h * kPRow + c0) = p_packed;
-            tl += __shfl_xor(tl, 1, 32);
-            tl += __shfl_xor(tl, 2, 32);
-            tl += __shfl_xor(tl, 4, 32);
-            if (l8 == 0) {
-                sh_m[h] = m_new;
-                sh_l[h] = fmaf(sh_l[h], alpha, tl);
-                sh_alpha[h] = alpha;
+            if (wave_k == 0) {
+                const float p = (has_any && key_valid) ? __expf(s_acc[r] - m_new) : 0.0f;
+                sh_p[h * kPRow + ki] = static_cast<_Float16>(p);
+                float wl = p;
+                wl += __shfl_xor(wl, 1, 32);
+                wl += __shfl_xor(wl, 2, 32);
+                wl += __shfl_xor(wl, 4, 32);
+                wl += __shfl_xor(wl, 8, 32);
+                if (l16 == 0) {
+                    sh_wl[h][wave_n] = wl;
+                }
             }
         }
         __syncthreads();
 
-        if (k0 > 0) {
-#pragma unroll
-            for (int r = 0; r < (kActiveHQ / 2); ++r) {
-                const float a = sh_alpha[2 * r + half];
-                o_acc[0][r] *= a;
-                o_acc[1][r] *= a;
-                o_acc[2][r] *= a;
-                o_acc[3][r] *= a;
-            }
+        if (tid < kHQ) {
+            const float tile_m = fmaxf(fmaxf(sh_wm[tid][0], sh_wm[tid][1]),
+                                       fmaxf(sh_wm[tid][2], sh_wm[tid][3]));
+            const float m_old = sh_m[tid];
+            const float m_new = fmaxf(m_old, tile_m);
+            const bool has_any = (m_new > -FLT_MAX * 0.5f);
+            const float alpha =
+                (has_any && m_old > -FLT_MAX * 0.5f) ? __expf(m_old - m_new) : 0.0f;
+            const float tl = sh_wl[tid][0] + sh_wl[tid][1] + sh_wl[tid][2] + sh_wl[tid][3];
+            sh_m[tid] = m_new;
+            sh_l[tid] = fmaf(sh_l[tid], alpha, tl);
         }
 
-        const int k_odd = k_loc & 1;
         for (int vh = 0; vh < 2; ++vh) {
             if (vh > 0) __syncthreads();
 #pragma unroll 1
-            for (int kb = 0; kb < kBK; kb += 16) {
-                const int ki = kb + wave * 4 + k_loc;
-                const int ki_even = ki & ~1;
-                const int p = sh_pos[ki];
+            for (int kb = 0; kb < kBK; kb += 32) {
+                const int ki_v = kb + wave * 4 + k_loc;
+                const int ki_even = ki_v & ~1;
+                const int p = sh_pos[ki_v];
                 std::uint32_t w[8] = {};
                 if (p >= 0) {
-                    const uint4 v16 = *reinterpret_cast<const uint4*>(
-                        kv_cache + static_cast<std::size_t>(p) * kFp8KvRowBytes + 256 +
-                        vh * 128 + d16 * 16);
-                    const std::uint32_t s2 = sh_s2[2 + vh][ki];
+                    const std::uint8_t* row =
+                        kv_cache + static_cast<std::size_t>(p) * kFp8KvRowBytes;
+                    const uint4 v16 =
+                        *reinterpret_cast<const uint4*>(row + 256 + vh * 128 + d16 * 16);
+                    const std::uint32_t s2 = sh_s2[2 + vh][ki_v];
                     if (__builtin_expect(s2 != 0xFFFFFFFFu, 1)) {
                         const uint2 a0 = decode_fp8x4_f16_fast(v16.x, s2);
                         const uint2 a1 = decode_fp8x4_f16_fast(v16.y, s2);
@@ -1828,7 +1872,8 @@ __launch_bounds__(128, 2) __global__
                         w[6] = a3.x;
                         w[7] = a3.y;
                     } else {
-                        const float sv = sh_sc[2 + vh][ki];
+                        const float sv =
+                            reinterpret_cast<const float*>(row + 512u)[2 + vh];
                         const uint2 a0 = decode_fp8x4_f16_slow(v16.x, sv);
                         const uint2 a1 = decode_fp8x4_f16_slow(v16.y, sv);
                         const uint2 a2 = decode_fp8x4_f16_slow(v16.z, sv);
@@ -1860,16 +1905,12 @@ __launch_bounds__(128, 2) __global__
 #pragma unroll 1
             for (int kt = 0; kt < 4; ++kt) {
                 const IdxF16x16 pa = load_f16x16(sh_p + l16 * kPRow + kt * 16);
-                const IdxF16x16 vb0 =
-                    load_f16x16(sh_kv.vt + (wave * 32 + l16) * kVTRow + kt * 16);
-                const IdxF16x16 vb1 =
-                    load_f16x16(sh_kv.vt + (wave * 32 + 16 + l16) * kVTRow + kt * 16);
+                const IdxF16x16 vb =
+                    load_f16x16(sh_kv.vt + (wave * 16 + l16) * kVTRow + kt * 16);
                 if (vh == 0) {
-                    o_acc[0] = idx_wmma_f16(pa, vb0, o_acc[0]);
-                    o_acc[1] = idx_wmma_f16(pa, vb1, o_acc[1]);
+                    o_acc0 = idx_wmma_f16(pa, vb, o_acc0);
                 } else {
-                    o_acc[2] = idx_wmma_f16(pa, vb0, o_acc[2]);
-                    o_acc[3] = idx_wmma_f16(pa, vb1, o_acc[3]);
+                    o_acc1 = idx_wmma_f16(pa, vb, o_acc1);
                 }
             }
         }
@@ -1881,12 +1922,9 @@ __launch_bounds__(128, 2) __global__
         const int h = 2 * r + half;
         const float lv = sh_l[h];
         const float inv_l = (lv > 0.0f) ? (1.0f / lv) : 0.0f;
-        const int cols[4] = {wave * 32 + l16, wave * 32 + 16 + l16,
-                             128 + wave * 32 + l16, 128 + wave * 32 + 16 + l16};
-#pragma unroll
-        for (int u = 0; u < 4; ++u) {
-            out[(static_cast<std::size_t>(t) * kActiveHQ + h) * kHD + cols[u]] = o_acc[u][r] * inv_l;
-        }
+        const std::size_t out_row = (static_cast<std::size_t>(t) * kActiveHQ + h) * kHD;
+        out[out_row + (wave * 16 + l16)] = o_acc0[r] * inv_l;
+        out[out_row + (128 + wave * 16 + l16)] = o_acc1[r] * inv_l;
     }
 }
 
@@ -2663,7 +2701,7 @@ bool launch_mqa_attention_fp8(const float* q,
             constexpr int kHQ = decltype(hq_tag)::value;
             hipLaunchKernelGGL(mqa_attention_wmma_fp8_kernel<kHQ>,
                                dim3(n_tokens),
-                               dim3(128),
+                               dim3(256),
                                0,
                                stream,
                                q,

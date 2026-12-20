@@ -5,7 +5,10 @@
 // Copyright (c) 2026 NemoChonk Gufo Extension Contributors).
 
 #include "kernels/gdp.hpp"
+#include "hadamard.hpp"
+#include "trellis_device.hpp"
 
+#include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
 #include <cmath>
@@ -80,10 +83,20 @@ bool is_rdna3_gdp_device() {
     return cached;
 }
 
+template <typename InT>
+__device__ __forceinline__ float load_gdp_in(const InT* p) {
+    if constexpr (std::is_same_v<InT, std::uint16_t>) {
+        return bf16_to_float(*p);
+    } else {
+        return *p;
+    }
+}
+
 // ---------------- GDP Conv1d (kernel=4) + SiLU ----------------
-__global__ void gdp_conv1d_silu_kernel(const float* __restrict__ q_in,
-                                       const float* __restrict__ k_in,
-                                       const float* __restrict__ v_in,
+template <typename InT>
+__global__ void gdp_conv1d_silu_kernel(const InT* __restrict__ q_in,
+                                       const InT* __restrict__ k_in,
+                                       const InT* __restrict__ v_in,
                                        const float* __restrict__ conv_w,
                                        float* __restrict__ conv_state,
                                        float* __restrict__ mixed_out,
@@ -99,7 +112,7 @@ __global__ void gdp_conv1d_silu_kernel(const float* __restrict__ q_in,
     const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= channels) return;
 
-    const float* src_base = nullptr;
+    const InT* src_base = nullptr;
     int src_stride = 0;
     int src_col = 0;
     if (c < q_dim) {
@@ -127,7 +140,7 @@ __global__ void gdp_conv1d_silu_kernel(const float* __restrict__ q_in,
     float h2 = conv_state[2 * static_cast<std::size_t>(channels) + c];
 
     for (int t = 0; t < n_tokens; ++t) {
-        const float x = src_base[static_cast<std::size_t>(t) * src_stride + src_col];
+        const float x = load_gdp_in(src_base + static_cast<std::size_t>(t) * src_stride + src_col);
         const float acc = fmaf(w3, x, fmaf(w2, h2, fmaf(w1, h1, w0 * h0)));
         const float y = silu_f(acc);
         mixed_out[static_cast<std::size_t>(t) * channels + c] = y;
@@ -150,6 +163,112 @@ __global__ void gdp_conv1d_silu_kernel(const float* __restrict__ q_in,
         conv_state[1 * static_cast<std::size_t>(channels) + c] = h1;
         conv_state[2 * static_cast<std::size_t>(channels) + c] = h2;
     }
+}
+
+// 2D token-tiled parallel Conv1d (kernel=4) + SiLU for prefill (n_tokens >= 64).
+// Reads conv_state read-only for tile 0; bit-identical to gdp_conv1d_silu_kernel.
+constexpr int kConvPrefillTileT = 64;
+
+template <typename InT>
+__launch_bounds__(256) __global__
+    void gdp_conv1d_silu_prefill_kernel(const InT* __restrict__ q_in,
+                                        const InT* __restrict__ k_in,
+                                        const InT* __restrict__ v_in,
+                                        const float* __restrict__ conv_w,
+                                        const float* __restrict__ conv_state,
+                                        float* __restrict__ mixed_out,
+                                        int n_tokens,
+                                        int q_dim,
+                                        int k_dim,
+                                        int v_dim,
+                                        int conv_k) {
+    const int channels = q_dim + k_dim + v_dim;
+    const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int t0 = static_cast<int>(blockIdx.y) * kConvPrefillTileT;
+    if (c >= channels || t0 >= n_tokens) return;
+
+    const InT* src_base = nullptr;
+    int src_stride = 0;
+    int src_col = 0;
+    if (c < q_dim) {
+        src_base = q_in;
+        src_stride = q_dim;
+        src_col = c;
+    } else if (c < q_dim + k_dim) {
+        src_base = k_in;
+        src_stride = k_dim;
+        src_col = c - q_dim;
+    } else {
+        src_base = v_in;
+        src_stride = v_dim;
+        src_col = c - q_dim - k_dim;
+    }
+
+    const float* cw = conv_w + static_cast<std::size_t>(c) * conv_k;
+    const float w0 = cw[0];
+    const float w1 = cw[1];
+    const float w2 = cw[2];
+    const float w3 = cw[3];
+
+    float h0, h1, h2;
+    if (t0 == 0) {
+        h0 = conv_state[0 * static_cast<std::size_t>(channels) + c];
+        h1 = conv_state[1 * static_cast<std::size_t>(channels) + c];
+        h2 = conv_state[2 * static_cast<std::size_t>(channels) + c];
+    } else {
+        h0 = load_gdp_in(src_base + static_cast<std::size_t>(t0 - 3) * src_stride + src_col);
+        h1 = load_gdp_in(src_base + static_cast<std::size_t>(t0 - 2) * src_stride + src_col);
+        h2 = load_gdp_in(src_base + static_cast<std::size_t>(t0 - 1) * src_stride + src_col);
+    }
+
+    const int t1 = min(n_tokens, t0 + kConvPrefillTileT);
+    for (int t = t0; t < t1; ++t) {
+        const float x = load_gdp_in(src_base + static_cast<std::size_t>(t) * src_stride + src_col);
+        const float acc = fmaf(w3, x, fmaf(w2, h2, fmaf(w1, h1, w0 * h0)));
+        mixed_out[static_cast<std::size_t>(t) * channels + c] = silu_f(acc);
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+    }
+}
+
+template <typename InT>
+__launch_bounds__(256) __global__
+    void gdp_conv1d_update_state_kernel(const InT* __restrict__ q_in,
+                                        const InT* __restrict__ k_in,
+                                        const InT* __restrict__ v_in,
+                                        float* __restrict__ conv_state,
+                                        int n_tokens,
+                                        int q_dim,
+                                        int k_dim,
+                                        int v_dim) {
+    const int channels = q_dim + k_dim + v_dim;
+    const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+
+    const InT* src_base = nullptr;
+    int src_stride = 0;
+    int src_col = 0;
+    if (c < q_dim) {
+        src_base = q_in;
+        src_stride = q_dim;
+        src_col = c;
+    } else if (c < q_dim + k_dim) {
+        src_base = k_in;
+        src_stride = k_dim;
+        src_col = c - q_dim;
+    } else {
+        src_base = v_in;
+        src_stride = v_dim;
+        src_col = c - q_dim - k_dim;
+    }
+
+    conv_state[0 * static_cast<std::size_t>(channels) + c] =
+        load_gdp_in(src_base + static_cast<std::size_t>(n_tokens - 3) * src_stride + src_col);
+    conv_state[1 * static_cast<std::size_t>(channels) + c] =
+        load_gdp_in(src_base + static_cast<std::size_t>(n_tokens - 2) * src_stride + src_col);
+    conv_state[2 * static_cast<std::size_t>(channels) + c] =
+        load_gdp_in(src_base + static_cast<std::size_t>(n_tokens - 1) * src_stride + src_col);
 }
 
 // ---------------- GDP Register-Resident Householder Recurrence ----------------
@@ -521,15 +640,16 @@ __launch_bounds__(128, 2) __global__
     std::uint16_t* aqk_out = scratch.a_qk + chunk_id * (kC * kB);
     float* gend_out = scratch.g_end + chunk_id;
 
-    // Total LDS = 32,640 B (< 32 KiB -> 2 WGs/CU on gfx1151).
+    // Total LDS = 29,504 B (< 32 KiB -> 2 WGs/CU on gfx1151).
     __shared__ alignas(16) short s_k[kB][kGdpD + 8];
-    __shared__ float s_t[kB][kB + 1];
     __shared__ alignas(16) short s_m[kB][kB + 8];
     __shared__ union {
         alignas(16) short q[kC][kGdpD + 8];
-        alignas(16) short b_tile[32][kB + 8];
+        alignas(16) short b_tile[64][kB + 8];
     } s_aux;
+    __shared__ float s_t_diag[3][16][17];
     __shared__ float s_g[kB];
+    __shared__ float s_g_exp[kB];
     __shared__ float s_gtok[kC];
     __shared__ float s_beta[kB];
 
@@ -572,6 +692,9 @@ __launch_bounds__(128, 2) __global__
     __syncthreads();
 
     const float g_end = s_gtok[c_len - 1];
+    if (tid < kB) {
+        s_g_exp[tid] = (tid < b_len) ? __expf(g_end - s_g[tid]) : 0.0f;
+    }
 
     // 2. Load & L2-normalize all keys into s_k[p][d] (BF16) and queries into s_aux.q[lt][d].
     for (int p = wave; p < kB; p += 4) {
@@ -635,7 +758,7 @@ __launch_bounds__(128, 2) __global__
         const int p = idx % kB;
         const float kv =
             (p < b_len)
-                ? (__expf(g_end - s_g[p]) * bf16_to_float(static_cast<std::uint16_t>(s_k[p][d])))
+                ? (s_g_exp[p] * bf16_to_float(static_cast<std::uint16_t>(s_k[p][d])))
                 : 0.0f;
         kt_out[idx] = float_to_bf16_rne(kv);
     }
@@ -679,16 +802,19 @@ __launch_bounds__(128, 2) __global__
         const int r = rb + l16;
         const float gr = s_g[r];
         if (pb == rb) {
+            const int blk = pb >> 4;
+            const int rl = r & 15;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const int p = pb + 2 * i + half;
-                if (r < p) {
+                const int pl = 2 * i + half;
+                const int p = pb + pl;
+                if (rl < pl) {
                     const float tv =
                         (p < b_len) ? (s_beta[p] * __expf(s_g[p] - gr) * acc[i]) : 0.0f;
-                    s_t[r][p] = tv;
-                    s_t[p][r] = 0.0f;
-                } else if (r == p) {
-                    s_t[p][r] = 1.0f;
+                    s_t_diag[blk][rl][pl] = tv;
+                    s_t_diag[blk][pl][rl] = 0.0f;
+                } else if (rl == pl) {
+                    s_t_diag[blk][pl][rl] = 1.0f;
                 }
             }
         } else {
@@ -697,7 +823,6 @@ __launch_bounds__(128, 2) __global__
                 const int p = pb + 2 * i + half;
                 const float tv =
                     (p < b_len) ? (s_beta[p] * __expf(s_g[p] - gr) * acc[i]) : 0.0f;
-                s_t[p][r] = tv;
                 s_m[p][r] = static_cast<short>(float_to_bf16_rne(tv));
             }
         }
@@ -705,17 +830,18 @@ __launch_bounds__(128, 2) __global__
     __syncthreads();
 
     // 5a. Invert diagonal 16x16 blocks L00, L11, L22 in parallel.
-    for (int p = 1; p < 16; ++p) {
-        if (wave < 3 && lane < p) {
-            const int base = wave * 16;
+    // Each lane only reads its own previously written column s_t_diag[blk][r][lane] and
+    // the read-only upper triangle s_t_diag[blk][r][p] (r < p), so zero intra-loop barriers are needed.
+    if (wave < 3 && lane < 16) {
+        for (int p = lane + 1; p < 16; ++p) {
             float acc = 0.0f;
             for (int r = lane; r < p; ++r) {
-                acc = fmaf(-s_t[base + r][base + p], s_t[base + r][base + lane], acc);
+                acc = fmaf(-s_t_diag[wave][r][p], s_t_diag[wave][r][lane], acc);
             }
-            s_t[base + p][base + lane] = acc;
+            s_t_diag[wave][p][lane] = acc;
         }
-        __syncthreads();
     }
+    __syncthreads();
 
     for (int idx = tid; idx < kB * kB; idx += 128) {
         const int p = idx / kB;
@@ -723,7 +849,7 @@ __launch_bounds__(128, 2) __global__
         const int bp = p >> 4;
         const int br = r >> 4;
         if (bp == br) {
-            const float mv = (r <= p) ? s_t[p][r] : 0.0f;
+            const float mv = (r <= p) ? s_t_diag[bp][p & 15][r & 15] : 0.0f;
             const short mh = static_cast<short>(float_to_bf16_rne(mv));
             s_m[p][r] = mh;
             if (bp < 2) {
@@ -731,6 +857,9 @@ __launch_bounds__(128, 2) __global__
             }
         } else if (br > bp) {
             s_m[p][r] = 0;
+        } else if (bp == 2 && br == 1) {
+            // Preserve L21 before step 5b overwrites s_m[32..47][16..31] with -M21.
+            s_aux.b_tile[16 + (p & 15)][32 + (r & 15)] = s_m[p][r];
         }
     }
     __syncthreads();
@@ -787,13 +916,6 @@ __launch_bounds__(128, 2) __global__
     __syncthreads();
 
     if (wave == 2) {
-        for (int i = 0; i < 8; ++i) {
-            s_aux.b_tile[16 + 2 * i + half][32 + l16] =
-                static_cast<short>(float_to_bf16_rne(s_t[32 + 2 * i + half][16 + l16]));
-        }
-    }
-    __syncthreads();
-    if (wave == 2) {
         const GdpBf16x16 a = load_bf16x16(&s_aux.b_tile[16 + l16][32]);
         const GdpBf16x16 b = load_bf16x16(&s_aux.b_tile[l16][32]);
         x20 = gdp_wmma_bf16(a, b, x20);
@@ -821,9 +943,9 @@ __launch_bounds__(128, 2) __global__
     }
     __syncthreads();
 
-    // 6. WMMA W[48, 128] = M[48, 48] @ (diag(beta * exp(G)) * K)[48, 128].
-    for (int d0 = 0; d0 < kGdpD; d0 += 32) {
-        for (int idx = tid; idx < 32 * kB; idx += 128) {
+    // 6. WMMA W[48, 128] = M[48, 48] @ (diag(beta * exp(G)) * K)[48, 128] (64 cols/pass, balanced 3 tiles/wave).
+    for (int d0 = 0; d0 < kGdpD; d0 += 64) {
+        for (int idx = tid; idx < 64 * kB; idx += 128) {
             const int dc = idx / kB;
             const int r = idx % kB;
             const float kv =
@@ -832,9 +954,9 @@ __launch_bounds__(128, 2) __global__
         }
         __syncthreads();
 
-        for (int ti = wave; ti < 6; ti += 4) {
-            const int mb = (ti >> 1) * 16;
-            const int nb = (ti & 1) * 16;
+        for (int ti = wave; ti < 12; ti += 4) {
+            const int mb = (ti >> 2) * 16;
+            const int nb = (ti & 3) * 16;
             GdpFloatx8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
             const int k_max = mb + 16;
 #pragma unroll 1
@@ -853,40 +975,43 @@ __launch_bounds__(128, 2) __global__
         __syncthreads();
     }
 
-    // 7. WMMA U[48, 64] = M[48, 48] @ (diag(beta) * V)[48, 64] (HF [H, P, Dv] layout).
-    for (int v0 = 0; v0 < kV; v0 += 32) {
-        for (int idx = tid; idx < 32 * kB; idx += 128) {
-            const int vc = idx / kB;
-            const int r = idx % kB;
-            float vv = 0.0f;
-            if (r < b_len) {
-                const int lt = r / 3;
-                const int step = r % 3;
-                const float* mix_t = mixed_qkv + static_cast<std::size_t>(t0 + lt) * channels;
-                vv = s_beta[r] * mix_t[q_dim + k_dim + (hi * 3 + step) * kV + v0 + vc];
-            }
-            s_aux.b_tile[vc][r] = static_cast<short>(float_to_bf16_rne(vv));
+    // 7. WMMA U[48, 64] = M[48, 48] @ (diag(beta) * V)[48, 64] (single 64-col pass, balanced 3 tiles/wave).
+    for (int idx = tid; idx < kB * (kV / 4); idx += 128) {
+        const int r = idx >> 4;
+        const int vc = (idx & 15) << 2;
+        float4 vv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (r < b_len) {
+            const int lt = r / 3;
+            const int step = r % 3;
+            const float* mix_t = mixed_qkv + static_cast<std::size_t>(t0 + lt) * channels;
+            const float beta_r = s_beta[r];
+            const float4 raw = *reinterpret_cast<const float4*>(
+                mix_t + q_dim + k_dim + (hi * 3 + step) * kV + vc);
+            vv = make_float4(beta_r * raw.x, beta_r * raw.y, beta_r * raw.z, beta_r * raw.w);
         }
-        __syncthreads();
+        s_aux.b_tile[vc + 0][r] = static_cast<short>(float_to_bf16_rne(vv.x));
+        s_aux.b_tile[vc + 1][r] = static_cast<short>(float_to_bf16_rne(vv.y));
+        s_aux.b_tile[vc + 2][r] = static_cast<short>(float_to_bf16_rne(vv.z));
+        s_aux.b_tile[vc + 3][r] = static_cast<short>(float_to_bf16_rne(vv.w));
+    }
+    __syncthreads();
 
-        for (int ti = wave; ti < 6; ti += 4) {
-            const int mb = (ti >> 1) * 16;
-            const int nb = (ti & 1) * 16;
-            GdpFloatx8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-            const int k_max = mb + 16;
+    for (int ti = wave; ti < 12; ti += 4) {
+        const int mb = (ti >> 2) * 16;
+        const int nb = (ti & 3) * 16;
+        GdpFloatx8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        const int k_max = mb + 16;
 #pragma unroll 1
-            for (int k0 = 0; k0 < k_max; k0 += 16) {
-                const GdpBf16x16 a = load_bf16x16(&s_m[mb + l16][k0]);
-                const GdpBf16x16 b = load_bf16x16(&s_aux.b_tile[nb + l16][k0]);
-                acc = gdp_wmma_bf16(a, b, acc);
-            }
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int p = mb + 2 * i + half;
-                u_out[p * kV + v0 + nb + l16] = (p < b_len) ? acc[i] : 0.0f;
-            }
+        for (int k0 = 0; k0 < k_max; k0 += 16) {
+            const GdpBf16x16 a = load_bf16x16(&s_m[mb + l16][k0]);
+            const GdpBf16x16 b = load_bf16x16(&s_aux.b_tile[nb + l16][k0]);
+            acc = gdp_wmma_bf16(a, b, acc);
         }
-        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int p = mb + 2 * i + half;
+            u_out[p * kV + nb + l16] = (p < b_len) ? acc[i] : 0.0f;
+        }
     }
 }
 
@@ -1028,6 +1153,96 @@ __launch_bounds__(128, 4) __global__
     }
 }
 
+// Fast 1-wave-per-head path for v_head_dim == 64 (0 LDS, 0 barriers, coalesced 32-lane loads).
+// Mirrors the gated-rmsnorm input prologue in kernels/trellis/src/gemv_fused.hip (64-column heads):
+// sums lo=0..31 and hi=32..63 via separate wave32_sum partials to stay bit-identical.
+__launch_bounds__(128) __global__
+    void gdp_gate_rmsnorm_64_kernel(float* __restrict__ out,
+                                    const float* __restrict__ gate,
+                                    const float* __restrict__ ssm_norm,
+                                    int n_tokens,
+                                    int n_heads,
+                                    float eps) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const std::size_t ht =
+        static_cast<std::size_t>(blockIdx.x) * 4u + static_cast<std::size_t>(wave);
+    const std::size_t total =
+        static_cast<std::size_t>(n_tokens) * static_cast<std::size_t>(n_heads);
+    if (ht >= total) return;
+
+    const int hi = static_cast<int>(ht % static_cast<std::size_t>(n_heads));
+    const std::size_t base = ht * 64u;
+    const int norm_base = hi * 64;
+
+    const float v0 = out[base + lane] * silu_f(gate[base + lane]);
+    const float v1 = out[base + lane + 32] * silu_f(gate[base + lane + 32]);
+    const float s0 = wave32_sum(v0 * v0);
+    const float s1 = wave32_sum(v1 * v1);
+    const float inv_rms = rsqrtf((s0 + s1) / 64.0f + eps);
+    out[base + lane] = v0 * inv_rms * ssm_norm[norm_base + lane];
+    out[base + lane + 32] = v1 * inv_rms * ssm_norm[norm_base + lane + 32];
+}
+
+// Fused gate + per-head RMSNorm(64) + o_proj suh + Hadamard128 -> FP16.
+// One wave handles one 128-column block (two adjacent 64-column heads); matches gemv_fused.hip
+// kGateRmsNorm64 + strix_trellis input_transform bit-identically.
+template <typename GateT>
+__launch_bounds__(128) __global__
+    void gdp_gate_rmsnorm_64_pretransform_kernel(const float* __restrict__ out,
+                                                 const GateT* __restrict__ gate,
+                                                 const float* __restrict__ ssm_norm,
+                                                 const std::uint16_t* __restrict__ o_proj_suh,
+                                                 _Float16* __restrict__ out_f16,
+                                                 int n_tokens,
+                                                 int dim,
+                                                 float eps) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int groups_per_row = dim >> 7;
+    const std::size_t wg =
+        static_cast<std::size_t>(blockIdx.x) * 4u + static_cast<std::size_t>(wave);
+    const std::size_t total =
+        static_cast<std::size_t>(n_tokens) * static_cast<std::size_t>(groups_per_row);
+    if (wg >= total) return;
+
+    const int row = static_cast<int>(wg / static_cast<std::size_t>(groups_per_row));
+    const int grp = static_cast<int>(wg % static_cast<std::size_t>(groups_per_row));
+    const int col_base = grp * 128;
+    const std::size_t row_off = static_cast<std::size_t>(row) * static_cast<std::size_t>(dim);
+
+    float xin[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col = col_base + lane + 32 * j;
+        const float g = load_gdp_in(gate + row_off + col);
+        xin[j] = out[row_off + col] * silu_f(g);
+    }
+    const float s0 = wave32_sum(xin[0] * xin[0]);
+    const float s1 = wave32_sum(xin[1] * xin[1]);
+    const float s2 = wave32_sum(xin[2] * xin[2]);
+    const float s3 = wave32_sum(xin[3] * xin[3]);
+    const float inv_lo = rsqrtf((s0 + s1) / 64.0f + eps);
+    const float inv_hi = rsqrtf((s2 + s3) / 64.0f + eps);
+
+    float values[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int col = col_base + lane + 32 * j;
+        const float normed = xin[j] * (j < 2 ? inv_lo : inv_hi) * ssm_norm[col];
+        const float scaled = strix_trellis::materialize_fp32(
+            normed * __half2float(__ushort_as_half(o_proj_suh[col])));
+        values[j] = float(_Float16(scaled));
+    }
+    strix_trellis::hadamard128(values);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        out_f16[row_off + col_base + lane + 32 * j] = _Float16(values[j]);
+    }
+}
+
 // ---------------- GDP Output Gate (SiLU) + Per-Head RMSNorm * ssm_norm ----------------
 // Mirrored by the gated-rmsnorm input prologue in kernels/trellis/src/gemv_fused.hip (64-column heads):
 // keep both bit-identical.
@@ -1062,28 +1277,63 @@ __global__ void gdp_gate_rmsnorm_kernel(float* __restrict__ out,
     }
 }
 
-}  // namespace
-
-bool launch_gdp_conv1d_silu(const float* q_in,
-                            const float* k_in,
-                            const float* v_in,
-                            const float* conv_w,
-                            float* conv_state,
-                            float* mixed_out,
-                            int n_tokens,
-                            int q_dim,
-                            int k_dim,
-                            int v_dim,
-                            int conv_k,
-                            bool update_state,
-                            hipStream_t stream,
-                            float* step_conv_out,
-                            float* step_mixed_out) {
+template <typename InT>
+bool launch_gdp_conv1d_silu_impl(const InT* q_in,
+                                 const InT* k_in,
+                                 const InT* v_in,
+                                 const float* conv_w,
+                                 float* conv_state,
+                                 float* mixed_out,
+                                 int n_tokens,
+                                 int q_dim,
+                                 int k_dim,
+                                 int v_dim,
+                                 int conv_k,
+                                 bool update_state,
+                                 hipStream_t stream,
+                                 float* step_conv_out,
+                                 float* step_mixed_out) {
     if (n_tokens <= 0) return true;
     if (conv_k != 4) return false;
     const int channels = q_dim + k_dim + v_dim;
     const int blocks = (channels + 255) / 256;
-    hipLaunchKernelGGL(gdp_conv1d_silu_kernel,
+    if (n_tokens >= kConvPrefillTileT && step_conv_out == nullptr && step_mixed_out == nullptr) {
+        const int blocks_y = (n_tokens + kConvPrefillTileT - 1) / kConvPrefillTileT;
+        hipLaunchKernelGGL((gdp_conv1d_silu_prefill_kernel<InT>),
+                           dim3(blocks, blocks_y),
+                           dim3(256),
+                           0,
+                           stream,
+                           q_in,
+                           k_in,
+                           v_in,
+                           conv_w,
+                           conv_state,
+                           mixed_out,
+                           n_tokens,
+                           q_dim,
+                           k_dim,
+                           v_dim,
+                           conv_k);
+        if (hipGetLastError() != hipSuccess) return false;
+        if (update_state) {
+            hipLaunchKernelGGL((gdp_conv1d_update_state_kernel<InT>),
+                               dim3(blocks),
+                               dim3(256),
+                               0,
+                               stream,
+                               q_in,
+                               k_in,
+                               v_in,
+                               conv_state,
+                               n_tokens,
+                               q_dim,
+                               k_dim,
+                               v_dim);
+        }
+        return hipGetLastError() == hipSuccess;
+    }
+    hipLaunchKernelGGL((gdp_conv1d_silu_kernel<InT>),
                        dim3(blocks),
                        dim3(256),
                        0,
@@ -1103,6 +1353,47 @@ bool launch_gdp_conv1d_silu(const float* q_in,
                        step_conv_out,
                        step_mixed_out);
     return hipGetLastError() == hipSuccess;
+}
+
+}  // namespace
+
+bool launch_gdp_conv1d_silu(const float* q_in,
+                            const float* k_in,
+                            const float* v_in,
+                            const float* conv_w,
+                            float* conv_state,
+                            float* mixed_out,
+                            int n_tokens,
+                            int q_dim,
+                            int k_dim,
+                            int v_dim,
+                            int conv_k,
+                            bool update_state,
+                            hipStream_t stream,
+                            float* step_conv_out,
+                            float* step_mixed_out) {
+    return launch_gdp_conv1d_silu_impl<float>(q_in, k_in, v_in, conv_w, conv_state, mixed_out,
+                                              n_tokens, q_dim, k_dim, v_dim, conv_k, update_state,
+                                              stream, step_conv_out, step_mixed_out);
+}
+
+bool launch_gdp_conv1d_silu_bf16(const std::uint16_t* q_in,
+                                 const std::uint16_t* k_in,
+                                 const std::uint16_t* v_in,
+                                 const float* conv_w,
+                                 float* conv_state,
+                                 float* mixed_out,
+                                 int n_tokens,
+                                 int q_dim,
+                                 int k_dim,
+                                 int v_dim,
+                                 int conv_k,
+                                 bool update_state,
+                                 hipStream_t stream) {
+    return launch_gdp_conv1d_silu_impl<std::uint16_t>(q_in, k_in, v_in, conv_w, conv_state,
+                                                      mixed_out, n_tokens, q_dim, k_dim, v_dim,
+                                                      conv_k, update_state, stream, nullptr,
+                                                      nullptr);
 }
 
 bool launch_gdp_recurrence(const float* mixed_qkv,
@@ -1214,6 +1505,25 @@ bool launch_gdp_gate_rmsnorm(float* out,
                              hipStream_t stream) {
     if (n_tokens <= 0) return true;
     if (v_head_dim > 64) return false;
+    if (v_head_dim == 64) {
+        const std::size_t total =
+            static_cast<std::size_t>(n_tokens) * static_cast<std::size_t>(n_heads);
+        const std::size_t blocks = (total + 3u) / 4u;
+        if (blocks <= 2147483647u) {
+            hipLaunchKernelGGL(gdp_gate_rmsnorm_64_kernel,
+                               dim3(static_cast<unsigned int>(blocks)),
+                               dim3(128),
+                               0,
+                               stream,
+                               out,
+                               gate,
+                               ssm_norm,
+                               n_tokens,
+                               n_heads,
+                               eps);
+            return hipGetLastError() == hipSuccess;
+        }
+    }
     hipLaunchKernelGGL(gdp_gate_rmsnorm_kernel,
                        dim3(n_heads, n_tokens),
                        dim3(64),
@@ -1226,6 +1536,58 @@ bool launch_gdp_gate_rmsnorm(float* out,
                        n_heads,
                        v_head_dim,
                        eps);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool launch_gdp_gate_rmsnorm_pretransform(const float* out,
+                                          const void* gate,
+                                          bool gate_bf16,
+                                          const float* ssm_norm,
+                                          const std::uint16_t* o_proj_suh,
+                                          void* out_f16,
+                                          int n_tokens,
+                                          int n_heads,
+                                          int v_head_dim,
+                                          float eps,
+                                          hipStream_t stream) {
+    if (n_tokens <= 0) return true;
+    if (!out || !gate || !ssm_norm || !o_proj_suh || !out_f16) return false;
+    if (v_head_dim != 64 || n_heads <= 0 || (n_heads & 1) != 0) return false;
+    if ((reinterpret_cast<std::uintptr_t>(out_f16) & 15u) != 0u) return false;
+    const int dim = n_heads * 64;
+    const std::size_t total_groups =
+        static_cast<std::size_t>(n_tokens) * static_cast<std::size_t>(dim >> 7);
+    const std::size_t blocks = (total_groups + 3u) / 4u;
+    if (blocks > 2147483647u) return false;
+    if (gate_bf16) {
+        hipLaunchKernelGGL((gdp_gate_rmsnorm_64_pretransform_kernel<std::uint16_t>),
+                           dim3(static_cast<unsigned int>(blocks)),
+                           dim3(128),
+                           0,
+                           stream,
+                           out,
+                           static_cast<const std::uint16_t*>(gate),
+                           ssm_norm,
+                           o_proj_suh,
+                           static_cast<_Float16*>(out_f16),
+                           n_tokens,
+                           dim,
+                           eps);
+    } else {
+        hipLaunchKernelGGL((gdp_gate_rmsnorm_64_pretransform_kernel<float>),
+                           dim3(static_cast<unsigned int>(blocks)),
+                           dim3(128),
+                           0,
+                           stream,
+                           out,
+                           static_cast<const float*>(gate),
+                           ssm_norm,
+                           o_proj_suh,
+                           static_cast<_Float16*>(out_f16),
+                           n_tokens,
+                           dim,
+                           eps);
+    }
     return hipGetLastError() == hipSuccess;
 }
 

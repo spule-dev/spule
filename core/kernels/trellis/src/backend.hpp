@@ -69,4 +69,19 @@ bool linear_prologue_eligible(const DeviceWeights& weights, int rows);
 hipError_t launch_linear_completed_prologue(const DeviceWeights& weights, const float* input,
     float* output, int rows, void* workspace, uint32_t* counters, hipStream_t stream,
     float alpha, float beta, const FusedInputPrologue& prologue);
+
+// Prefill fused FFN W1 -> clamped_relu_sqr -> W2 input_transform (writes FP16 [rows, w1.output])
+// and pre-transformed WMMA GEMM (skips input_transform).
+bool linear_fused_w1_relu2_eligible(const DeviceWeights& w1, const DeviceWeights& w2, int rows);
+bool linear_pretransformed_no_partial(const DeviceWeights& weights, int rows);
+bool linear_pretransformed_bf16_eligible(const DeviceWeights& weights, int rows);
+hipError_t launch_linear_fused_w1_relu2(const DeviceWeights& w1, const DeviceWeights& w2,
+    const float* input, void* out_w2_transformed_f16, int rows, float clamp_scale,
+    void* workspace, hipStream_t stream);
+hipError_t launch_linear_pretransformed(const DeviceWeights& weights, const void* transformed_f16,
+    float* output, int rows, void* workspace, hipStream_t stream, float alpha, float beta);
+hipError_t launch_linear_pretransformed_bf16(const DeviceWeights& weights, const void* transformed_f16,
+    uint16_t* output_bf16, int rows, hipStream_t stream, float alpha = 1.0f);
+hipError_t launch_input_transform_multi(const float* input, const uint16_t* const* suhs,
+    void* const* outs_f16, int count, int input_size, int rows, hipStream_t stream);
 }

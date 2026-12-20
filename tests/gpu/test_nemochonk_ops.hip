@@ -1913,6 +1913,140 @@ bool test_review_regressions() {
         std::printf("  reg_gdp_p2_p3_fastpath_and_p1_fallback (N=0..4, update=0/1, Vec4=0/1 vs CPU): ok\n");
     }
 
+    // M5.2: BF16 wide-residual HC streams, BF16 GDP conv1d_silu (prefill tiled + tail), and BK=64 f16_linear
+    {
+        auto f32_to_bf16 = [](float f) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, 4);
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            return static_cast<uint16_t>(u >> 16);
+        };
+        auto bf16_to_f32 = [](uint16_t h) -> float {
+            uint32_t u = static_cast<uint32_t>(h) << 16;
+            float f = 0.0f;
+            std::memcpy(&f, &u, 4);
+            return f;
+        };
+
+        // (a) BF16 HC init + read_pair + write_read + write_read_pair vs FP32 reference
+        const int N = 257;
+        const int D = 3072;
+        const float eps = 1e-6f;
+        std::vector<float> h_x(static_cast<size_t>(N) * D), h_upd(static_cast<size_t>(N) * D);
+        std::vector<float> h_rw0(3), h_rw1(3), h_ww(3), h_mix(9), h_n0(D), h_n1(D);
+        for (auto& v : h_x) v = rand_f32(rng, -1.0f, 1.0f);
+        for (auto& v : h_upd) v = rand_f32(rng, -0.5f, 0.5f);
+        for (auto& v : h_rw0) v = rand_f32(rng, 0.1f, 0.8f);
+        for (auto& v : h_rw1) v = rand_f32(rng, 0.1f, 0.8f);
+        for (auto& v : h_ww) v = rand_f32(rng, 0.1f, 0.8f);
+        for (auto& v : h_mix) v = rand_f32(rng, -0.3f, 0.6f);
+        for (auto& v : h_n0) v = rand_f32(rng, 0.5f, 1.5f);
+        for (auto& v : h_n1) v = rand_f32(rng, 0.5f, 1.5f);
+
+        DevBuf<float> d_x, d_upd, d_s32, d_rw0, d_rw1, d_ww, d_mix, d_n0, d_n1;
+        DevBuf<float> d_o0_ref, d_o1_ref, d_o0_got, d_o1_got;
+        DevBuf<uint16_t> d_s16;
+        CHECK(d_x.upload(h_x) && d_upd.upload(h_upd) && d_s32.alloc(static_cast<size_t>(N) * 3u * D) &&
+              d_s16.alloc(static_cast<size_t>(N) * 3u * D) && d_rw0.upload(h_rw0) && d_rw1.upload(h_rw1) &&
+              d_ww.upload(h_ww) && d_mix.upload(h_mix) && d_n0.upload(h_n0) && d_n1.upload(h_n1) &&
+              d_o0_ref.alloc(h_x.size()) && d_o1_ref.alloc(h_x.size()) &&
+              d_o0_got.alloc(h_x.size()) && d_o1_got.alloc(h_x.size()));
+        CHECK(launch_hc_init_streams(d_x.ptr, d_s32.ptr, N, D, nullptr) &&
+              launch_hc_init_streams_bf16(d_x.ptr, d_s16.ptr, N, D, nullptr) &&
+              launch_hc_read_rmsnorm_pair(d_s32.ptr, d_rw0.ptr, d_n0.ptr, d_o0_ref.ptr,
+                                          d_rw1.ptr, d_n1.ptr, d_o1_ref.ptr, N, D, eps, nullptr) &&
+              launch_hc_read_rmsnorm_pair_bf16(d_s16.ptr, d_rw0.ptr, d_n0.ptr, d_o0_got.ptr,
+                                               d_rw1.ptr, d_n1.ptr, d_o1_got.ptr, N, D, eps, nullptr) &&
+              launch_hc_write_read_rmsnorm(d_s32.ptr, d_mix.ptr, d_ww.ptr, d_upd.ptr,
+                                           d_rw0.ptr, d_n0.ptr, d_o0_ref.ptr, N, D, eps, nullptr) &&
+              launch_hc_write_read_rmsnorm_bf16(d_s16.ptr, d_mix.ptr, d_ww.ptr, d_upd.ptr,
+                                                d_rw0.ptr, d_n0.ptr, d_o0_got.ptr, N, D, eps, nullptr) &&
+              launch_hc_write_read_rmsnorm_pair(d_s32.ptr, d_mix.ptr, d_ww.ptr, d_upd.ptr,
+                                                d_rw0.ptr, d_n0.ptr, d_o0_ref.ptr,
+                                                d_rw1.ptr, d_n1.ptr, d_o1_ref.ptr, N, D, eps, nullptr) &&
+              launch_hc_write_read_rmsnorm_pair_bf16(d_s16.ptr, d_mix.ptr, d_ww.ptr, d_upd.ptr,
+                                                     d_rw0.ptr, d_n0.ptr, d_o0_got.ptr,
+                                                     d_rw1.ptr, d_n1.ptr, d_o1_got.ptr, N, D, eps, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        std::vector<float> r0, r1, g0, g1;
+        CHECK(d_o0_ref.download(r0) && d_o1_ref.download(r1) &&
+              d_o0_got.download(g0) && d_o1_got.download(g1));
+        const Metrics m0 = compare_vec(g0, r0);
+        const Metrics m1 = compare_vec(g1, r1);
+        CHECK(m0.finite && m0.cos > 0.9999 && m1.finite && m1.cos > 0.9999);
+        std::printf("  m52_hc_bf16_streams (N=257, D=3072): cos0=%.8f cos1=%.8f\n", m0.cos, m1.cos);
+
+        // (b) BF16 GDP conv1d_silu (both prefill tiled N=128 and tail N=12) bit-identical to FP32 on BF16 values
+        for (int nt : {128, 12}) {
+            const int qd = 256, kd = 768, vd = 384;
+            const int ch = qd + kd + vd;
+            std::vector<uint16_t> q16(static_cast<size_t>(nt) * qd), k16(static_cast<size_t>(nt) * kd),
+                v16(static_cast<size_t>(nt) * vd);
+            std::vector<float> q32(q16.size()), k32(k16.size()), v32(v16.size());
+            std::vector<float> cw(static_cast<size_t>(ch) * 4u), st0(static_cast<size_t>(ch) * 3u);
+            for (size_t i = 0; i < q16.size(); ++i) { q16[i] = f32_to_bf16(rand_f32(rng, -1.f, 1.f)); q32[i] = bf16_to_f32(q16[i]); }
+            for (size_t i = 0; i < k16.size(); ++i) { k16[i] = f32_to_bf16(rand_f32(rng, -1.f, 1.f)); k32[i] = bf16_to_f32(k16[i]); }
+            for (size_t i = 0; i < v16.size(); ++i) { v16[i] = f32_to_bf16(rand_f32(rng, -1.f, 1.f)); v32[i] = bf16_to_f32(v16[i]); }
+            for (auto& v : cw) v = rand_f32(rng, -0.5f, 0.5f);
+            for (auto& v : st0) v = rand_f32(rng, -1.f, 1.f);
+            DevBuf<uint16_t> dq16, dk16, dv16;
+            DevBuf<float> dq32, dk32, dv32, dcw, dst_ref, dst_got, dm_ref, dm_got;
+            CHECK(dq16.upload(q16) && dk16.upload(k16) && dv16.upload(v16) &&
+                  dq32.upload(q32) && dk32.upload(k32) && dv32.upload(v32) &&
+                  dcw.upload(cw) && dst_ref.upload(st0) && dst_got.upload(st0) &&
+                  dm_ref.alloc(static_cast<size_t>(nt) * ch) && dm_got.alloc(static_cast<size_t>(nt) * ch));
+            CHECK(launch_gdp_conv1d_silu(dq32.ptr, dk32.ptr, dv32.ptr, dcw.ptr, dst_ref.ptr, dm_ref.ptr,
+                                         nt, qd, kd, vd, 4, true, nullptr) &&
+                  launch_gdp_conv1d_silu_bf16(dq16.ptr, dk16.ptr, dv16.ptr, dcw.ptr, dst_got.ptr, dm_got.ptr,
+                                              nt, qd, kd, vd, 4, true, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> mr, mg, sr, sg;
+            CHECK(dm_ref.download(mr) && dm_got.download(mg) && dst_ref.download(sr) && dst_got.download(sg));
+            CHECK(compare_vec(mg, mr).max_abs == 0.0 && compare_vec(sg, sr).max_abs == 0.0);
+        }
+        std::printf("  m52_gdp_conv1d_silu_bf16 (N=128 tiled, N=12 tail): exact\n");
+
+        // (c) Pipelined BK=64 f16_linear and f16_linear_dual at N=257
+        {
+            const int M = 257, K = 3072, N1 = 512, N2a = 24, N2b = 72;
+            std::vector<float> h_a(static_cast<size_t>(M) * K);
+            std::vector<uint16_t> h_w1(static_cast<size_t>(N1) * K), h_w2(static_cast<size_t>(N2a + N2b) * K);
+            for (auto& v : h_a) v = rand_f32(rng, -0.5f, 0.5f);
+            for (auto& v : h_w1) v = f32_to_f16_bits(rand_f32(rng, -0.2f, 0.2f));
+            for (auto& v : h_w2) v = f32_to_f16_bits(rand_f32(rng, -0.2f, 0.2f));
+            DevBuf<float> da, do1, do2a, do2b;
+            DevBuf<uint16_t> dw1, dw2;
+            CHECK(da.upload(h_a) && dw1.upload(h_w1) && dw2.upload(h_w2) &&
+                  do1.alloc(static_cast<size_t>(M) * N1) &&
+                  do2a.alloc(static_cast<size_t>(M) * N2a) &&
+                  do2b.alloc(static_cast<size_t>(M) * N2b));
+            CHECK(launch_f16_linear(dw1.ptr, da.ptr, do1.ptr, M, K, N1, false, nullptr) &&
+                  launch_f16_linear_dual(dw2.ptr, da.ptr, do2a.ptr, do2b.ptr, M, K, N2a, N2b, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> g1, g2a, g2b;
+            CHECK(do1.download(g1) && do2a.download(g2a) && do2b.download(g2b));
+            // Spot-check first and last rows against CPU FP32 dot
+            for (int row : {0, 127, 256}) {
+                for (int c = 0; c < N1; c += 31) {
+                    double s = 0.0;
+                    for (int k = 0; k < K; ++k) s += static_cast<double>(h_a[row * K + k]) * f16_bits_to_f32(h_w1[c * K + k]);
+                    CHECK(std::abs(g1[row * N1 + c] - s) < 2e-2);
+                }
+                for (int c = 0; c < N2a; ++c) {
+                    double s = 0.0;
+                    for (int k = 0; k < K; ++k) s += static_cast<double>(h_a[row * K + k]) * f16_bits_to_f32(h_w2[c * K + k]);
+                    CHECK(std::abs(g2a[row * N2a + c] - s) < 2e-2);
+                }
+                for (int c = 0; c < N2b; ++c) {
+                    double s = 0.0;
+                    for (int k = 0; k < K; ++k) s += static_cast<double>(h_a[row * K + k]) * f16_bits_to_f32(h_w2[(N2a + c) * K + k]);
+                    CHECK(std::abs(g2b[row * N2b + c] - s) < 2e-2);
+                }
+            }
+            std::printf("  m52_f16_linear_bk64_wmma (N=257, K=3072, single+dual): ok\n");
+        }
+    }
+
     return true;
 }
 

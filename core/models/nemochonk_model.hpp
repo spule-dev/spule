@@ -332,6 +332,28 @@ private:
                        std::string& err,
                        bool allow_aux = true);
 
+    bool run_fused_ffn_pair(strix_weights w1,
+                            strix_weights w2,
+                            const float* d_in,
+                            float* d_out,
+                            int n_tokens,
+                            int in_dim,
+                            int mid_dim,
+                            int out_dim,
+                            float clamp_scale,
+                            float beta,
+                            std::string& err);
+
+    bool run_dense_exl3_batch(const strix_weights* ws,
+                              float* const* outs,
+                              const int* out_dims,
+                              int count,
+                              const float* d_in,
+                              int n_tokens,
+                              int in_dim,
+                              std::string& err,
+                              bool* out_is_bf16 = nullptr);
+
     bool launch_moe_routed_branch(const MoeLayerWeights& w,
                                   const float* d_shortcut_in,
                                   int n_tokens,
