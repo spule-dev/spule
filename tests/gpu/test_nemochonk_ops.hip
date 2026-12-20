@@ -162,6 +162,12 @@ bool test_f16_linear() {
         {3072, 512, 2, false},
         {3072, 512, 3, false},
         {3072, 512, 4, false},
+        {384, 512, 2, false},  // 2x chunked LDS partial second-chunk guard (v0=true, v1=false)
+        {384, 512, 4, false},
+        {768, 512, 3, false},  // 2x chunked LDS multi-iter tail (base8=64 -> v0=true, v1=false)
+        {768, 512, 4, false},
+        {520, 512, 4, false},  // 2x chunked LDS 1-tile tail across chunk boundary
+        {192, 512, 4, true},   // 2x chunked LDS partial v0 on iter 0 + add_to_y=true
         {272, 165, 6, false},  // LDS vec tail: in_dim%256!=0, out_dim%4!=0, blocks_y>1
         {3072, 512, 16, false},
         {3072, 512, 64, false},
@@ -1748,6 +1754,96 @@ bool test_review_regressions() {
             }
         }
         std::printf("  reg_gdp_snapshot_first_only_replay (conv step_mixed_out + N=1,2,4 bit-exact): ok\n");
+    }
+
+    // (13) M4.0.7: GDP P=2 fused fastpath vs CPU ref (N=1,2,4, update_state=true/false, N=0) & P=1 fallback
+    {
+        const int H = 4, D = 128, V = 64;
+        const float decay_min = -4.0f;
+        for (int P : {1, 2}) {
+            const int q_dim = H * D, k_dim = H * P * D, v_dim = H * P * V;
+            const int C = q_dim + k_dim + v_dim;
+            std::vector<float> ssm_a(H), dt_bias(H), init_ssm(static_cast<size_t>(H) * D * V);
+            for (int hi = 0; hi < H; ++hi) {
+                ssm_a[hi] = -std::exp(rand_f32(rng, -2.0f, 0.2f));
+                dt_bias[hi] = rand_f32(rng, -1.0f, 0.5f);
+            }
+            for (auto& x : init_ssm) x = rand_f32(rng, -0.2f, 0.2f);
+            DevBuf<float> d_sa, d_dt;
+            CHECK(d_sa.upload(ssm_a) && d_dt.upload(dt_bias));
+
+            for (int N : {1, 2, 3, 4}) {
+                std::vector<float> mixed(static_cast<size_t>(N) * C);
+                std::vector<float> alpha(static_cast<size_t>(N) * H);
+                std::vector<float> beta(static_cast<size_t>(N) * H * P);
+                for (auto& x : mixed) x = rand_f32(rng, -0.8f, 0.8f);
+                for (auto& x : alpha) x = rand_f32(rng, -1.2f, 1.2f);
+                for (auto& x : beta) x = rand_f32(rng, -1.2f, 1.2f);
+
+                auto ref_ssm = init_ssm;
+                std::vector<float> ref_out;
+                cpu_gdp_recurrence_hpd(mixed, alpha, beta, ssm_a, dt_bias, ref_ssm, ref_out,
+                                       N, H, D, V, P, decay_min);
+
+                std::vector<float> nan_out(static_cast<size_t>(N) * H * V,
+                                           std::numeric_limits<float>::quiet_NaN());
+                DevBuf<float> d_mix, d_a, d_b, d_ssm, d_out;
+                CHECK(d_mix.upload(mixed) && d_a.upload(alpha) && d_b.upload(beta) &&
+                      d_ssm.upload(init_ssm) && d_out.upload(nan_out));
+                // First test update_state=false: output matches ref, ssm_state untouched
+                CHECK(launch_gdp_recurrence(d_mix.ptr, d_a.ptr, d_b.ptr, d_sa.ptr, d_dt.ptr,
+                                            d_ssm.ptr, d_out.ptr, N, H, D, V, P, decay_min,
+                                            false, nullptr));
+                HIP_OK(hipDeviceSynchronize());
+                std::vector<float> got_out, got_ssm;
+                CHECK(d_out.download(got_out) && d_ssm.download(got_ssm));
+                const Metrics mo0 = compare_vec(got_out, ref_out);
+                CHECK(mo0.finite && mo0.max_abs < 1e-5 && mo0.cos > 0.999999);
+                CHECK(got_ssm == init_ssm);
+
+                // Clear d_out before update_state=true so output verification is isolated
+                CHECK(d_out.upload(nan_out));
+                CHECK(launch_gdp_recurrence(d_mix.ptr, d_a.ptr, d_b.ptr, d_sa.ptr, d_dt.ptr,
+                                            d_ssm.ptr, d_out.ptr, N, H, D, V, P, decay_min,
+                                            true, nullptr));
+                HIP_OK(hipDeviceSynchronize());
+                CHECK(d_out.download(got_out) && d_ssm.download(got_ssm));
+                const Metrics mo1 = compare_vec(got_out, ref_out);
+                const Metrics ms1 = compare_vec(got_ssm, ref_ssm);
+                CHECK(mo1.finite && mo1.max_abs < 1e-5 && mo1.cos > 0.999999);
+                CHECK(ms1.finite && ms1.max_abs < 1e-5);
+
+                // Exercise Vec4=false scalar state load/store path via +1-float unaligned ssm_state
+                if (P == 2 && N == 3) {
+                    std::vector<float> pad_ssm(init_ssm.size() + 1, 0.0f);
+                    std::copy(init_ssm.begin(), init_ssm.end(), pad_ssm.begin() + 1);
+                    DevBuf<float> d_ssm_unaligned;
+                    CHECK(d_ssm_unaligned.upload(pad_ssm) && d_out.upload(nan_out));
+                    CHECK(launch_gdp_recurrence(d_mix.ptr, d_a.ptr, d_b.ptr, d_sa.ptr, d_dt.ptr,
+                                                d_ssm_unaligned.ptr + 1, d_out.ptr, N, H, D, V, P,
+                                                decay_min, true, nullptr));
+                    HIP_OK(hipDeviceSynchronize());
+                    std::vector<float> got_pad;
+                    CHECK(d_out.download(got_out) && d_ssm_unaligned.download(got_pad));
+                    std::vector<float> got_ssm_u(got_pad.begin() + 1, got_pad.end());
+                    const Metrics mou = compare_vec(got_out, ref_out);
+                    const Metrics msu = compare_vec(got_ssm_u, ref_ssm);
+                    CHECK(mou.finite && mou.max_abs < 1e-5 && mou.cos > 0.999999);
+                    CHECK(msu.finite && msu.max_abs < 1e-5);
+                }
+            }
+            // Zero-token guard must succeed without touching state
+            DevBuf<float> d_ssm0;
+            CHECK(d_ssm0.upload(init_ssm));
+            CHECK(launch_gdp_recurrence(d_ssm0.ptr, d_sa.ptr, d_dt.ptr, d_sa.ptr, d_dt.ptr,
+                                        d_ssm0.ptr, d_ssm0.ptr, 0, H, D, V, P, decay_min,
+                                        true, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> got_ssm0;
+            CHECK(d_ssm0.download(got_ssm0));
+            CHECK(got_ssm0 == init_ssm);
+        }
+        std::printf("  reg_gdp_p2_fastpath_and_p1_fallback (N=0..4, update=0/1, Vec4=0/1 vs CPU): ok\n");
     }
 
     return true;

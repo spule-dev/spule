@@ -42,10 +42,10 @@ __device__ __forceinline__ float block_sum_256(float v, float* s_wave) {
     return s_wave[0];
 }
 
-// ---------------- Pure-HIP FP16 Linear (Wave32 Coalesced + LDS-Staged) ----------------
-// Multi-row path stages chunks of 256 activations into bank-conflict-free LDS
-// float2[TileT][4][32] shared across all 4 waves, eliminating 4x redundant global
-// activation traffic while preserving exact FP32 fmaf accumulation.
+// ---------------- Pure-HIP FP16 Linear (Wave32 Coalesced + 2x Chunked LDS) ----------------
+// Multi-row path stages 512-float chunks (2x32 uint4 weight tiles) into bank-conflict-free LDS
+// shared across all 4 waves while overlapping both uint4 weight loads ahead of __syncthreads(),
+// halving barriers (24 -> 11 for in_dim=3072) and hiding DRAM latency behind LDS staging.
 template <int TileT, int WavesPerBlock>
 __launch_bounds__(WavesPerBlock * 32, 4) __global__
     void f16_linear_vec_kernel(const uint16_t* __restrict__ w_f16,
@@ -105,63 +105,84 @@ __launch_bounds__(WavesPerBlock * 32, 4) __global__
             acc[0] = a;
         }
     } else {
-        // Bank-conflict-free LDS staging: s_x[u][pair0..3][lane] holds the 8 floats
-        // corresponding to w8[base8 + lane]. All 4 waves cooperatively load each
-        // 256-dim chunk once.
-        __shared__ float2 s_x[TileT][4][32];
-        for (int base8 = 0; base8 < in8; base8 += 32) {
-            const int i8 = base8 + lane;
-            const bool valid_k = (i8 < in8);
-            // Cooperative load: wave maps to token u (TileT <= WavesPerBlock == 4).
+        // 2x chunked bank-conflict-free LDS staging (8 KiB at TileT=4 -> full occupancy).
+        __shared__ float2 s_x[2][TileT][4][32];
+        for (int base8 = 0; base8 < in8; base8 += 64) {
+            const int i8_0 = base8 + lane;
+            const int i8_1 = base8 + 32 + lane;
+            const bool v0 = (i8_0 < in8);
+            const bool v1 = (i8_1 < in8);
+
+            // Issue both uint4 weight fetches BEFORE staging & barrier to hide DRAM latency.
+            uint4 wv0 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 wv1 = make_uint4(0u, 0u, 0u, 0u);
+            if (active_row) {
+                if (v0) wv0 = w8[i8_0];
+                if (v1) wv1 = w8[i8_1];
+            }
+
             if (wave < TileT) {
                 const int t = t0 + wave;
-                if (t < n_tokens && valid_k) {
+                if (t < n_tokens) {
                     const auto* x4 = reinterpret_cast<const float4*>(
                         x + static_cast<std::size_t>(t) * in_dim);
-                    const float4 xa = x4[i8 * 2 + 0];
-                    const float4 xb = x4[i8 * 2 + 1];
-                    s_x[wave][0][lane] = make_float2(xa.x, xa.y);
-                    s_x[wave][1][lane] = make_float2(xa.z, xa.w);
-                    s_x[wave][2][lane] = make_float2(xb.x, xb.y);
-                    s_x[wave][3][lane] = make_float2(xb.z, xb.w);
-                }
-            }
-            // Overlap weight load with barrier? Issue after sync to keep registers minimal.
-            __syncthreads();
-
-            if (active_row && valid_k) {
-                const uint4 wv = w8[i8];
-                __half2 wh0, wh1, wh2, wh3;
-                std::memcpy(&wh0, &wv.x, 4);
-                std::memcpy(&wh1, &wv.y, 4);
-                std::memcpy(&wh2, &wv.z, 4);
-                std::memcpy(&wh3, &wv.w, 4);
-                const float2 wf0 = __half22float2(wh0);
-                const float2 wf1 = __half22float2(wh1);
-                const float2 wf2 = __half22float2(wh2);
-                const float2 wf3 = __half22float2(wh3);
-
-#pragma unroll
-                for (int u = 0; u < TileT; ++u) {
-                    if (t0 + u < n_tokens) {
-                        const float2 x0 = s_x[u][0][lane];
-                        const float2 x1 = s_x[u][1][lane];
-                        const float2 x2 = s_x[u][2][lane];
-                        const float2 x3 = s_x[u][3][lane];
-                        float a = acc[u];
-                        a = fmaf(wf0.x, x0.x, a);
-                        a = fmaf(wf0.y, x0.y, a);
-                        a = fmaf(wf1.x, x1.x, a);
-                        a = fmaf(wf1.y, x1.y, a);
-                        a = fmaf(wf2.x, x2.x, a);
-                        a = fmaf(wf2.y, x2.y, a);
-                        a = fmaf(wf3.x, x3.x, a);
-                        a = fmaf(wf3.y, x3.y, a);
-                        acc[u] = a;
+                    if (v0) {
+                        const float4 xa = x4[i8_0 * 2 + 0];
+                        const float4 xb = x4[i8_0 * 2 + 1];
+                        s_x[0][wave][0][lane] = make_float2(xa.x, xa.y);
+                        s_x[0][wave][1][lane] = make_float2(xa.z, xa.w);
+                        s_x[0][wave][2][lane] = make_float2(xb.x, xb.y);
+                        s_x[0][wave][3][lane] = make_float2(xb.z, xb.w);
+                    }
+                    if (v1) {
+                        const float4 xa = x4[i8_1 * 2 + 0];
+                        const float4 xb = x4[i8_1 * 2 + 1];
+                        s_x[1][wave][0][lane] = make_float2(xa.x, xa.y);
+                        s_x[1][wave][1][lane] = make_float2(xa.z, xa.w);
+                        s_x[1][wave][2][lane] = make_float2(xb.x, xb.y);
+                        s_x[1][wave][3][lane] = make_float2(xb.z, xb.w);
                     }
                 }
             }
             __syncthreads();
+
+            if (active_row) {
+                auto accum_chunk = [&](int ci, const uint4& wv) {
+                    __half2 wh0, wh1, wh2, wh3;
+                    std::memcpy(&wh0, &wv.x, 4);
+                    std::memcpy(&wh1, &wv.y, 4);
+                    std::memcpy(&wh2, &wv.z, 4);
+                    std::memcpy(&wh3, &wv.w, 4);
+                    const float2 wf0 = __half22float2(wh0);
+                    const float2 wf1 = __half22float2(wh1);
+                    const float2 wf2 = __half22float2(wh2);
+                    const float2 wf3 = __half22float2(wh3);
+#pragma unroll
+                    for (int u = 0; u < TileT; ++u) {
+                        if (t0 + u < n_tokens) {
+                            const float2 x0 = s_x[ci][u][0][lane];
+                            const float2 x1 = s_x[ci][u][1][lane];
+                            const float2 x2 = s_x[ci][u][2][lane];
+                            const float2 x3 = s_x[ci][u][3][lane];
+                            float a = acc[u];
+                            a = fmaf(wf0.x, x0.x, a);
+                            a = fmaf(wf0.y, x0.y, a);
+                            a = fmaf(wf1.x, x1.x, a);
+                            a = fmaf(wf1.y, x1.y, a);
+                            a = fmaf(wf2.x, x2.x, a);
+                            a = fmaf(wf2.y, x2.y, a);
+                            a = fmaf(wf3.x, x3.x, a);
+                            a = fmaf(wf3.y, x3.y, a);
+                            acc[u] = a;
+                        }
+                    }
+                };
+                if (v0) accum_chunk(0, wv0);
+                if (v1) accum_chunk(1, wv1);
+            }
+            if (base8 + 64 < in8) {
+                __syncthreads();
+            }
         }
     }
 

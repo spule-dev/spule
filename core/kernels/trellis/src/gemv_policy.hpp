@@ -50,9 +50,16 @@ inline int measured_vector_splits(int input,int output,int bits,int codebook,int
     }
     if (output >= 65536) return 1;
     if (output <= 512) return 32;
-    if (output <= 1024) return 16;
+    if (output <= 1024) {
+        // Avoid 2:1 K-split load imbalance on input=3072 (24 H-chunks / 16 splits) -> 12 splits (2 H-chunks each).
+        const int h = input / 128;
+        if (codebook == 2 && h >= 12 && (h % 16) != 0 && (h % 12) == 0) return 12;
+        return 16;
+    }
     if (output <= 2048) return 8;
     if (output <= 4096 && input >= 8192) return 8;
+    // Avoid 2:1 K-split load imbalance on input=768 (6 H-chunks / 4 splits) -> 6 splits (1 H-chunk each).
+    if (codebook == 2 && output <= 4096 && input == 768) return 6;
     return 4;
 }
 } // namespace strix_trellis

@@ -1576,6 +1576,23 @@ int main() {
     all_ok &= run_prologue_case(ctx, 4096, 512, 2, 3, 1, 1.5f, 0.75f, 0.25f);
     all_ok &= run_prologue_case(ctx, 4096, 1024, 4, 2, 2, 0.0f, 0.5f, 0.25f);
     all_ok &= run_group_prologue_rejects(ctx);
+    // M4.0.7 regression: balanced K-split policy (splits=12 for 3072/1536->768, splits=6 for 768->3072),
+    // flattened multi-row prologue with overlapped first-tile prefetch, uneven partitions (H%4!=0),
+    // non-pow2 splits with Pro>0 + graph replay, and rows=8 on splits=6
+    all_ok &= run_case(ctx, 768, 3072, 8, 1, false);
+    all_ok &= run_case(ctx, 768, 3072, 8, 4, false);
+    all_ok &= run_case(ctx, 768, 3072, 8, 8, false);
+    all_ok &= run_case(ctx, 1536, 768, 6, 4, false);
+    all_ok &= run_plan_case(ctx, 768, 3072, 8, 1, false, 1.0f, 0.0f, true);
+    all_ok &= run_plan_case(ctx, 768, 3072, 8, 2, false, 1.0f, 0.0f, true);
+    all_ok &= run_plan_case(ctx, 768, 3072, 8, 3, false, 1.0f, 0.0f, true);
+    all_ok &= run_plan_case(ctx, 768, 3072, 8, 4, false, 1.0f, 0.0f, true);
+    all_ok &= run_plan_case(ctx, 3072, 768, 8, 1, false, 1.0f, 0.0f, true);
+    all_ok &= run_plan_case(ctx, 3072, 768, 8, 4, false, 1.0f, 0.0f, true);
+    all_ok &= run_prologue_case(ctx, 768, 3072, 8, 4, 1, 3.0f, 1.0f, 0.0f, true);
+    all_ok &= run_prologue_case(ctx, 3072, 768, 8, 4, 2, 0.0f, 1.0f, 0.0f, true);
+    all_ok &= run_group_case(ctx, 1152, {384, 512}, 4, 4);
+    all_ok &= run_group_case(ctx, 1408, {384, 512}, 3, 3);
 
     (void)strix_context_destroy(ctx);
     std::printf("test_trellis_parity: %s\n", all_ok ? "PASS" : "FAIL");

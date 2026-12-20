@@ -852,6 +852,16 @@ int main(int argc, char** argv) {
         "synth_moe_b1_gridstride_t4", 256, 512, 64, std::vector<int>(64, 4), 10, 4, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
         "synth_moe_b1_w2nosplit_r4_t3", 256, 256, 8, std::vector<int>(8, 4), 4, 3, 16.0f, 3.16f, stream);
+    // M4.0.7 regression tests: multi-chunk s_act (>48 w1 tiles and >64 w2 split tiles) across
+    // T=1, T=4 (count=1,2,4, shared_suh, grid-stride n_tasks>24), and T=6 (MaxRows=8, >24 w1 tiles)
+    all_ok &= test_synth_moe(
+        "synth_moe_multichunk_w1_w2_t1", 1024, 4608, 2, std::vector<int>(2, 4), 2, 1, 16.0f, 3.16f, stream, true);
+    all_ok &= test_synth_moe(
+        "synth_moe_multichunk_w1_w2_t4", 1024, 4608, 2, std::vector<int>(2, 4), 2, 4, 16.0f, 3.16f, stream);
+    all_ok &= test_synth_moe(
+        "synth_moe_multichunk_gridstride_t4", 1024, 4608, 32, std::vector<int>(32, 4), 8, 4, 16.0f, 3.16f, stream, true);
+    all_ok &= test_synth_moe(
+        "synth_moe_multichunk_r8_t6", 512, 256, 4, std::vector<int>(4, 4), 2, 6, 16.0f, 3.16f, stream);
 
     if (!real_model_dir.empty()) {
         all_ok &= test_real_model(real_model_dir, stream);

@@ -1,6 +1,6 @@
 // Literal independent prototype b79f058; see reports/runtime-v15-candidate.md.
 // Modified by spule-dev (2026): added 2-phase SaddrLane prefetch, K=2..8, Rows=1..4 multi-row support,
-// and the grouped multi-matrix launch (both_group).
+// flattened multi-row prologue with overlapped first-tile prefetch, and grouped launch (both_group).
 #include "gemv_fused_both.hpp"
 #include "fused_both_policy.hpp"
 #include "packed_decoder.hpp"
@@ -26,10 +26,26 @@ __device__ __forceinline__ void both_body(const uint32_t* __restrict__ packed,
     const int H=input/128, stride=((H+3)/4)*128;
     const int Hbegin=H*g/4, Hend=H*(g+1)/4;
     const int kbegin=8*Hbegin, kend=8*Hend;
-    #pragma unroll
-    for(int r=0;r<Rows;++r) {
-        const float* xrow=original+size_t(r)*size_t(input);
-        for(int h=Hbegin+nw;h<Hend;h+=8) {
+    const size_t n_tiles=size_t(output/16);
+    const size_t tile_stride=n_tiles*(Bits*8);
+    const uint32_t* row=packed+(size_t(kbegin)*n_tiles+tile)*Bits*8;
+    using Reader=packed_decode::SaddrLane<Bits>;
+    typename Reader::Raw next{};
+    // Overlap the first weight-tile DRAM fetch with the H128 input prologue + B1 barrier.
+    if(kbegin<kend) next=Reader::issue(row);
+    const int num_h=Hend-Hbegin;
+    if(num_h>0) {
+        const int total_rh=Rows*num_h;
+        for(int rh=nw;rh<total_rh;rh+=8) {
+            int r=0,lh=rh;
+            if constexpr(Rows>1) {
+                #pragma unroll
+                for(int k=1;k<Rows;++k) {
+                    if(lh>=num_h) { lh-=num_h; ++r; }
+                }
+            }
+            const int h=Hbegin+lh;
+            const float* xrow=original+size_t(r)*size_t(input);
             float v[4];
             #pragma unroll
             for(int j=0;j<4;++j) {
@@ -52,11 +68,6 @@ __device__ __forceinline__ void both_body(const uint32_t* __restrict__ packed,
     __syncthreads(); // B1: all groups, including empty partitions.
     float acc[Rows][2]={};
     if(kbegin<kend) {
-        const size_t n_tiles=size_t(output/16);
-        const size_t tile_stride=n_tiles*(Bits*8);
-        const uint32_t* row=packed+(size_t(kbegin)*n_tiles+tile)*Bits*8;
-        using Reader=packed_decode::SaddrLane<Bits>;
-        auto next=Reader::issue(row);
         for(int k=kbegin;k<kend;++k,row+=tile_stride) {
             const Reader reader(next);
             if(k+1<kend) next=Reader::issue(row+tile_stride);

@@ -1,10 +1,12 @@
 // Independent optional original-F32 input fusion; no backend policy changes.
 // Modified by spule-dev (2026): added SaddrLane 2-phase prefetch, scalarized tile_n, Rows=1..4 support,
-// parallel multi-row completion epilogue, and relu^2 / gated-rmsnorm input prologues.
+// parallel multi-row completion epilogue, flattened multi-row prologue with overlapped first-tile prefetch,
+// and relu^2 / gated-rmsnorm input prologues.
 #include "gemv_fused.hpp"
 #include "hadamard.hpp"
 #include "packed_decoder.hpp"
 #include "trellis_optimized.hpp"
+#include <type_traits>
 namespace strix_trellis {
 using FusedPair = _Float16 __attribute__((ext_vector_type(2)));
 // Optional completion (R1..R4, Complete=true): the last of the 2*splits CTAs that write one 128-column group folds
@@ -41,11 +43,38 @@ __global__ void fused_input_kernel(const uint32_t* __restrict__ packed,
     const int beginH=(input/128)*blockIdx.y/splits;
     const int endH=(input/128)*(blockIdx.y+1)/splits;
     const size_t h_stride=size_t((input/128+splits-1)/splits)*128u;
-    #pragma unroll
-    for(int r=0;r<Rows;++r) {
-        const float* xrow=original+size_t(r)*size_t(input);
-        _Float16* crow=cache+size_t(r)*h_stride;
-        for(int h=beginH+wave;h<endH;h+=4) {
+    const int begin=beginH*8,end=endH*8;
+    int tile_n;
+    if constexpr (Mul1 && Bits >= 2) {
+        tile_n = __builtin_amdgcn_readfirstlane(int(blockIdx.x) * 4 + wave);
+    } else {
+        tile_n = blockIdx.x * 4 + wave;
+    }
+    struct EmptyPrefetch {};
+    using PrefetchRaw = std::conditional_t<(Mul1 && Bits >= 2),
+        typename packed_decode::SaddrLane<Bits>::Raw, EmptyPrefetch>;
+    [[maybe_unused]] const size_t n_tiles = size_t(output / 16);
+    [[maybe_unused]] const size_t tile_stride = n_tiles * (Bits * 8);
+    [[maybe_unused]] const uint32_t* row = packed + (size_t(begin) * n_tiles + tile_n) * (Bits * 8);
+    [[maybe_unused]] PrefetchRaw next{};
+    // Overlap the first weight-tile DRAM fetch with the input prologue + __syncthreads().
+    if constexpr (Mul1 && Bits >= 2) {
+        if (begin < end) next = packed_decode::SaddrLane<Bits>::issue(row);
+    }
+    const int num_h=endH-beginH;
+    if(num_h>0) {
+        const int total_rh=Rows*num_h;
+        for(int rh=wave;rh<total_rh;rh+=4) {
+            int r=0,lh=rh;
+            if constexpr(Rows>1) {
+                #pragma unroll
+                for(int k=1;k<Rows;++k) {
+                    if(lh>=num_h) { lh-=num_h; ++r; }
+                }
+            }
+            const int h=beginH+lh;
+            const float* xrow=original+size_t(r)*size_t(input);
+            _Float16* crow=cache+size_t(r)*h_stride;
             float values[4];
             if constexpr(Pro==0) {
                 #pragma unroll
@@ -97,21 +126,10 @@ __global__ void fused_input_kernel(const uint32_t* __restrict__ packed,
         }
     }
     __syncthreads(); // All four waves, including empty H chunks.
-    int tile_n;
-    if constexpr (Mul1 && Bits >= 2) {
-        tile_n = __builtin_amdgcn_readfirstlane(int(blockIdx.x) * 4 + wave);
-    } else {
-        tile_n = blockIdx.x * 4 + wave;
-    }
-    const int begin = beginH * 8, end = endH * 8;
     float sums[Rows][2] = {};
     if constexpr (Mul1 && Bits >= 2) {
         if (begin < end) {
-            const size_t n_tiles = size_t(output / 16);
-            const size_t tile_stride = n_tiles * (Bits * 8);
-            const uint32_t* row = packed + (size_t(begin) * n_tiles + tile_n) * (Bits * 8);
             using Reader = packed_decode::SaddrLane<Bits>;
-            auto next = Reader::issue(row);
             for (int k = begin; k < end; ++k, row += tile_stride) {
                 const Reader tile(next);
                 if (k + 1 < end) next = Reader::issue(row + tile_stride);

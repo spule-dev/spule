@@ -2383,7 +2383,7 @@ bool NemoChonkEngine::ensure_decode_plans(int n_tokens, bool all_logits, std::st
                 !ensure_prologue_counters(L.gdp.o_proj, n_tokens, err)) {
                 return false;
             }
-            if (L.spec.ffn == loader::FfnType::Moe &&
+            if (aux_ok && L.spec.ffn == loader::FfnType::Moe &&
                 !ensure_prologue_counters(L.moe.shared_w2, n_tokens, err)) {
                 return false;
             }
@@ -2407,6 +2407,10 @@ bool NemoChonkEngine::ensure_decode_plans(int n_tokens, bool all_logits, std::st
                 !ensure_plan(mtp_.moe.routed_up, d_latent_out_, d_upd_, 1, latent, D, aux_ok ? 1.0f : 0.0f) ||
                 !ensure_plan(mtp_.moe.shared_w1, d_cur_, d_ffn_mid_, 1, D, moe_h, 0.0f, aux_ok) ||
                 !ensure_plan(mtp_.moe.shared_w2, d_ffn_mid_, d_upd_, 1, moe_h, D, aux_ok ? 0.0f : 1.0f, aux_ok)) {
+                return false;
+            }
+            if (use_prologue_fusion_ && aux_ok &&
+                !ensure_prologue_counters(mtp_.moe.shared_w2, 1, err)) {
                 return false;
             }
         } else {

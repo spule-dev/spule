@@ -430,6 +430,7 @@ __global__ __launch_bounds__(256) void moe_w1_fused_decode_kernel(
     }
 
     __shared__ float s_y[128];
+    __shared__ uint32_t s_act[384];
 
     const loader::ExpertDescriptor w1d = d_w1_desc[e];
     const int tile_n = __builtin_amdgcn_readfirstlane(static_cast<int>(col_blk) * 8 + wave);
@@ -447,31 +448,41 @@ __global__ __launch_bounds__(256) void moe_w1_fused_decode_kernel(
     float sum0 = 0.0f;
     float sum1 = 0.0f;
 
-    for (int k = 0; k < k_tiles; ++k) {
-        const Reader tile(next);
-        const int u_off = k * 8 + (lane & 3);
-        const Half2Vec act0 = load_half2_pair(x_base, static_cast<size_t>(u_off));
-        const Half2Vec act1 = load_half2_pair(x_base, static_cast<size_t>(u_off + 4));
-        if (k + 1 < k_tiles) {
-            next = Reader::issue(cur_ptr + tile_stride);
+    for (int k_base = 0; k_base < k_tiles; k_base += 48) {
+        const int chunk_tiles = min(48, k_tiles - k_base);
+        const int chunk_pairs = chunk_tiles * 8;
+        for (int p = tid; p < chunk_pairs; p += 256) {
+            s_act[p] = __builtin_bit_cast(
+                uint32_t, load_half2_pair(x_base, static_cast<size_t>(k_base * 8 + p)));
         }
-        __builtin_amdgcn_sched_barrier(0);
-
-        const Half2Vec w0 = __builtin_bit_cast(
-            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<0>(), tile.template state<1>()));
-        const Half2Vec w1 = __builtin_bit_cast(
-            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<2>(), tile.template state<3>()));
-        const Half2Vec w2 = __builtin_bit_cast(
-            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<4>(), tile.template state<5>()));
-        const Half2Vec w3 = __builtin_bit_cast(
-            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<6>(), tile.template state<7>()));
-
-        sum0 = __builtin_amdgcn_fdot2(w0, act0, sum0, false);
-        sum0 = __builtin_amdgcn_fdot2(w1, act1, sum0, false);
-        sum1 = __builtin_amdgcn_fdot2(w2, act0, sum1, false);
-        sum1 = __builtin_amdgcn_fdot2(w3, act1, sum1, false);
-
-        cur_ptr += tile_stride;
+        __syncthreads();
+        for (int kk = 0; kk < chunk_tiles; ++kk) {
+            const int k = k_base + kk;
+            const Reader tile(next);
+            if (k + 1 < k_tiles) {
+                next = Reader::issue(cur_ptr + tile_stride);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            const int lp = kk * 8 + (lane & 3);
+            const Half2Vec act0 = __builtin_bit_cast(Half2Vec, s_act[lp]);
+            const Half2Vec act1 = __builtin_bit_cast(Half2Vec, s_act[lp + 4]);
+            const Half2Vec w0 = __builtin_bit_cast(
+                Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<0>(), tile.template state<1>()));
+            const Half2Vec w1 = __builtin_bit_cast(
+                Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<2>(), tile.template state<3>()));
+            const Half2Vec w2 = __builtin_bit_cast(
+                Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<4>(), tile.template state<5>()));
+            const Half2Vec w3 = __builtin_bit_cast(
+                Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<6>(), tile.template state<7>()));
+            sum0 = __builtin_amdgcn_fdot2(w0, act0, sum0, false);
+            sum0 = __builtin_amdgcn_fdot2(w1, act1, sum0, false);
+            sum1 = __builtin_amdgcn_fdot2(w2, act0, sum1, false);
+            sum1 = __builtin_amdgcn_fdot2(w3, act1, sum1, false);
+            cur_ptr += tile_stride;
+        }
+        if (k_base + 48 < k_tiles) {
+            __syncthreads();
+        }
     }
 
     sum0 += __shfl_down(sum0, 2, 4);
@@ -648,6 +659,8 @@ __global__ __launch_bounds__(256) void moe_w2_split_decode_kernel(
         return;
     }
 
+    __shared__ uint32_t s_act[512];
+
     const loader::ExpertDescriptor w2d = d_w2_desc[e];
     const int tile_n = __builtin_amdgcn_readfirstlane(static_cast<int>(col_blk) * 8 + wave);
     const int k_tiles = static_cast<int>(H / 16u);
@@ -665,28 +678,41 @@ __global__ __launch_bounds__(256) void moe_w2_split_decode_kernel(
     if (k_begin < k_end) {
         using Reader = strix_trellis::packed_decode::SaddrLane<Bits>;
         auto next = Reader::issue(cur_ptr);
-        for (int k = k_begin; k < k_end; ++k) {
-            const Reader tile(next);
-            const int u_off = k * 8 + (lane & 3);
-            const Half2Vec act0 = load_half2_pair(h_base, static_cast<size_t>(u_off));
-            const Half2Vec act1 = load_half2_pair(h_base, static_cast<size_t>(u_off + 4));
-            if (k + 1 < k_end) {
-                next = Reader::issue(cur_ptr + tile_stride);
+        for (int k_base = k_begin; k_base < k_end; k_base += 64) {
+            const int chunk_tiles = min(64, k_end - k_base);
+            const int chunk_pairs = chunk_tiles * 8;
+            for (int p = tid; p < chunk_pairs; p += 256) {
+                s_act[p] = __builtin_bit_cast(
+                    uint32_t, load_half2_pair(h_base, static_cast<size_t>(k_base * 8 + p)));
             }
-            __builtin_amdgcn_sched_barrier(0);
-            const Half2Vec w0 = __builtin_bit_cast(
-                Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<0>(), tile.template state<1>()));
-            const Half2Vec w1 = __builtin_bit_cast(
-                Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<2>(), tile.template state<3>()));
-            const Half2Vec w2 = __builtin_bit_cast(
-                Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<4>(), tile.template state<5>()));
-            const Half2Vec w3 = __builtin_bit_cast(
-                Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<6>(), tile.template state<7>()));
-            sum0 = __builtin_amdgcn_fdot2(w0, act0, sum0, false);
-            sum0 = __builtin_amdgcn_fdot2(w1, act1, sum0, false);
-            sum1 = __builtin_amdgcn_fdot2(w2, act0, sum1, false);
-            sum1 = __builtin_amdgcn_fdot2(w3, act1, sum1, false);
-            cur_ptr += tile_stride;
+            __syncthreads();
+            for (int kk = 0; kk < chunk_tiles; ++kk) {
+                const int k = k_base + kk;
+                const Reader tile(next);
+                if (k + 1 < k_end) {
+                    next = Reader::issue(cur_ptr + tile_stride);
+                }
+                __builtin_amdgcn_sched_barrier(0);
+                const int lp = kk * 8 + (lane & 3);
+                const Half2Vec act0 = __builtin_bit_cast(Half2Vec, s_act[lp]);
+                const Half2Vec act1 = __builtin_bit_cast(Half2Vec, s_act[lp + 4]);
+                const Half2Vec w0 = __builtin_bit_cast(
+                    Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<0>(), tile.template state<1>()));
+                const Half2Vec w1 = __builtin_bit_cast(
+                    Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<2>(), tile.template state<3>()));
+                const Half2Vec w2 = __builtin_bit_cast(
+                    Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<4>(), tile.template state<5>()));
+                const Half2Vec w3 = __builtin_bit_cast(
+                    Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<6>(), tile.template state<7>()));
+                sum0 = __builtin_amdgcn_fdot2(w0, act0, sum0, false);
+                sum0 = __builtin_amdgcn_fdot2(w1, act1, sum0, false);
+                sum1 = __builtin_amdgcn_fdot2(w2, act0, sum1, false);
+                sum1 = __builtin_amdgcn_fdot2(w3, act1, sum1, false);
+                cur_ptr += tile_stride;
+            }
+            if (k_base + 64 < k_end) {
+                __syncthreads();
+            }
         }
     }
 
@@ -803,8 +829,10 @@ __global__ __launch_bounds__(256) void moe_w1_grouped_decode_kernel(
     const int n_tiles = static_cast<int>(H / 16u);
     const size_t tile_stride = static_cast<size_t>(n_tiles) * (Bits * 8);
 
+    constexpr int kChunkTiles = (MaxRows <= 4) ? 48 : 24;
+    constexpr int kChunkPairs = kChunkTiles * 8;
     __shared__ float s_y[MaxRows][128];
-    __shared__ uint32_t s_act[MaxRows][64];
+    __shared__ uint32_t s_act[MaxRows][kChunkPairs];
     __shared__ int32_t s_x_row[MaxRows];
 
     for (uint32_t task_idx = blockIdx.y; task_idx < n_tasks; task_idx += gridDim.y) {
@@ -840,28 +868,41 @@ __global__ __launch_bounds__(256) void moe_w1_grouped_decode_kernel(
             const _Float16* x_row_0 = d_x_rot + xr0 * I;
             float s0 = 0.0f;
             float s1 = 0.0f;
-            for (int k = 0; k < k_tiles; ++k) {
-                const Reader tile(next);
-                const int u_off = k * 8 + (lane & 3);
-                const Half2Vec act0 = load_half2_pair(x_row_0, static_cast<size_t>(u_off));
-                const Half2Vec act1 = load_half2_pair(x_row_0, static_cast<size_t>(u_off + 4));
-                if (k + 1 < k_tiles) {
-                    next = Reader::issue(cur_ptr + tile_stride);
+            for (int k_base = 0; k_base < k_tiles; k_base += kChunkTiles) {
+                const int chunk_tiles = min(kChunkTiles, k_tiles - k_base);
+                const int chunk_pairs = chunk_tiles * 8;
+                for (int p = tid; p < chunk_pairs; p += 256) {
+                    s_act[0][p] = __builtin_bit_cast(
+                        uint32_t, load_half2_pair(x_row_0, static_cast<size_t>(k_base * 8 + p)));
                 }
-                __builtin_amdgcn_sched_barrier(0);
-                const Half2Vec w0 = __builtin_bit_cast(
-                    Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<0>(), tile.template state<1>()));
-                const Half2Vec w1 = __builtin_bit_cast(
-                    Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<2>(), tile.template state<3>()));
-                const Half2Vec w2 = __builtin_bit_cast(
-                    Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<4>(), tile.template state<5>()));
-                const Half2Vec w3 = __builtin_bit_cast(
-                    Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<6>(), tile.template state<7>()));
-                s0 = __builtin_amdgcn_fdot2(act0, w0, s0, false);
-                s1 = __builtin_amdgcn_fdot2(act0, w2, s1, false);
-                s0 = __builtin_amdgcn_fdot2(act1, w1, s0, false);
-                s1 = __builtin_amdgcn_fdot2(act1, w3, s1, false);
-                cur_ptr += tile_stride;
+                __syncthreads();
+                for (int kk = 0; kk < chunk_tiles; ++kk) {
+                    const int k = k_base + kk;
+                    const Reader tile(next);
+                    if (k + 1 < k_tiles) {
+                        next = Reader::issue(cur_ptr + tile_stride);
+                    }
+                    __builtin_amdgcn_sched_barrier(0);
+                    const int lp = kk * 8 + (lane & 3);
+                    const Half2Vec act0 = __builtin_bit_cast(Half2Vec, s_act[0][lp]);
+                    const Half2Vec act1 = __builtin_bit_cast(Half2Vec, s_act[0][lp + 4]);
+                    const Half2Vec w0 = __builtin_bit_cast(
+                        Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<0>(), tile.template state<1>()));
+                    const Half2Vec w1 = __builtin_bit_cast(
+                        Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<2>(), tile.template state<3>()));
+                    const Half2Vec w2 = __builtin_bit_cast(
+                        Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<4>(), tile.template state<5>()));
+                    const Half2Vec w3 = __builtin_bit_cast(
+                        Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<6>(), tile.template state<7>()));
+                    s0 = __builtin_amdgcn_fdot2(act0, w0, s0, false);
+                    s1 = __builtin_amdgcn_fdot2(act0, w2, s1, false);
+                    s0 = __builtin_amdgcn_fdot2(act1, w1, s0, false);
+                    s1 = __builtin_amdgcn_fdot2(act1, w3, s1, false);
+                    cur_ptr += tile_stride;
+                }
+                if (k_base + kChunkTiles < k_tiles) {
+                    __syncthreads();
+                }
             }
             s0 += __shfl_down(s0, 2, 4);
             s0 += __shfl_down(s0, 1, 4);
@@ -904,17 +945,17 @@ __global__ __launch_bounds__(256) void moe_w1_grouped_decode_kernel(
             const _Float16* x_row_1 = d_x_rot + xr1 * I;
             float s0_0 = 0.0f, s1_0 = 0.0f;
             float s0_1 = 0.0f, s1_1 = 0.0f;
-            for (int k_base = 0; k_base < k_tiles; k_base += 8) {
-                if (tid < 128) {
-                    const int u = tid >> 6;
-                    const int p = tid & 63;
-                    const _Float16* ar = (u == 0) ? x_row_0 : x_row_1;
-                    s_act[u][p] = (k_base + (p >> 3) < k_tiles)
-                                      ? __builtin_bit_cast(uint32_t, load_half2_pair(ar, static_cast<size_t>(k_base * 8 + p)))
-                                      : 0u;
+            for (int k_base = 0; k_base < k_tiles; k_base += kChunkTiles) {
+                const int chunk_tiles = min(kChunkTiles, k_tiles - k_base);
+                const int chunk_pairs = chunk_tiles * 8;
+                for (int p = tid; p < chunk_pairs; p += 256) {
+                    s_act[0][p] = __builtin_bit_cast(
+                        uint32_t, load_half2_pair(x_row_0, static_cast<size_t>(k_base * 8 + p)));
+                    s_act[1][p] = __builtin_bit_cast(
+                        uint32_t, load_half2_pair(x_row_1, static_cast<size_t>(k_base * 8 + p)));
                 }
                 __syncthreads();
-                for (int kk = 0; kk < 8 && k_base + kk < k_tiles; ++kk) {
+                for (int kk = 0; kk < chunk_tiles; ++kk) {
                     const int k = k_base + kk;
                     const Reader tile(next);
                     if (k + 1 < k_tiles) {
@@ -944,7 +985,9 @@ __global__ __launch_bounds__(256) void moe_w1_grouped_decode_kernel(
                     s1_1 = __builtin_amdgcn_fdot2(a1_1, w3, s1_1, false);
                     cur_ptr += tile_stride;
                 }
-                __syncthreads();
+                if (k_base + kChunkTiles < k_tiles) {
+                    __syncthreads();
+                }
             }
             s0_0 += __shfl_down(s0_0, 2, 4); s0_0 += __shfl_down(s0_0, 1, 4);
             s1_0 += __shfl_down(s1_0, 2, 4); s1_0 += __shfl_down(s1_0, 1, 4);
@@ -981,21 +1024,21 @@ __global__ __launch_bounds__(256) void moe_w1_grouped_decode_kernel(
             }
         } else {
             float sums[MaxRows][2] = {};
-            for (int k_base = 0; k_base < k_tiles; k_base += 8) {
-                const int total_pairs = count * 64;
-                for (int q = tid; q < total_pairs; q += 256) {
-                    const int u = q >> 6;
-                    const int p = q & 63;
+            for (int k_base = 0; k_base < k_tiles; k_base += kChunkTiles) {
+                const int chunk_tiles = min(kChunkTiles, k_tiles - k_base);
+                const int chunk_pairs = chunk_tiles * 8;
+                for (int u = 0; u < count; ++u) {
                     const size_t xr = shared_suh_index
                                           ? static_cast<size_t>(s_x_row[u])
                                           : static_cast<size_t>(start + u);
                     const _Float16* ar = d_x_rot + xr * I;
-                    s_act[u][p] = (k_base + (p >> 3) < k_tiles)
-                                      ? __builtin_bit_cast(uint32_t, load_half2_pair(ar, static_cast<size_t>(k_base * 8 + p)))
-                                      : 0u;
+                    for (int p = tid; p < chunk_pairs; p += 256) {
+                        s_act[u][p] = __builtin_bit_cast(
+                            uint32_t, load_half2_pair(ar, static_cast<size_t>(k_base * 8 + p)));
+                    }
                 }
                 __syncthreads();
-                for (int kk = 0; kk < 8 && k_base + kk < k_tiles; ++kk) {
+                for (int kk = 0; kk < chunk_tiles; ++kk) {
                     const int k = k_base + kk;
                     const Reader tile(next);
                     if (k + 1 < k_tiles) {
@@ -1024,7 +1067,9 @@ __global__ __launch_bounds__(256) void moe_w1_grouped_decode_kernel(
                     }
                     cur_ptr += tile_stride;
                 }
-                __syncthreads();
+                if (k_base + kChunkTiles < k_tiles) {
+                    __syncthreads();
+                }
             }
 
             #pragma unroll
@@ -1376,7 +1421,9 @@ __global__ __launch_bounds__(256) void moe_w2_grouped_split_decode_kernel(
     const size_t split_base = static_cast<size_t>(split) * num_routes * I + col_base +
                               wave * 16 + (lane >> 2);
 
-    __shared__ uint32_t s_act[MaxRows][64];
+    constexpr int kChunkTiles = (MaxRows <= 4) ? 64 : 32;
+    constexpr int kChunkPairs = kChunkTiles * 8;
+    __shared__ uint32_t s_act[MaxRows][kChunkPairs];
 
     for (uint32_t task_idx = blockIdx.z; task_idx < n_tasks; task_idx += gridDim.z) {
         const MoeTask task = d_tasks[task_idx];
@@ -1396,28 +1443,41 @@ __global__ __launch_bounds__(256) void moe_w2_grouped_split_decode_kernel(
             if (k_begin < k_end) {
                 using Reader = strix_trellis::packed_decode::SaddrLane<Bits>;
                 auto next = Reader::issue(cur_ptr);
-                for (int k = k_begin; k < k_end; ++k) {
-                    const Reader tile(next);
-                    const int u_off = k * 8 + (lane & 3);
-                    const Half2Vec act0 = load_half2_pair(h_base, static_cast<size_t>(u_off));
-                    const Half2Vec act1 = load_half2_pair(h_base, static_cast<size_t>(u_off + 4));
-                    if (k + 1 < k_end) {
-                        next = Reader::issue(cur_ptr + tile_stride);
+                for (int k_base = k_begin; k_base < k_end; k_base += kChunkTiles) {
+                    const int chunk_tiles = min(kChunkTiles, k_end - k_base);
+                    const int chunk_pairs = chunk_tiles * 8;
+                    for (int p = tid; p < chunk_pairs; p += 256) {
+                        s_act[0][p] = __builtin_bit_cast(
+                            uint32_t, load_half2_pair(h_base, static_cast<size_t>(k_base * 8 + p)));
                     }
-                    __builtin_amdgcn_sched_barrier(0);
-                    const Half2Vec w0 = __builtin_bit_cast(
-                        Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<0>(), tile.template state<1>()));
-                    const Half2Vec w1 = __builtin_bit_cast(
-                        Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<2>(), tile.template state<3>()));
-                    const Half2Vec w2 = __builtin_bit_cast(
-                        Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<4>(), tile.template state<5>()));
-                    const Half2Vec w3 = __builtin_bit_cast(
-                        Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<6>(), tile.template state<7>()));
-                    s0 = __builtin_amdgcn_fdot2(act0, w0, s0, false);
-                    s1 = __builtin_amdgcn_fdot2(act0, w2, s1, false);
-                    s0 = __builtin_amdgcn_fdot2(act1, w1, s0, false);
-                    s1 = __builtin_amdgcn_fdot2(act1, w3, s1, false);
-                    cur_ptr += tile_stride;
+                    __syncthreads();
+                    for (int kk = 0; kk < chunk_tiles; ++kk) {
+                        const int k = k_base + kk;
+                        const Reader tile(next);
+                        if (k + 1 < k_end) {
+                            next = Reader::issue(cur_ptr + tile_stride);
+                        }
+                        __builtin_amdgcn_sched_barrier(0);
+                        const int lp = kk * 8 + (lane & 3);
+                        const Half2Vec act0 = __builtin_bit_cast(Half2Vec, s_act[0][lp]);
+                        const Half2Vec act1 = __builtin_bit_cast(Half2Vec, s_act[0][lp + 4]);
+                        const Half2Vec w0 = __builtin_bit_cast(
+                            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<0>(), tile.template state<1>()));
+                        const Half2Vec w1 = __builtin_bit_cast(
+                            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<2>(), tile.template state<3>()));
+                        const Half2Vec w2 = __builtin_bit_cast(
+                            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<4>(), tile.template state<5>()));
+                        const Half2Vec w3 = __builtin_bit_cast(
+                            Half2Vec, strix_trellis::packed_decode::mul1_half2(tile.template state<6>(), tile.template state<7>()));
+                        s0 = __builtin_amdgcn_fdot2(act0, w0, s0, false);
+                        s1 = __builtin_amdgcn_fdot2(act0, w2, s1, false);
+                        s0 = __builtin_amdgcn_fdot2(act1, w1, s0, false);
+                        s1 = __builtin_amdgcn_fdot2(act1, w3, s1, false);
+                        cur_ptr += tile_stride;
+                    }
+                    if (k_base + kChunkTiles < k_end) {
+                        __syncthreads();
+                    }
                 }
             }
             s0 += __shfl_down(s0, 2, 4);
@@ -1438,17 +1498,17 @@ __global__ __launch_bounds__(256) void moe_w2_grouped_split_decode_kernel(
             if (k_begin < k_end) {
                 using Reader = strix_trellis::packed_decode::SaddrLane<Bits>;
                 auto next = Reader::issue(cur_ptr);
-                for (int k_base = k_begin; k_base < k_end; k_base += 8) {
-                    if (tid < 128) {
-                        const int u = tid >> 6;
-                        const int p = tid & 63;
-                        const _Float16* hr = (u == 0) ? h_row_0 : h_row_1;
-                        s_act[u][p] = (k_base + (p >> 3) < k_end)
-                                          ? __builtin_bit_cast(uint32_t, load_half2_pair(hr, static_cast<size_t>(k_base * 8 + p)))
-                                          : 0u;
+                for (int k_base = k_begin; k_base < k_end; k_base += kChunkTiles) {
+                    const int chunk_tiles = min(kChunkTiles, k_end - k_base);
+                    const int chunk_pairs = chunk_tiles * 8;
+                    for (int p = tid; p < chunk_pairs; p += 256) {
+                        s_act[0][p] = __builtin_bit_cast(
+                            uint32_t, load_half2_pair(h_row_0, static_cast<size_t>(k_base * 8 + p)));
+                        s_act[1][p] = __builtin_bit_cast(
+                            uint32_t, load_half2_pair(h_row_1, static_cast<size_t>(k_base * 8 + p)));
                     }
                     __syncthreads();
-                    for (int kk = 0; kk < 8 && k_base + kk < k_end; ++kk) {
+                    for (int kk = 0; kk < chunk_tiles; ++kk) {
                         const int k = k_base + kk;
                         const Reader tile(next);
                         if (k + 1 < k_end) {
@@ -1478,7 +1538,9 @@ __global__ __launch_bounds__(256) void moe_w2_grouped_split_decode_kernel(
                         s1_1 = __builtin_amdgcn_fdot2(a1_1, w3, s1_1, false);
                         cur_ptr += tile_stride;
                     }
-                    __syncthreads();
+                    if (k_base + kChunkTiles < k_end) {
+                        __syncthreads();
+                    }
                 }
             }
             s0_0 += __shfl_down(s0_0, 2, 4); s0_0 += __shfl_down(s0_0, 1, 4);
@@ -1504,18 +1566,18 @@ __global__ __launch_bounds__(256) void moe_w2_grouped_split_decode_kernel(
             if (k_begin < k_end) {
                 using Reader = strix_trellis::packed_decode::SaddrLane<Bits>;
                 auto next = Reader::issue(cur_ptr);
-                for (int k_base = k_begin; k_base < k_end; k_base += 8) {
-                    const int total_pairs = count * 64;
-                    for (int q = tid; q < total_pairs; q += 256) {
-                        const int u = q >> 6;
-                        const int p = q & 63;
+                for (int k_base = k_begin; k_base < k_end; k_base += kChunkTiles) {
+                    const int chunk_tiles = min(kChunkTiles, k_end - k_base);
+                    const int chunk_pairs = chunk_tiles * 8;
+                    for (int u = 0; u < count; ++u) {
                         const _Float16* hr = h_base + static_cast<size_t>(u) * H;
-                        s_act[u][p] = (k_base + (p >> 3) < k_end)
-                                          ? __builtin_bit_cast(uint32_t, load_half2_pair(hr, static_cast<size_t>(k_base * 8 + p)))
-                                          : 0u;
+                        for (int p = tid; p < chunk_pairs; p += 256) {
+                            s_act[u][p] = __builtin_bit_cast(
+                                uint32_t, load_half2_pair(hr, static_cast<size_t>(k_base * 8 + p)));
+                        }
                     }
                     __syncthreads();
-                    for (int kk = 0; kk < 8 && k_base + kk < k_end; ++kk) {
+                    for (int kk = 0; kk < chunk_tiles; ++kk) {
                         const int k = k_base + kk;
                         const Reader tile(next);
                         if (k + 1 < k_end) {
@@ -1544,7 +1606,9 @@ __global__ __launch_bounds__(256) void moe_w2_grouped_split_decode_kernel(
                         }
                         cur_ptr += tile_stride;
                     }
-                    __syncthreads();
+                    if (k_base + kChunkTiles < k_end) {
+                        __syncthreads();
+                    }
                 }
             }
 
@@ -2397,11 +2461,7 @@ hipError_t launch_exl3_moe(
             } else {
                 DISPATCH_B2_8_ROWS(l1.min_bits, launch_w1_grouped_dec, 8, params, ws, grid_tasks, I, H, shared_suh, stream);
                 if (rc != hipSuccess) return rc;
-                if (w2_splits > 1u) {
-                    DISPATCH_B2_8_ROWS(l2.min_bits, launch_w2_grouped_split, 8, params, ws, grid_tasks, num_routes, I, H, w2_splits, stream);
-                } else {
-                    DISPATCH_B2_8_ROWS(l2.min_bits, launch_w2_grouped_dec, 8, params, ws, grid_tasks, I, H, stream);
-                }
+                DISPATCH_B2_8_ROWS(l2.min_bits, launch_w2_grouped_dec, 8, params, ws, grid_tasks, I, H, stream);
             }
             if (rc != hipSuccess) return rc;
             if (w2_splits > 1u) {
