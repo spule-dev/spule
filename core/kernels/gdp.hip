@@ -131,7 +131,7 @@ __global__ void gdp_conv1d_silu_kernel(const float* __restrict__ q_in,
         h0 = h1;
         h1 = h2;
         h2 = x;
-        if (step_conv_out != nullptr) {
+        if (step_conv_out != nullptr && (!update_state || t + 1 < n_tokens)) {
             float* st = step_conv_out + static_cast<std::size_t>(t) * 3u * channels;
             st[0 * static_cast<std::size_t>(channels) + c] = h0;
             st[1 * static_cast<std::size_t>(channels) + c] = h1;
@@ -151,6 +151,7 @@ __global__ void gdp_conv1d_silu_kernel(const float* __restrict__ q_in,
 constexpr int kGdpD = 128;
 constexpr int kGdpColChunk = 8;
 
+template <bool Vec4>
 __launch_bounds__(128, 4) __global__
     void gdp_recurrence_kernel(const float* __restrict__ mixed_qkv,
                                const float* __restrict__ alpha_proj,
@@ -184,9 +185,22 @@ __launch_bounds__(128, 4) __global__
         ssm_state + static_cast<std::size_t>(hi) * kGdpD * static_cast<std::size_t>(v_head_dim);
     const float* state_row_ptr =
         state_head + static_cast<std::size_t>(tid) * v_head_dim + col_base;
+    if constexpr (Vec4) {
+        const float4 v0 = *reinterpret_cast<const float4*>(state_row_ptr);
+        const float4 v1 = *reinterpret_cast<const float4*>(state_row_ptr + 4);
+        s_row[0] = v0.x;
+        s_row[1] = v0.y;
+        s_row[2] = v0.z;
+        s_row[3] = v0.w;
+        s_row[4] = v1.x;
+        s_row[5] = v1.y;
+        s_row[6] = v1.z;
+        s_row[7] = v1.w;
+    } else {
 #pragma unroll
-    for (int j = 0; j < kGdpColChunk; ++j) {
-        s_row[j] = state_row_ptr[j];
+        for (int j = 0; j < kGdpColChunk; ++j) {
+            s_row[j] = state_row_ptr[j];
+        }
     }
 
     __shared__ float s_norm_red[4];
@@ -271,23 +285,37 @@ __launch_bounds__(128, 4) __global__
             out[static_cast<std::size_t>(t) * (n_heads * v_head_dim) + hi * v_head_dim +
                 col_base + tid] = o_val;
         }
-        if (step_ssm_out != nullptr) {
+        if (step_ssm_out != nullptr && (!update_state || t + 1 < n_tokens)) {
             const std::size_t per_tok = static_cast<std::size_t>(n_heads) * kGdpD * v_head_dim;
             float* dst_step = step_ssm_out + static_cast<std::size_t>(t) * per_tok +
                               static_cast<std::size_t>(hi) * kGdpD * v_head_dim +
                               static_cast<std::size_t>(tid) * v_head_dim + col_base;
+            if constexpr (Vec4) {
+                *reinterpret_cast<float4*>(dst_step) =
+                    make_float4(s_row[0], s_row[1], s_row[2], s_row[3]);
+                *reinterpret_cast<float4*>(dst_step + 4) =
+                    make_float4(s_row[4], s_row[5], s_row[6], s_row[7]);
+            } else {
 #pragma unroll
-            for (int j = 0; j < kGdpColChunk; ++j) {
-                dst_step[j] = s_row[j];
+                for (int j = 0; j < kGdpColChunk; ++j) {
+                    dst_step[j] = s_row[j];
+                }
             }
         }
     }
 
     if (update_state) {
         float* dst_row = state_head + static_cast<std::size_t>(tid) * v_head_dim + col_base;
+        if constexpr (Vec4) {
+            *reinterpret_cast<float4*>(dst_row) =
+                make_float4(s_row[0], s_row[1], s_row[2], s_row[3]);
+            *reinterpret_cast<float4*>(dst_row + 4) =
+                make_float4(s_row[4], s_row[5], s_row[6], s_row[7]);
+        } else {
 #pragma unroll
-        for (int j = 0; j < kGdpColChunk; ++j) {
-            dst_row[j] = s_row[j];
+            for (int j = 0; j < kGdpColChunk; ++j) {
+                dst_row[j] = s_row[j];
+            }
         }
     }
 }
@@ -978,25 +1006,51 @@ bool launch_gdp_recurrence(const float* mixed_qkv,
         }
     }
     const dim3 grid(n_heads, v_head_dim / kGdpColChunk);
-    hipLaunchKernelGGL(gdp_recurrence_kernel,
-                       grid,
-                       dim3(128),
-                       0,
-                       stream,
-                       mixed_qkv,
-                       alpha_proj,
-                       beta_proj,
-                       ssm_a,
-                       ssm_dt_b,
-                       ssm_state,
-                       out,
-                       n_tokens,
-                       n_heads,
-                       v_head_dim,
-                       n_householder,
-                       decay_min,
-                       update_state,
-                       step_ssm_out);
+    const bool vec4_ok =
+        ((reinterpret_cast<std::uintptr_t>(ssm_state) & 15u) == 0u) &&
+        (step_ssm_out == nullptr ||
+         (reinterpret_cast<std::uintptr_t>(step_ssm_out) & 15u) == 0u);
+    if (vec4_ok) {
+        hipLaunchKernelGGL((gdp_recurrence_kernel<true>),
+                           grid,
+                           dim3(128),
+                           0,
+                           stream,
+                           mixed_qkv,
+                           alpha_proj,
+                           beta_proj,
+                           ssm_a,
+                           ssm_dt_b,
+                           ssm_state,
+                           out,
+                           n_tokens,
+                           n_heads,
+                           v_head_dim,
+                           n_householder,
+                           decay_min,
+                           update_state,
+                           step_ssm_out);
+    } else {
+        hipLaunchKernelGGL((gdp_recurrence_kernel<false>),
+                           grid,
+                           dim3(128),
+                           0,
+                           stream,
+                           mixed_qkv,
+                           alpha_proj,
+                           beta_proj,
+                           ssm_a,
+                           ssm_dt_b,
+                           ssm_state,
+                           out,
+                           n_tokens,
+                           n_heads,
+                           v_head_dim,
+                           n_householder,
+                           decay_min,
+                           update_state,
+                           step_ssm_out);
+    }
     return hipGetLastError() == hipSuccess;
 }
 

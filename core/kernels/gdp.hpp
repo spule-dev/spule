@@ -28,7 +28,8 @@ struct GdpChunkScratch {
 // runs depthwise causal Conv1d (conv_k == 4) with conv_state [3, channels], updates
 // conv_state in-place when update_state == true, and applies SiLU -> mixed_out [N, channels].
 // conv_w: [channels, 4] F32 (contiguous per channel).
-// If step_conv_out != nullptr, saves post-token conv_state[t, 3, channels] for rollback.
+// If step_conv_out != nullptr, saves post-token conv_state[t, 3, channels] for rollback
+// (skipping t == n_tokens - 1 when update_state == true, since conv_state already holds it).
 bool launch_gdp_conv1d_silu(const float* q_in,
                             const float* k_in,
                             const float* v_in,
@@ -56,7 +57,8 @@ bool launch_gdp_conv1d_silu(const float* q_in,
 //   ssm_state: [n_heads, d_state, v_head_dim] F32
 //   out:       [n_tokens, n_heads, v_head_dim] F32
 // If decay_min < 0.0f, clamps log-decay g to [decay_min, 0.0f].
-// If step_ssm_out != nullptr, saves post-token ssm_state[t, H, D, V] for O(1) rollback.
+// If step_ssm_out != nullptr, saves post-token ssm_state[t, H, D, V] for O(1) rollback
+// (skipping t == n_tokens - 1 when update_state == true, since ssm_state already holds it).
 // If chunk_scratch != nullptr and n_tokens >= 16 (with step_ssm_out == nullptr,
 // n_householder == 3, v_head_dim == 64 on gfx11*), uses chunkwise-parallel WY + BF16 WMMA.
 bool launch_gdp_recurrence(const float* mixed_qkv,
