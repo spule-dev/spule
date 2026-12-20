@@ -71,7 +71,7 @@ struct MoeWorkspace {
     float* out_routes = nullptr;       // [R * I] (also raw_w2 in fallback)
     int32_t* sorted_routes = nullptr;  // [R]
     MoeTask* tasks = nullptr;          // [R]
-    uint32_t* num_tasks = nullptr;     // [1]
+    uint32_t* num_tasks = nullptr;     // [4]
     size_t total_bytes = 0;
 };
 

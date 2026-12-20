@@ -496,6 +496,9 @@ __launch_bounds__(2 * (BN / 32) * 32) __global__
 
 __device__ __forceinline__ std::uint32_t f32_to_bf16_rne(float f) {
     std::uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return (u >> 16) | 0x0040u;
+    }
     u += 0x7FFFu + ((u >> 16) & 1u);
     return u >> 16;
 }
@@ -516,8 +519,8 @@ __global__ void hc_init_streams_bf16_kernel(const float* __restrict__ x,
                                             std::uint16_t* __restrict__ streams_bf16,
                                             int n_tokens,
                                             int d) {
-    const int t = static_cast<int>(blockIdx.y);
-    const int i4 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int t = static_cast<int>(blockIdx.x);
+    const int i4 = static_cast<int>(blockIdx.y) * blockDim.x + threadIdx.x;
     const int d4 = d >> 2;
     if (t >= n_tokens || i4 >= d4) return;
     const auto* src4 = reinterpret_cast<const float4*>(x + static_cast<std::size_t>(t) * d);
@@ -2195,7 +2198,7 @@ bool launch_hc_init_streams_bf16(const float* x,
     }
     const int d4 = d >> 2;
     hipLaunchKernelGGL(hc_init_streams_bf16_kernel,
-                       dim3((d4 + 255) / 256, n_tokens),
+                       dim3(n_tokens, (d4 + 255) / 256),
                        dim3(256),
                        0,
                        stream,
@@ -2215,7 +2218,7 @@ bool launch_hc_read_rmsnorm_bf16(const uint16_t* streams_bf16,
                                  float eps,
                                  hipStream_t stream) {
     if (n_tokens <= 0) return true;
-    if (d <= 0 || (d & 7) != 0 || d > 4096 || !ptr_aligned_16(streams_bf16) ||
+    if (d <= 0 || (d & 7) != 0 || d > 4096 || !hc_w || !ptr_aligned_16(streams_bf16) ||
         !ptr_aligned_16(norm_w) || !ptr_aligned_16(out)) {
         return false;
     }
@@ -2246,7 +2249,8 @@ bool launch_hc_read_rmsnorm_pair_bf16(const uint16_t* streams_bf16,
                                       float eps,
                                       hipStream_t stream) {
     if (n_tokens <= 0) return true;
-    if (d <= 0 || (d & 7) != 0 || d > 4096 || !ptr_aligned_16(streams_bf16) ||
+    if (d <= 0 || (d & 7) != 0 || d > 4096 || !hc_w_a || !hc_w_b ||
+        !ptr_aligned_16(streams_bf16) ||
         !ptr_aligned_16(norm_w_a) || !ptr_aligned_16(norm_w_b) ||
         !ptr_aligned_16(out_a) || !ptr_aligned_16(out_b)) {
         return false;
@@ -2281,7 +2285,8 @@ bool launch_hc_write_read_rmsnorm_bf16(uint16_t* streams_bf16,
                                        float eps,
                                        hipStream_t stream) {
     if (n_tokens <= 0) return true;
-    if (d <= 0 || (d & 7) != 0 || d > 4096 || !ptr_aligned_16(streams_bf16) ||
+    if (d <= 0 || (d & 7) != 0 || d > 4096 || !mix_3x3 || !hc_write_w || !hc_read_w ||
+        !ptr_aligned_16(streams_bf16) ||
         !ptr_aligned_16(update) || !ptr_aligned_16(norm_w) || !ptr_aligned_16(out)) {
         return false;
     }
@@ -2318,7 +2323,8 @@ bool launch_hc_write_read_rmsnorm_pair_bf16(uint16_t* streams_bf16,
                                             float eps,
                                             hipStream_t stream) {
     if (n_tokens <= 0) return true;
-    if (d <= 0 || (d & 7) != 0 || d > 4096 || !ptr_aligned_16(streams_bf16) ||
+    if (d <= 0 || (d & 7) != 0 || d > 4096 || !mix_3x3 || !hc_write_w ||
+        !hc_read_w_a || !hc_read_w_b || !ptr_aligned_16(streams_bf16) ||
         !ptr_aligned_16(update) || !ptr_aligned_16(norm_w_a) || !ptr_aligned_16(norm_w_b) ||
         !ptr_aligned_16(out_a) || !ptr_aligned_16(out_b)) {
         return false;

@@ -181,7 +181,7 @@ fn print_case(label: &str, r: &CaseResult) {
 pub fn run(args: BenchArgs) -> Result<(), String> {
     args.engine.validate()?;
     if args.engine.model.starts_with("stub://") {
-        return run_stub(&args.engine.model);
+        return run_stub(&args.engine.engine_config());
     }
     let files = load_serving_files(&args.engine.files_dir())?;
     for warning in &files.warnings {
@@ -238,9 +238,9 @@ pub fn run(args: BenchArgs) -> Result<(), String> {
     result
 }
 
-fn run_stub(model: &str) -> Result<(), String> {
+fn run_stub(cfg: &EngineConfig) -> Result<(), String> {
     let engine =
-        Engine::open(&EngineConfig::new(model)).map_err(|e| format!("open({model}) failed: {e}"))?;
+        Engine::open(cfg).map_err(|e| format!("open({}) failed: {e}", cfg.model_path))?;
     let info = engine.info().map_err(|e| format!("info failed: {e}"))?;
     let mut session = engine
         .create_session()

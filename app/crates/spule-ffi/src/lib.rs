@@ -680,5 +680,50 @@ mod tests {
         cfg.model_path = "/nonexistent/model".into();
         cfg.rdma_peer = Some("bad\0peer".into());
         assert_eq!(Engine::run_worker(&cfg), Err(Status::InvalidArg));
+
+        cfg.rdma_peer = Some(":29500".into());
+        cfg.rdma_rails = 3;
+        assert_eq!(Engine::run_worker(&cfg), Err(Status::InvalidArg));
+    }
+
+    #[test]
+    fn open_tp_validation_contract() {
+        let mut cfg = EngineConfig::new("stub://m0");
+        cfg.world_size = 0;
+        assert_eq!(Engine::open(&cfg).err(), Some(Status::InvalidArg));
+
+        cfg.world_size = 3;
+        assert_eq!(Engine::open(&cfg).err(), Some(Status::InvalidArg));
+
+        cfg.world_size = 1;
+        cfg.rdma_rails = 1;
+        assert_eq!(Engine::open(&cfg).err(), Some(Status::InvalidArg));
+
+        cfg.world_size = 2;
+        cfg.rank = 1;
+        cfg.rdma_rails = 0;
+        cfg.rdma_peer = Some("node2:29500".into());
+        assert_eq!(Engine::open(&cfg).err(), Some(Status::NotImplemented));
+
+        cfg.rank = 0;
+        assert_eq!(Engine::open(&cfg).err(), Some(Status::NotImplemented));
+
+        cfg.model_path = "/nonexistent/model".into();
+        cfg.rank = 1;
+        assert_eq!(Engine::open(&cfg).err(), Some(Status::InvalidArg));
+
+        cfg.rank = 0;
+        cfg.rdma_peer = None;
+        assert_eq!(Engine::open(&cfg).err(), Some(Status::InvalidArg));
+
+        cfg.rdma_peer = Some(String::new());
+        assert_eq!(Engine::open(&cfg).err(), Some(Status::InvalidArg));
+
+        cfg.rdma_peer = Some("bad\0peer".into());
+        assert_eq!(Engine::open(&cfg).err(), Some(Status::InvalidArg));
+
+        cfg.rdma_peer = Some("node2:29500".into());
+        cfg.rdma_rails = 3;
+        assert_eq!(Engine::open(&cfg).err(), Some(Status::InvalidArg));
     }
 }

@@ -78,7 +78,13 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--dev") == 0 && i + 1 < argc) {
             cfg.device_override = argv[++i];
         } else if (std::strcmp(argv[i], "--rails") == 0 && i + 1 < argc) {
-            cfg.rails = static_cast<uint32_t>(std::atoi(argv[++i]));
+            char* end = nullptr;
+            const long v = std::strtol(argv[++i], &end, 10);
+            if (!end || *end != '\0' || v < 0 || v > 2) {
+                std::fprintf(stderr, "invalid --rails value (expected 0, 1, or 2)\n");
+                return 2;
+            }
+            cfg.rails = static_cast<uint32_t>(v);
         } else if (std::strcmp(argv[i], "--host-sync") == 0) {
             cfg.force_host_sync = true;
         } else if (std::strcmp(argv[i], "--fp32") == 0) {
@@ -180,15 +186,19 @@ int main(int argc, char** argv) {
         {"decode_n1_pair_bf16", 3072, 768, true},
         {"decode_n4_pair_fp32", 4 * 3072, 4 * 768, false},
         {"decode_n4_pair_bf16", 4 * 3072, 4 * 768, true},
+        {"prefill_16_bf16_db", 16 * 3072, 0, true},
+        {"prefill_48_1chunk", 48 * 3072, 0, true},
         {"prefill_128_bf16", 128 * 3072, 0, true},
         {"prefill_200_bf16", 200 * 3072, 0, true},
+        {"prefill_342_4chunk", 342 * 3072, 0, true},
+        {"prefill_pair_cross", 170 * 3072, 170 * 768, true},
         {"prefill_350_bf16", 350 * 3072, 0, true},
         {"prefill_512_bf16", 512 * 3072, 0, true},
         {"prefill_512_fp32", 512 * 3072, 0, false},
         {"prefill_8k_bf16", 8192 * 3072, 0, true},
     };
     const size_t max_n_a = 8192u * 3072u;
-    const size_t max_n_b = 4u * 768u;
+    const size_t max_n_b = 170u * 768u;
     float* d_a = nullptr;
     float* d_b = nullptr;
     if (hipMalloc(&d_a, max_n_a * sizeof(float)) != hipSuccess ||
@@ -237,6 +247,76 @@ int main(int argc, char** argv) {
         if (comm->rank() == 0u) {
             std::printf("PASS %-20s (n_a=%zu n_b=%zu wire=%s bit-exact)\n",
                         sh.label, sh.n_a, sh.n_b, sh.wire_bf16 ? "bf16" : "fp32");
+        }
+    }
+
+    // 2b. Verify async cross-stream back-to-back AllReduces (both doorbell and multi-chunk host-QP)
+    // without intervening hipStreamSynchronize, interleaved with host collectives.
+    {
+        hipStream_t stream2 = nullptr;
+        if (hipStreamCreate(&stream2) != hipSuccess) return fail("hipStreamCreate stream2");
+        const size_t n_db_a = 16u * 3072u;   // 96 KiB BF16 (doorbell)
+        const size_t n_db_b = 16u * 768u;    // 24 KiB BF16 (doorbell)
+        const size_t n_lg_a = 200u * 3072u;  // 1.2 MiB BF16 (3 host chunks)
+        const size_t n_lg_b = 170u * 768u;   // 255 KiB BF16 (1 host chunk)
+        std::vector<float> h_a(n_lg_a), h_b(n_lg_b), g_a(n_lg_a), g_b(n_lg_b);
+        for (size_t i = 0; i < n_lg_a; ++i) h_a[i] = gen_val(comm->rank(), 301, i);
+        for (size_t i = 0; i < n_lg_b; ++i) h_b[i] = gen_val(comm->rank(), 302, i);
+        if (hipMemcpy(d_a, h_a.data(), n_lg_a * sizeof(float), hipMemcpyHostToDevice) != hipSuccess ||
+            hipMemcpy(d_b, h_b.data(), n_lg_b * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) {
+            (void)hipStreamDestroy(stream2);
+            return fail("2-stream H2D");
+        }
+        // Back-to-back cross-stream doorbell (tests ev_doorbell_order_ serialization), then
+        // back-to-back cross-stream host-QP, then immediate barrier + all_gather_host.
+        if (comm->all_reduce_f32_pair(d_a, n_db_a, nullptr, 0, true, stream) != SPULE_OK ||
+            comm->all_reduce_f32_pair(d_b, n_db_b, nullptr, 0, true, stream2) != SPULE_OK ||
+            comm->all_reduce_f32_pair(d_a, n_lg_a, nullptr, 0, true, stream) != SPULE_OK ||
+            comm->all_reduce_f32_pair(d_b, n_lg_b, nullptr, 0, true, stream2) != SPULE_OK ||
+            comm->barrier() != SPULE_OK) {
+            (void)hipStreamDestroy(stream2);
+            return fail("2-stream interleaved all_reduce");
+        }
+        uint64_t tag_s = 0x55AA0000ull + comm->rank();
+        uint64_t tag_r[2] = {};
+        if (comm->all_gather_host(&tag_s, tag_r, sizeof(tag_s)) != SPULE_OK ||
+            tag_r[0] != 0x55AA0000ull || tag_r[1] != 0x55AA0001ull ||
+            hipStreamSynchronize(stream) != hipSuccess ||
+            hipStreamSynchronize(stream2) != hipSuccess ||
+            comm->check_device_error() != SPULE_OK) {
+            (void)hipStreamDestroy(stream2);
+            return fail("2-stream interleaved sync/gather");
+        }
+        (void)hipStreamDestroy(stream2);
+        if (hipMemcpy(g_a.data(), d_a, n_lg_a * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess ||
+            hipMemcpy(g_b.data(), d_b, n_lg_b * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
+            return fail("2-stream D2H");
+        }
+        const uint32_t peer = 1u - comm->rank();
+        for (size_t i = 0; i < n_lg_a; ++i) {
+            float x = h_a[i], y = gen_val(peer, 301, i);
+            if (i < n_db_a) {
+                const float xw = host_bf16_to_f32(host_f32_to_bf16_rne(x));
+                const float yw = host_bf16_to_f32(host_f32_to_bf16_rne(y));
+                x += yw;
+                y += xw;
+            }
+            const float exp_v = x + host_bf16_to_f32(host_f32_to_bf16_rne(y));
+            if (g_a[i] != exp_v) return fail("2-stream d_a mismatch");
+        }
+        for (size_t i = 0; i < n_lg_b; ++i) {
+            float x = h_b[i], y = gen_val(peer, 302, i);
+            if (i < n_db_b) {
+                const float xw = host_bf16_to_f32(host_f32_to_bf16_rne(x));
+                const float yw = host_bf16_to_f32(host_f32_to_bf16_rne(y));
+                x += yw;
+                y += xw;
+            }
+            const float exp_v = x + host_bf16_to_f32(host_f32_to_bf16_rne(y));
+            if (g_b[i] != exp_v) return fail("2-stream d_b mismatch");
+        }
+        if (comm->rank() == 0u) {
+            std::printf("PASS 2-stream async doorbell + host-QP + host-collective interleaving (bit-exact)\n");
         }
     }
 

@@ -56,20 +56,58 @@ pub struct EngineArgs {
     pub rdma_rails: u32,
 }
 
+pub(crate) fn validate_rdma_peer(peer: &str, require_host: bool) -> Result<&str, String> {
+    let s = peer.trim();
+    if s.is_empty() {
+        return Err(if require_host {
+            "--rdma-peer must be non-empty (expected <host>:<port>)".into()
+        } else {
+            "--rdma-peer must be non-empty (expected :port or <host>:<port>)".into()
+        });
+    }
+    let Some((host, port_s)) = s.rsplit_once(':') else {
+        return Err(format!(
+            "invalid --rdma-peer \"{s}\" (expected {}:port)",
+            if require_host { "<host>" } else { "[host]" }
+        ));
+    };
+    if require_host && host.is_empty() {
+        return Err(format!("--rdma-peer \"{s}\" requires a non-empty host on rank 0"));
+    }
+    if host.chars().any(char::is_whitespace) {
+        return Err(format!("invalid --rdma-peer \"{s}\": whitespace in host"));
+    }
+    let port: u16 = port_s
+        .parse()
+        .map_err(|_| format!("invalid --rdma-peer \"{s}\": bad port \"{port_s}\""))?;
+    if port == 0 {
+        return Err(format!("invalid --rdma-peer \"{s}\": port must be 1..=65535"));
+    }
+    Ok(s)
+}
+
 impl EngineArgs {
     pub fn validate(&self) -> Result<(), String> {
+        if self.model.trim().is_empty() {
+            return Err("--model must be non-empty".into());
+        }
         if self.world_size != 1 && self.world_size != 2 {
             return Err(format!(
                 "--world-size must be 1 or 2 (got {})",
                 self.world_size
             ));
         }
-        let peer_non_empty = self
-            .rdma_peer
-            .as_deref()
-            .is_some_and(|p| !p.trim().is_empty());
-        if self.world_size == 2 && !peer_non_empty {
-            return Err("--world-size 2 requires --rdma-peer <host:port>".into());
+        if self.rdma_rails > 2 {
+            return Err(format!(
+                "--rdma-rails must be 0, 1, or 2 (got {})",
+                self.rdma_rails
+            ));
+        }
+        if self.world_size == 2 {
+            let Some(peer) = self.rdma_peer.as_deref() else {
+                return Err("--world-size 2 requires --rdma-peer <host:port>".into());
+            };
+            validate_rdma_peer(peer, true)?;
         }
         if self.world_size == 1 {
             if self.rdma_peer.is_some() {
@@ -103,7 +141,7 @@ impl EngineArgs {
         cfg.max_context = self.max_context;
         cfg.rank = 0;
         cfg.world_size = self.world_size;
-        cfg.rdma_peer = self.rdma_peer.clone();
+        cfg.rdma_peer = self.rdma_peer.as_deref().map(|p| p.trim().to_string());
         cfg.rdma_rails = self.rdma_rails;
         cfg.kv_fp8 = !self.kv_fp16;
         cfg.enable_mtp = self.mtp_drafts > 0;
@@ -213,18 +251,6 @@ pub fn run(args: ServeArgs) -> Result<(), String> {
         .served_model_name
         .clone()
         .unwrap_or_else(|| args.engine.model_name(&files.name));
-    let engine = start_engine(
-        &args.engine,
-        name.clone(),
-        Arc::clone(&files.tokenizer),
-        engine::EngineConfig {
-            prefix_cache_slots: args.prefix_cache_slots,
-            snapshot_block: args.prefix_block,
-            snapshot_min_tokens: args.prefix_min_tokens,
-            queue_capacity: args.queue.max(1),
-            log_requests: !args.quiet,
-        },
-    );
 
     let mut default_kwargs = Map::new();
     if let Some(effort) = &args.reasoning_effort {
@@ -247,6 +273,30 @@ pub fn run(args: ServeArgs) -> Result<(), String> {
             args.host
         ));
     }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("spule-http")
+        .build()
+        .map_err(|e| format!("tokio runtime: {e}"))?;
+    // Bind HTTP listener BEFORE starting the engine thread so EADDRINUSE / bad --host exits
+    // immediately without initiating RDMA handshakes or leaving a TP=2 worker wedged.
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind((args.host.as_str(), args.port)))
+        .map_err(|e| format!("bind {}:{}: {e}", args.host, args.port))?;
+
+    let engine = start_engine(
+        &args.engine,
+        name.clone(),
+        Arc::clone(&files.tokenizer),
+        engine::EngineConfig {
+            prefix_cache_slots: args.prefix_cache_slots,
+            snapshot_block: args.prefix_block,
+            snapshot_min_tokens: args.prefix_min_tokens,
+            queue_capacity: args.queue.max(1),
+            log_requests: !args.quiet,
+        },
+    );
     let state = AppState::new(
         engine.clone(),
         files.prompts,
@@ -263,24 +313,25 @@ pub fn run(args: ServeArgs) -> Result<(), String> {
     );
     let app = router(state);
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name("spule-http")
-        .build()
-        .map_err(|e| format!("tokio runtime: {e}"))?;
-    let result = runtime.block_on(serve(&args.host, args.port, &name, app, engine));
+    let result = runtime.block_on(serve(listener, &name, app, engine));
     // Prompt builds still running are not waited for.
     runtime.shutdown_timeout(Duration::from_secs(1));
     result
 }
 
-async fn serve(host: &str, port: u16, name: &str, app: Router, engine: EngineHandle) -> Result<(), String> {
-    let listener = tokio::net::TcpListener::bind((host, port))
-        .await
-        .map_err(|e| format!("bind {host}:{port}: {e}"))?;
-    let addr = listener
-        .local_addr()
-        .map_err(|e| format!("local address: {e}"))?;
+async fn serve(
+    listener: tokio::net::TcpListener,
+    name: &str,
+    app: Router,
+    engine: EngineHandle,
+) -> Result<(), String> {
+    let addr = match listener.local_addr() {
+        Ok(addr) => addr,
+        Err(e) => {
+            stop_engine(engine).await;
+            return Err(format!("local address: {e}"));
+        }
+    };
     // Token chunks are small: send them at once instead of waiting for Nagle.
     let listener = listener.tap_io(|tcp| {
         let _ = tcp.set_nodelay(true);

@@ -1,3 +1,5 @@
+// Modified by spule-dev (2026): extended WmmaFusedOutput with optional BF16 output
+// and fused W1 -> clamped_relu_sqr -> W2.suh -> hadamard128 -> FP16 epilogues (M5.2).
 #pragma once
 #include "backend.hpp"
 namespace strix_trellis {

@@ -1,3 +1,5 @@
+// Modified by spule-dev (2026): added MultiTransformArgs and input_transform_multi<2..4>
+// for shared-input prefill transforms across 2..4 sibling projections (M5.2).
 #pragma once
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>

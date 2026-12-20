@@ -347,7 +347,7 @@ __global__ __launch_bounds__((Geometry<BM, BN, WM, WN, SwizBk64>::threads)) void
                                 float value = values[j] * __half2float(__ushort_as_half(scales[channel]));
                                 if (bias) value += bias[channel];
                                 float act = 0.0f;
-                                if (value > 0.0f) {
+                                if (!(value <= 0.0f)) {
                                     const float t = (clamp_scale > 0.0f)
                                                         ? (clamp_scale * tanhf(value / clamp_scale))
                                                         : value;
@@ -498,7 +498,7 @@ hipError_t launch_bits(const DeviceWeights& w, const _Float16* input, float* par
 } // namespace
 
 // Measured policy (7 EAQ tensors x M128-4096, cb2 K5/K6, every tile; README per-rank shapes
-// confirmed in the final ABA) plus single-buffered 512-thread 256x128 tile (id 8, 30 KiB LDS)
+// confirmed in the final ABA) plus single-buffered 512-thread 256x128 tile (id 8, 48 KiB LDS)
 // for rows >= 256. -1 = keep wmma_core (rows < 32).
 int policy_tile(const DeviceWeights& w, int rows, int splits) {
     if (rows < 32 || w.codebook != 2 || w.bits < 2 || w.bits > 8) return -1;
@@ -609,6 +609,15 @@ hipError_t launch_wmma_tiled(const DeviceWeights& w, const _Float16* input, floa
     if (tile < 0) tile = wmma_tiled::policy_tile(w, rows, splits);
     if (tile < 0 || tile >= wmma_tiled::config_count) return hipErrorNotSupported;
     if (w.output % wmma_tiled::configs[tile].bn) return hipErrorNotSupported;   // whole N blocks only
+    if (fused) {
+        const bool has_relu2 = (fused->relu2_out_f16 != nullptr) || (fused->w2_suh != nullptr);
+        if (has_relu2 && (!fused->relu2_out_f16 || !fused->w2_suh || fused->output || fused->output_bf16)) {
+            return hipErrorNotSupported;
+        }
+        if (fused->output_bf16 && (fused->output || fused->beta != 0.0f)) {
+            return hipErrorNotSupported;
+        }
+    }
     if (fused && (fused->output || fused->output_bf16 || (fused->relu2_out_f16 && fused->w2_suh))) {
         if (!wmma_tiled_fuses_output(w, rows, splits, tile)) return hipErrorNotSupported;
     } else if (!partial) return hipErrorNotSupported;

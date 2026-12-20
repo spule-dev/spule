@@ -208,5 +208,44 @@ mod tests {
             panic!("expected serve");
         };
         assert!(args.engine.validate().is_err());
+
+        for bad in [
+            vec!["spule", "serve", "--model", "", "--world-size", "1"],
+            vec!["spule", "serve", "--model", "/m", "--world-size", "0"],
+            vec!["spule", "serve", "--model", "/m", "--world-size", "1", "--rdma-rails", "1"],
+            vec!["spule", "serve", "--model", "/m", "--world-size", "2", "--rdma-peer", "   "],
+            vec!["spule", "serve", "--model", "/m", "--world-size", "2", "--rdma-peer", ":29500"],
+            vec!["spule", "serve", "--model", "/m", "--world-size", "2", "--rdma-peer", "node2:0"],
+            vec!["spule", "serve", "--model", "/m", "--world-size", "2", "--rdma-peer", "node2:29500", "--rdma-rails", "3"],
+        ] {
+            let cli = Cli::try_parse_from(bad).expect("parse bad case");
+            let Commands::Serve(args) = cli.command else {
+                panic!("expected serve");
+            };
+            assert!(args.engine.validate().is_err());
+        }
+
+        let cli = Cli::try_parse_from([
+            "spule",
+            "bench",
+            "--model",
+            "/m",
+            "--world-size",
+            "2",
+            "--rdma-peer",
+            " node2:29500 ",
+            "--rdma-rails",
+            "2",
+        ])
+        .expect("parse bench tp2");
+        let Commands::Bench(args) = cli.command else {
+            panic!("expected bench");
+        };
+        args.engine.validate().expect("valid bench tp2");
+        let cfg = args.engine.engine_config();
+        assert_eq!(cfg.world_size, 2);
+        assert_eq!(cfg.rank, 0);
+        assert_eq!(cfg.rdma_peer.as_deref(), Some("node2:29500"));
+        assert_eq!(cfg.rdma_rails, 2);
     }
 }

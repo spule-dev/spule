@@ -1457,11 +1457,12 @@ bool run_m52_prefill_fusions(strix_context ctx) {
                  strix_trellis::linear_workspace_bytes(w_down.dw, rows)));
 
     DevBuf d_x, d_y1_ref, d_y2_ref, d_y3_ref, d_y1_got, d_y2_got, d_y3_got;
-    DevBuf d_bf16, d_ws, d_mid_f16, d_ffn_ref, d_ffn_got, d_act, d_gate, d_gate_bf16, d_norm;
+    DevBuf d_bf16, d_ws, d_outs_f16, d_mid_f16, d_ffn_ref, d_ffn_got, d_act, d_gate, d_gate_bf16, d_norm;
     ok = d_x.alloc(x_bytes) && d_y1_ref.alloc(mid_bytes) && d_y2_ref.alloc(mid_bytes) &&
          d_y3_ref.alloc(mid_bytes) && d_y1_got.alloc(mid_bytes) && d_y2_got.alloc(mid_bytes) &&
          d_y3_got.alloc(mid_bytes) && d_bf16.alloc(static_cast<size_t>(rows) * Mid * 2u) &&
-         d_ws.alloc(ws_bytes) && d_mid_f16.alloc(mid_f16_bytes) && d_ffn_ref.alloc(out_bytes) &&
+         d_ws.alloc(ws_bytes) && d_outs_f16.alloc(f16_stride * 3u) &&
+         d_mid_f16.alloc(mid_f16_bytes) && d_ffn_ref.alloc(out_bytes) &&
          d_ffn_got.alloc(out_bytes) && d_act.alloc(mid_bytes) && d_gate.alloc(mid_bytes) &&
          d_gate_bf16.alloc(static_cast<size_t>(rows) * Mid * 2u) &&
          d_norm.alloc(static_cast<size_t>(Mid) * sizeof(float)) &&
@@ -1474,12 +1475,13 @@ bool run_m52_prefill_fusions(strix_context ctx) {
         ok &= strix_trellis::launch_linear(w3.dw, d_x.f(), d_y3_ref.f(), rows, d_ws.p, nullptr, 1.f, 0.f, true) == hipSuccess;
         const uint16_t* suhs[3] = {w1.dw.suh, w2.dw.suh, w3.dw.suh};
         void* outs_f16[3] = {
-            d_ws.p,
-            static_cast<char*>(d_ws.p) + f16_stride,
-            static_cast<char*>(d_ws.p) + 2u * f16_stride,
+            d_outs_f16.p,
+            static_cast<char*>(d_outs_f16.p) + f16_stride,
+            static_cast<char*>(d_outs_f16.p) + 2u * f16_stride,
         };
         ok &= strix_trellis::launch_input_transform_multi(d_x.f(), suhs, outs_f16, 3, I, rows, nullptr) == hipSuccess;
-        ok &= strix_trellis::launch_linear_pretransformed(w1.dw, outs_f16[0], d_y1_got.f(), rows, d_ws.p, nullptr, 1.f, 0.f) == hipSuccess;
+        void* ws_or_null = strix_trellis::linear_pretransformed_no_partial(w1.dw, rows) ? nullptr : d_ws.p;
+        ok &= strix_trellis::launch_linear_pretransformed(w1.dw, outs_f16[0], d_y1_got.f(), rows, ws_or_null, nullptr, 1.f, 0.f) == hipSuccess;
         ok &= strix_trellis::launch_linear_pretransformed(w2.dw, outs_f16[1], d_y2_got.f(), rows, d_ws.p, nullptr, 1.f, 0.f) == hipSuccess;
         ok &= strix_trellis::launch_linear_pretransformed(w3.dw, outs_f16[2], d_y3_got.f(), rows, d_ws.p, nullptr, 1.f, 0.f) == hipSuccess;
         // 2) launch_linear_pretransformed_bf16 vs FP32 rounded to BF16 RNE

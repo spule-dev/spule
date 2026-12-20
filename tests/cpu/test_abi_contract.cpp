@@ -112,6 +112,9 @@ int main() {
         wcfg.rdma_peer = "";
         SPULE_CHECK(spule_run_worker(&wcfg) == SPULE_ERR_INVALID_ARG);
         wcfg.rdma_peer = ":29500";
+        wcfg.rdma_rails = 3u;
+        SPULE_CHECK(spule_run_worker(&wcfg) == SPULE_ERR_INVALID_ARG);
+        wcfg.rdma_rails = 0u;
 
         wcfg.model_path = "stub://m0";
         SPULE_CHECK(spule_run_worker(&wcfg) == SPULE_ERR_NOT_IMPLEMENTED);
@@ -119,6 +122,18 @@ int main() {
         SPULE_CHECK(spule_run_worker(&wcfg) == SPULE_ERR_IO);
     }
     cfg.rank = 0;
+    cfg.rdma_peer = nullptr;
+
+    // Invalid rdma_rails values
+    cfg.world_size = 1;
+    cfg.rdma_rails = 1u;
+    cfg.model_path = "stub://m0";
+    SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_INVALID_ARG);
+    cfg.world_size = 2;
+    cfg.rdma_peer = "node2:29500";
+    cfg.rdma_rails = 3u;
+    SPULE_CHECK(spule_open(&cfg, &engine) == SPULE_ERR_INVALID_ARG);
+    cfg.rdma_rails = 0u;
     cfg.rdma_peer = nullptr;
 
     // Non-existent model path returns I/O error

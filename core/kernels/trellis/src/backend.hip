@@ -219,6 +219,7 @@ hipError_t launch_linear_fused_w1_relu2(const DeviceWeights& w1,const DeviceWeig
     void* workspace,hipStream_t stream) {
     if(rows==0) return hipSuccess;
     if(!input || !out_w2_transformed_f16 || !workspace ||
+       (reinterpret_cast<uintptr_t>(workspace)&15u)!=0u ||
        (reinterpret_cast<uintptr_t>(out_w2_transformed_f16)&15u)!=0u ||
        !linear_fused_w1_relu2_eligible(w1,w2,rows)) return hipErrorNotSupported;
     const size_t bytes=linear_workspace_bytes(w1,rows);
@@ -237,12 +238,14 @@ hipError_t launch_linear_fused_w1_relu2(const DeviceWeights& w1,const DeviceWeig
 hipError_t launch_linear_pretransformed(const DeviceWeights& w,const void* transformed_f16,
     float* output,int rows,void* workspace,hipStream_t stream,float alpha,float beta) {
     if(rows==0) return hipSuccess;
-    if(!transformed_f16 || !output || !workspace ||
+    if(!transformed_f16 || !output ||
        (reinterpret_cast<uintptr_t>(transformed_f16)&15u)!=0u) return hipErrorInvalidValue;
     const size_t bytes=linear_workspace_bytes(w,rows);
     if(bytes==SIZE_MAX || w.bits<1 || w.bits>8 || w.codebook<0 || w.codebook>2) return hipErrorInvalidValue;
     const auto* transformed=reinterpret_cast<const _Float16*>(transformed_f16);
-    auto* partial=reinterpret_cast<float*>(reinterpret_cast<char*>(workspace)+align256(size_t(rows)*w.input*2));
+    float* partial=workspace
+        ? reinterpret_cast<float*>(reinterpret_cast<char*>(workspace)+align256(size_t(rows)*w.input*2))
+        : nullptr;
     const int splits=linear_split_count(w,rows);
     hipError_t status=hipErrorNotSupported;
     if(wmma_tiled_enabled()) {
@@ -254,9 +257,13 @@ hipError_t launch_linear_pretransformed(const DeviceWeights& w,const void* trans
             status=launch_wmma_tiled(w,transformed,partial,rows,splits,stream,&fused_out);
             if(status!=hipErrorNotSupported) return status;
         }
+        if(!partial) return hipErrorInvalidValue;
         status=launch_wmma_tiled(w,transformed,partial,rows,splits,stream);
     }
-    if(status==hipErrorNotSupported) status=launch_wmma_core(w,transformed,partial,rows,splits,stream);
+    if(status==hipErrorNotSupported) {
+        if(!partial) return hipErrorInvalidValue;
+        status=launch_wmma_core(w,transformed,partial,rows,splits,stream);
+    }
     if(status!=hipSuccess) return status;
     output_transform<<<(size_t(rows)*(w.output/128)+3)/4,128,0,stream>>>(partial,w.svh,w.bias,output,w.output,rows,splits,alpha,beta);
     return hipGetLastError();
@@ -268,6 +275,7 @@ hipError_t launch_linear_pretransformed_bf16(const DeviceWeights& w,const void* 
     if(!transformed_f16 || !output_bf16 || (reinterpret_cast<uintptr_t>(transformed_f16)&15u)!=0u)
         return hipErrorInvalidValue;
     if(!linear_pretransformed_bf16_eligible(w,rows)) return hipErrorNotSupported;
+    if(linear_workspace_bytes(w,rows)==SIZE_MAX) return hipErrorInvalidValue;
     WmmaFusedOutput fused_out{};
     fused_out.output_bf16=output_bf16;
     fused_out.alpha=alpha;
@@ -288,10 +296,14 @@ hipError_t launch_input_transform_multi(const float* input,const uint16_t* const
         args.suhs[i]=suhs[i];
         args.outs[i]=reinterpret_cast<_Float16*>(outs_f16[i]);
     }
-    const size_t blocks=(size_t(rows)*(input_size/128)+3)/4;
-    if(count==2) input_transform_multi<2><<<blocks,128,0,stream>>>(input,args,input_size,rows);
-    else if(count==3) input_transform_multi<3><<<blocks,128,0,stream>>>(input,args,input_size,rows);
-    else input_transform_multi<4><<<blocks,128,0,stream>>>(input,args,input_size,rows);
+    const size_t groups_per_row=static_cast<size_t>(input_size)/128u;
+    if(static_cast<size_t>(rows)>SIZE_MAX/groups_per_row) return hipErrorInvalidValue;
+    const size_t total_groups=static_cast<size_t>(rows)*groups_per_row;
+    const size_t blocks=(total_groups+3u)/4u;
+    if(blocks>UINT32_MAX) return hipErrorInvalidValue;
+    if(count==2) input_transform_multi<2><<<static_cast<uint32_t>(blocks),128,0,stream>>>(input,args,input_size,rows);
+    else if(count==3) input_transform_multi<3><<<static_cast<uint32_t>(blocks),128,0,stream>>>(input,args,input_size,rows);
+    else input_transform_multi<4><<<static_cast<uint32_t>(blocks),128,0,stream>>>(input,args,input_size,rows);
     return hipGetLastError();
 }
 }

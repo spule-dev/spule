@@ -38,6 +38,9 @@ __device__ __forceinline__ float wave32_sum(float v) {
 
 __device__ __forceinline__ std::uint16_t float_to_bf16_rne(float f) {
     std::uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return static_cast<std::uint16_t>((u >> 16) | 0x0040u);
+    }
     const std::uint32_t lsb = (u >> 16) & 1u;
     u += 0x7fffu + lsb;
     return static_cast<std::uint16_t>(u >> 16);
@@ -1309,7 +1312,7 @@ bool launch_gdp_conv1d_silu_impl(const InT* q_in,
                                  float* const* conv_state_base,
                                  std::size_t conv_state_offset) {
     if (n_tokens <= 0) return true;
-    if (conv_k != 4) return false;
+    if (conv_k != 4 || (conv_state == nullptr && conv_state_base == nullptr)) return false;
     const int channels = q_dim + k_dim + v_dim;
     const int blocks = (channels + 255) / 256;
     if (n_tokens >= kConvPrefillTileT && conv_state_base == nullptr &&
@@ -1377,6 +1380,7 @@ bool launch_gdp_conv1d_silu_impl(const InT* q_in,
 
 bool launch_set_ptr(float** dst, float* val, hipStream_t stream) {
     if (!dst) return false;
+    if (val != nullptr && (reinterpret_cast<std::uintptr_t>(val) & 15u) != 0u) return false;
     hipLaunchKernelGGL(set_ptr_kernel, dim3(1), dim3(32), 0, stream, dst, val);
     return hipGetLastError() == hipSuccess;
 }
@@ -1446,7 +1450,10 @@ bool launch_gdp_recurrence(const float* mixed_qkv,
                            float* const* ssm_state_base,
                            std::size_t ssm_state_offset) {
     if (n_tokens <= 0) return true;
-    if (d_state != kGdpD || (v_head_dim % kGdpColChunk) != 0) return false;
+    if (d_state != kGdpD || (v_head_dim % kGdpColChunk) != 0 ||
+        (ssm_state == nullptr && ssm_state_base == nullptr)) {
+        return false;
+    }
     const bool qkv_aligned = (reinterpret_cast<std::uintptr_t>(mixed_qkv) & 15u) == 0u;
     if (ssm_state_base == nullptr && chunk_scratch != nullptr && chunk_scratch->u != nullptr &&
         n_tokens >= GdpChunkScratch::kChunkTokens && step_ssm_out == nullptr &&

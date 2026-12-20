@@ -36,9 +36,11 @@ pub struct WorkerArgs {
     pub rdma_rails: u32,
 }
 
+use crate::serve::validate_rdma_peer;
+
 impl WorkerArgs {
     pub fn validate(&self) -> Result<(), String> {
-        if self.model.is_empty() {
+        if self.model.trim().is_empty() {
             return Err("--model must be non-empty".into());
         }
         if self.world_size != 2 {
@@ -53,9 +55,13 @@ impl WorkerArgs {
                 self.rank
             ));
         }
-        if self.rdma_peer.trim().is_empty() {
-            return Err("--rdma-peer must be non-empty (e.g. :29500)".into());
+        if self.rdma_rails > 2 {
+            return Err(format!(
+                "--rdma-rails must be 0, 1, or 2 (got {})",
+                self.rdma_rails
+            ));
         }
+        validate_rdma_peer(&self.rdma_peer, false)?;
         Ok(())
     }
 
@@ -64,7 +70,7 @@ impl WorkerArgs {
         cfg.max_context = self.max_context;
         cfg.rank = self.rank;
         cfg.world_size = self.world_size;
-        cfg.rdma_peer = Some(self.rdma_peer.clone());
+        cfg.rdma_peer = Some(self.rdma_peer.trim().to_string());
         cfg.rdma_rails = self.rdma_rails;
         cfg.kv_fp8 = !self.kv_fp16;
         cfg.enable_mtp = self.mtp_drafts > 0;
@@ -146,5 +152,22 @@ mod tests {
         let mut args = sample_args();
         args.model = String::new();
         assert!(args.validate().is_err());
+
+        let mut args = sample_args();
+        args.rdma_rails = 3;
+        assert!(args.validate().is_err());
+
+        let mut args = sample_args();
+        args.rdma_peer = "no_colon_port".into();
+        assert!(args.validate().is_err());
+
+        let mut args = sample_args();
+        args.rdma_peer = ":0".into();
+        assert!(args.validate().is_err());
+
+        let mut args = sample_args();
+        args.rdma_peer = "  :29500  ".into();
+        args.validate().expect("trimmed peer valid");
+        assert_eq!(args.engine_config().rdma_peer.as_deref(), Some(":29500"));
     }
 }

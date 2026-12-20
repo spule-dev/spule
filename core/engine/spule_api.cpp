@@ -179,6 +179,9 @@ SpuleStatus spule_open(const SpuleEngineConfig* cfg, SpuleEngine** out) {
         if (cfg->rank >= cfg->world_size) {
             return SPULE_ERR_INVALID_ARG;
         }
+        if (cfg->rdma_rails > 2u || (cfg->world_size == 1u && cfg->rdma_rails != 0u)) {
+            return SPULE_ERR_INVALID_ARG;
+        }
         if (std::strcmp(cfg->model_path, kStubModelUri) == 0) {
             if (cfg->world_size == 2) {
                 return SPULE_ERR_NOT_IMPLEMENTED;
@@ -357,7 +360,8 @@ SpuleStatus spule_run_worker(const SpuleEngineConfig* cfg) {
         }
         if (cfg->model_path == nullptr || cfg->model_path[0] == '\0' ||
             cfg->world_size != 2u || cfg->rank != 1u ||
-            cfg->rdma_peer == nullptr || cfg->rdma_peer[0] == '\0') {
+            cfg->rdma_peer == nullptr || cfg->rdma_peer[0] == '\0' ||
+            cfg->rdma_rails > 2u) {
             return SPULE_ERR_INVALID_ARG;
         }
         if (std::strcmp(cfg->model_path, kStubModelUri) == 0) {
@@ -648,9 +652,15 @@ SpuleStatus spule_prefill(
         }
         session->position = session->nemochonk->pos;
         if (sent_rpc && session->engine->leader) {
+            if (!is_benign_status(st)) {
+                session->nemochonk->poisoned = true;
+                session->engine->nemochonk->poison();
+                session->engine->leader->mark_broken();
+                return st;
+            }
             std::string rep_err;
             const SpuleStatus wst = session->engine->leader->recv_reply(rep_err);
-            if (wst != st || !is_benign_status(st) || !is_benign_status(wst)) {
+            if (wst != st || !is_benign_status(wst)) {
                 if (wst != SPULE_OK && wst != SPULE_ERR_CANCELLED) {
                     std::fprintf(stderr, "spule_prefill worker failed: %s\n", rep_err.c_str());
                 }
@@ -762,9 +772,15 @@ SpuleStatus spule_decode_step(
         }
         session->position = session->nemochonk->pos;
         if (sent_rpc && session->engine->leader) {
+            if (!is_benign_status(st)) {
+                session->nemochonk->poisoned = true;
+                session->engine->nemochonk->poison();
+                session->engine->leader->mark_broken();
+                return st;
+            }
             std::string rep_err;
             const SpuleStatus wst = session->engine->leader->recv_reply(rep_err);
-            if (wst != st || !is_benign_status(st) || !is_benign_status(wst)) {
+            if (wst != st || !is_benign_status(wst)) {
                 if (wst != SPULE_OK && wst != SPULE_ERR_CANCELLED) {
                     std::fprintf(stderr, "spule_decode_step worker failed: %s\n", rep_err.c_str());
                 }

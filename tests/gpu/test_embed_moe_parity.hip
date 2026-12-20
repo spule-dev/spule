@@ -275,7 +275,8 @@ bool test_synth_moe(
     float clamp_scale,
     float routed_scale,
     hipStream_t stream,
-    bool shared_suh = false) {
+    bool shared_suh = false,
+    bool skewed_routing = false) {
     uint64_t rng = 0xBEEF0001ull ^ (static_cast<uint64_t>(I) << 20) ^
                    (static_cast<uint64_t>(E) << 8) ^ static_cast<uint64_t>(T);
 
@@ -376,16 +377,39 @@ bool test_synth_moe(
 
     std::vector<int32_t> h_ids(static_cast<size_t>(T) * top_k);
     std::vector<float> h_wts(static_cast<size_t>(T) * top_k);
-    for (int t = 0; t < T; ++t) {
-        float sum = 0.0f;
-        for (int s = 0; s < top_k; ++s) {
-            h_ids[static_cast<size_t>(t) * top_k + s] = (t * 3 + s * 5 + 1) % E;
-            const float w = 0.1f + 0.9f * static_cast<float>(splitmix64(rng) & 255u) / 255.0f;
-            h_wts[static_cast<size_t>(t) * top_k + s] = w;
-            sum += w;
+    if (skewed_routing && E == 6 && top_k == 2 && T == 500) {
+        // Populate all 3 multi-bucket queues simultaneously plus an empty expert:
+        // e=0: 300 (t256+t64), e=1: 360 (t256+t128), e=2: 200 (t256), e=3: 100 (t128), e=4: 40 (t64), e=5: 0.
+        const int target_counts[6] = {300, 360, 200, 100, 40, 0};
+        std::vector<int32_t> flat;
+        flat.reserve(static_cast<size_t>(T) * top_k);
+        for (int e = 0; e < 6; ++e) {
+            for (int c = 0; c < target_counts[e]; ++c) flat.push_back(e);
         }
-        for (int s = 0; s < top_k; ++s) {
-            h_wts[static_cast<size_t>(t) * top_k + s] /= sum;
+        for (int t = 0; t < T; ++t) {
+            h_ids[static_cast<size_t>(t) * 2 + 0] = flat[t];
+            h_ids[static_cast<size_t>(t) * 2 + 1] = flat[T + t];
+            float sum = 0.0f;
+            for (int s = 0; s < 2; ++s) {
+                const float w = 0.1f + 0.9f * static_cast<float>(splitmix64(rng) & 255u) / 255.0f;
+                h_wts[static_cast<size_t>(t) * 2 + s] = w;
+                sum += w;
+            }
+            h_wts[static_cast<size_t>(t) * 2 + 0] /= sum;
+            h_wts[static_cast<size_t>(t) * 2 + 1] /= sum;
+        }
+    } else {
+        for (int t = 0; t < T; ++t) {
+            float sum = 0.0f;
+            for (int s = 0; s < top_k; ++s) {
+                h_ids[static_cast<size_t>(t) * top_k + s] = (t * 3 + s * 5 + 1) % E;
+                const float w = 0.1f + 0.9f * static_cast<float>(splitmix64(rng) & 255u) / 255.0f;
+                h_wts[static_cast<size_t>(t) * top_k + s] = w;
+                sum += w;
+            }
+            for (int s = 0; s < top_k; ++s) {
+                h_wts[static_cast<size_t>(t) * top_k + s] /= sum;
+            }
         }
     }
 
@@ -862,9 +886,16 @@ int main(int argc, char** argv) {
         "synth_moe_multichunk_gridstride_t4", 1024, 4608, 32, std::vector<int>(32, 4), 8, 4, 16.0f, 3.16f, stream, true);
     all_ok &= test_synth_moe(
         "synth_moe_multichunk_r8_t6", 512, 256, 4, std::vector<int>(4, 4), 2, 6, 16.0f, 3.16f, stream);
-    // M5.2 regression: 3-bucket multi-sort (BM=256 BK=64 swizzled + BM=128 + BM=64)
+    // M5.2/M5.5 regressions: skewed 3-bucket multi-sort (t256+t128+t64+empty, shared_suh=false/true)
+    // and single-bucket BM=128 single-buf (avg_rows=70 in 56..79)
     all_ok &= test_synth_moe(
         "synth_moe_3bucket_bk64_t400", 128, 256, 4, std::vector<int>(4, 4), 2, 400, 16.0f, 3.16f, stream);
+    all_ok &= test_synth_moe(
+        "synth_moe_3bucket_skewed_t500", 128, 256, 6, std::vector<int>(6, 4), 2, 500, 16.0f, 3.16f, stream, false, true);
+    all_ok &= test_synth_moe(
+        "synth_moe_3bucket_skewed_shared_t500", 128, 256, 6, std::vector<int>(6, 4), 2, 500, 16.0f, 3.16f, stream, true, true);
+    all_ok &= test_synth_moe(
+        "synth_moe_bm128_single_t140", 128, 256, 4, std::vector<int>(4, 4), 2, 140, 16.0f, 3.16f, stream);
 
     if (!real_model_dir.empty()) {
         all_ok &= test_real_model(real_model_dir, stream);

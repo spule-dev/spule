@@ -645,9 +645,13 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
     }
     prefill_chunk_ = std::min<uint32_t>(
         prefill_chunk_, std::max<uint32_t>(max_context_, static_cast<uint32_t>(kMaxVerifyTokens)));
-    if (const char* env_prof = std::getenv("SPULE_PROFILE")) {
-        profile_enabled_ = (env_prof[0] != '\0' && std::strcmp(env_prof, "0") != 0);
-    }
+    auto env_flag_true = [](const char* name) -> bool {
+        const char* v = std::getenv(name);
+        if (!v || !v[0]) return false;
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "false") != 0 &&
+               std::strcmp(v, "FALSE") != 0;
+    };
+    profile_enabled_ = env_flag_true("SPULE_PROFILE");
     telemetry_level_ = 0;
     if (const char* env_tel = std::getenv("SPULE_TELEMETRY")) {
         errno = 0;
@@ -657,39 +661,14 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
             telemetry_level_ = static_cast<int>(std::min<long>(v, 2L));
         }
     }
-    use_graphs_ = !profile_enabled_;
-    if (const char* env_ng = std::getenv("SPULE_NO_GRAPHS")) {
-        if (env_ng[0] != '\0' && std::strcmp(env_ng, "0") != 0) {
-            use_graphs_ = false;
-        }
-    }
+    use_graphs_ = !profile_enabled_ && !env_flag_true("SPULE_NO_GRAPHS");
     if (tp_size_ > 1u && !comm_->supports_graph_capture()) {
         use_graphs_ = false;
     }
-    use_aux_stream_ = !profile_enabled_;
-    if (const char* env_na = std::getenv("SPULE_NO_AUX_STREAM")) {
-        if (env_na[0] != '\0' && std::strcmp(env_na, "0") != 0) {
-            use_aux_stream_ = false;
-        }
-    }
-    use_gdp_group_ = true;
-    if (const char* env_gg = std::getenv("SPULE_NO_GDP_GROUP")) {
-        if (env_gg[0] != '\0' && std::strcmp(env_gg, "0") != 0) {
-            use_gdp_group_ = false;
-        }
-    }
-    use_prologue_fusion_ = true;
-    if (const char* env_fp = std::getenv("SPULE_NO_PROLOGUE_FUSION")) {
-        if (env_fp[0] != '\0' && std::strcmp(env_fp, "0") != 0) {
-            use_prologue_fusion_ = false;
-        }
-    }
-    use_q1s_draft_ = true;
-    if (const char* env_nq = std::getenv("SPULE_NO_Q1S_DRAFT")) {
-        if (env_nq[0] != '\0' && std::strcmp(env_nq, "0") != 0) {
-            use_q1s_draft_ = false;
-        }
-    }
+    use_aux_stream_ = !profile_enabled_ && !env_flag_true("SPULE_NO_AUX_STREAM");
+    use_gdp_group_ = !env_flag_true("SPULE_NO_GDP_GROUP");
+    use_prologue_fusion_ = !env_flag_true("SPULE_NO_PROLOGUE_FUSION");
+    use_q1s_draft_ = !env_flag_true("SPULE_NO_Q1S_DRAFT");
     mtp_adaptive_ = true;
     if (const char* env_ma = std::getenv("SPULE_MTP_ADAPTIVE")) {
         if (env_ma[0] != '\0') {
@@ -1546,15 +1525,23 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
     }
     gdp_chunk_scratch_.max_chunks = max_chunks;
 
-    const size_t conv_elems = static_cast<size_t>(cfg_.conv_kernel_size - 1u) * gdp_channels_;
-    const size_t ssm_elems =
-        static_cast<size_t>(local_gdp_heads_) * cfg_.qk_head_dim * cfg_.v_head_dim;
-    gdp_conv_stride_floats_ = (conv_elems + 63u) & ~size_t(63u);  // 256-byte aligned
-    gdp_ssm_stride_floats_ = (ssm_elems + 63u) & ~size_t(63u);    // 256-byte aligned
-    gdp_ssm_base_floats_ = static_cast<size_t>(n_gdp_) * gdp_conv_stride_floats_;
-    gdp_blob_bytes_ =
-        static_cast<size_t>(n_gdp_) * (gdp_conv_stride_floats_ + gdp_ssm_stride_floats_) * sizeof(float);
-    if (!alloc_dev(d_active_gdp_blob_, 1u, false, err) ||
+    gdp_conv_stride_floats_ = 0u;
+    gdp_ssm_stride_floats_ = 0u;
+    gdp_ssm_base_floats_ = 0u;
+    gdp_blob_bytes_ = 0u;
+    if (n_gdp_ > 0u) {
+        const size_t conv_elems =
+            (cfg_.conv_kernel_size > 1u ? static_cast<size_t>(cfg_.conv_kernel_size - 1u) : 0u) *
+            gdp_channels_;
+        const size_t ssm_elems =
+            static_cast<size_t>(local_gdp_heads_) * cfg_.qk_head_dim * cfg_.v_head_dim;
+        gdp_conv_stride_floats_ = (conv_elems + 63u) & ~size_t(63u);  // 256-byte aligned
+        gdp_ssm_stride_floats_ = (ssm_elems + 63u) & ~size_t(63u);    // 256-byte aligned
+        gdp_ssm_base_floats_ = static_cast<size_t>(n_gdp_) * gdp_conv_stride_floats_;
+        gdp_blob_bytes_ =
+            static_cast<size_t>(n_gdp_) * (gdp_conv_stride_floats_ + gdp_ssm_stride_floats_) * sizeof(float);
+    }
+    if (!alloc_dev(d_active_gdp_blob_, 1u, true, err) ||
         !alloc_dev(d_active_last_hidden_, D, false, err)) {
         return false;
     }
@@ -2952,6 +2939,10 @@ bool NemoChonkEngine::ensure_trunk_graphs(
 
 bool NemoChonkEngine::bind_graph_session(const NemoChonkSession& session, std::string& err) {
     if (n_gdp_ == 0u) return true;
+    if (session.d_gdp_blob == nullptr) {
+        err = "cannot bind shared HIP graph to session with null GDP state blob";
+        return false;
+    }
     if (active_gdp_blob_ptr_ == session.d_gdp_blob) return true;
     if (!kernels::launch_set_ptr(d_active_gdp_blob_, session.d_gdp_blob, stream_)) {
         active_gdp_blob_ptr_ = nullptr;
@@ -2965,13 +2956,15 @@ bool NemoChonkEngine::bind_graph_session(const NemoChonkSession& session, std::s
 bool NemoChonkEngine::warmup_graphs_if_needed(std::string& err) {
     if (!use_graphs_) return true;
     const size_t ar_elem_bytes = rdma_wire_bf16_ ? sizeof(uint16_t) : sizeof(float);
+    const size_t max_single_ar =
+        std::max<size_t>(cfg_.hidden_size, cfg_.moe_expert_latent_dim);
     auto trunk_comm_ok = [&](int r) -> bool {
         if (tp_size_ <= 1u) return true;
         if (!comm_->supports_graph_capture()) return false;
         const size_t max_elems =
             static_cast<size_t>(r) *
             (aux_stream_enabled()
-                 ? static_cast<size_t>(cfg_.hidden_size)
+                 ? max_single_ar
                  : (static_cast<size_t>(cfg_.hidden_size) +
                     static_cast<size_t>(cfg_.moe_expert_latent_dim)));
         return max_elems <= comm_->graph_max_bytes() / ar_elem_bytes;
@@ -2987,7 +2980,7 @@ bool NemoChonkEngine::warmup_graphs_if_needed(std::string& err) {
                 return false;
             }
         }
-        const size_t mtp_ar_bytes = static_cast<size_t>(cfg_.hidden_size) * ar_elem_bytes;
+        const size_t mtp_ar_bytes = max_single_ar * ar_elem_bytes;
         const bool mtp_comm_ok =
             (tp_size_ <= 1u) ||
             (comm_->supports_graph_capture() && mtp_ar_bytes <= comm_->graph_max_bytes());
@@ -3015,10 +3008,12 @@ bool NemoChonkEngine::forward_trunk_decode(
     std::string& err) {
     const int pos0 = static_cast<int>(session.pos);
     const size_t ar_elem_bytes = rdma_wire_bf16_ ? sizeof(uint16_t) : sizeof(float);
+    const size_t max_single_ar =
+        std::max<size_t>(cfg_.hidden_size, cfg_.moe_expert_latent_dim);
     const size_t max_graph_ar_elems =
         static_cast<size_t>(n_tokens) *
         (aux_stream_enabled()
-             ? static_cast<size_t>(cfg_.hidden_size)
+             ? max_single_ar
              : (static_cast<size_t>(cfg_.hidden_size) +
                 static_cast<size_t>(cfg_.moe_expert_latent_dim)));
     const bool comm_graph_ok =
@@ -3845,11 +3840,18 @@ bool NemoChonkEngine::forward_trunk_chunk(
         err = "record_gdp_steps invalid n_tokens or unallocated rollback buffers";
         return false;
     }
+    const size_t ar_elem_bytes = rdma_wire_bf16_ ? sizeof(uint16_t) : sizeof(float);
+    // Gate TP=2 prefill overlap so d_upd_ uses the blocking host-QP path (never racing two
+    // non-blocking GPU-doorbell kernels on stream_ and aux_stream_ for small 9..21 token chunks).
+    const bool upd_uses_doorbell =
+        (tp_size_ > 1u) && comm_->supports_graph_capture() &&
+        (static_cast<size_t>(n_tokens) * static_cast<size_t>(D) * ar_elem_bytes <=
+         comm_->graph_max_bytes());
     for (size_t il = 0; il < layers_.size(); ++il) {
         const TrunkLayer& L = layers_[il];
         const bool tp_prefill_overlap =
             (tp_size_ > 1u) && (n_tokens > kMaxVerifyTokens) &&
-            (L.spec.ffn == loader::FfnType::Moe) && aux_stream_enabled();
+            (L.spec.ffn == loader::FfnType::Moe) && aux_stream_enabled() && !upd_uses_doorbell;
         if (L.spec.mixer == loader::MixerType::Gdp) {
             strix_trellis::DeviceWeights dw_o{};
             const bool use_o_pretransform =
@@ -4386,7 +4388,8 @@ bool NemoChonkEngine::forward_mtp_greedy(
     else if (d_h_in == d_mtp_h_b_) front_slot = 2;
 
     const size_t mtp_ar_bytes =
-        static_cast<size_t>(D) * (rdma_wire_bf16_ ? sizeof(uint16_t) : sizeof(float));
+        std::max<size_t>(static_cast<size_t>(D), static_cast<size_t>(cfg_.moe_expert_latent_dim)) *
+        (rdma_wire_bf16_ ? sizeof(uint16_t) : sizeof(float));
     const bool mtp_graph_ok =
         use_graphs_ &&
         (tp_size_ <= 1u ||

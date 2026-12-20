@@ -26,6 +26,8 @@ struct GdpChunkScratch {
 
 // Sets *dst = val asynchronously on stream (1-thread GPU write, zero host-stack hazard).
 // Used to rebind shared engine-owned HIP graphs to a session's contiguous GDP state blob.
+// Precondition: when val != nullptr, val must be 16-byte aligned (required for indirect float4
+// access in launch_gdp_recurrence).
 bool launch_set_ptr(float** dst, float* val, hipStream_t stream);
 
 // Concatenates q [N, q_dim], k [N, k_dim], v [N, v_dim] -> channels = q_dim+k_dim+v_dim,
@@ -36,6 +38,9 @@ bool launch_set_ptr(float** dst, float* val, hipStream_t stream);
 // (skipping t == n_tokens - 1 when update_state == true, since conv_state already holds it).
 // If step_mixed_out != nullptr and n_tokens > 2, saves post-conv mixed_out for replay
 // tokens t in [1, n_tokens - 2] at layout [n_tokens - 2, channels].
+// If conv_state_base != nullptr, resolves conv_state at execution time as
+// (*conv_state_base) + conv_state_offset (offset in float elements) and bypasses the 2D tiled
+// prefill path. At least one of conv_state or conv_state_base must be non-null.
 bool launch_gdp_conv1d_silu(const float* q_in,
                             const float* k_in,
                             const float* v_in,
@@ -88,6 +93,10 @@ bool launch_gdp_conv1d_silu_bf16(const std::uint16_t* q_in,
 // and step_beta_out [n_tokens-2, H, P] for tokens t in [1, n_tokens - 2] so rollback can replay.
 // If chunk_scratch != nullptr and n_tokens >= 16 (with step_ssm_out/step_alpha_out/step_beta_out
 // all nullptr, n_householder == 3, v_head_dim == 64 on gfx11*), uses chunkwise-parallel WY + WMMA.
+// If ssm_state_base != nullptr, resolves ssm_state at execution time as
+// (*ssm_state_base) + ssm_state_offset (offset in float elements; *ssm_state_base must be
+// 16-byte aligned when (ssm_state_offset & 3) == 0) and bypasses chunkwise-parallel WY.
+// At least one of ssm_state or ssm_state_base must be non-null.
 bool launch_gdp_recurrence(const float* mixed_qkv,
                            const float* alpha_proj,
                            const float* beta_proj,

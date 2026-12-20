@@ -94,10 +94,12 @@ struct RdmaHandshake {
     uint32_t psn_host[kMaxRails] = {};
     uint32_t rkey[kMaxRails] = {};
     uint32_t flags = 0;
+    uint32_t reserved = 0;
     uint64_t remote_base_addr = 0;
     uint64_t model_fingerprint = 0;
     uint8_t gid[kMaxRails][16] = {};
 };
+static_assert(sizeof(RdmaHandshake) == 112u, "RdmaHandshake wire layout must stay 112 bytes");
 
 inline uint64_t now_ns() noexcept {
     return static_cast<uint64_t>(
@@ -368,7 +370,23 @@ bool open_active_usb4_devices(
             cands.push_back({s, list[i]});
         }
     }
-    std::sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) {
+    auto usb4_suffix_num = [](const std::string& name, uint64_t& num_out) -> bool {
+        constexpr const char* kPrefix = "usb4_rdma";
+        constexpr size_t kLen = 9u;
+        if (name.size() <= kLen || name.compare(0u, kLen, kPrefix) != 0) return false;
+        uint64_t val = 0u;
+        for (size_t i = kLen; i < name.size(); ++i) {
+            if (name[i] < '0' || name[i] > '9') return false;
+            val = val * 10u + static_cast<uint64_t>(name[i] - '0');
+        }
+        num_out = val;
+        return true;
+    };
+    std::sort(cands.begin(), cands.end(), [&](const Candidate& a, const Candidate& b) {
+        uint64_t na = 0u, nb = 0u;
+        const bool ha = usb4_suffix_num(a.name, na);
+        const bool hb = usb4_suffix_num(b.name, nb);
+        if (ha && hb && na != nb) return na < nb;
         return a.name < b.name;
     });
 
@@ -500,15 +518,28 @@ public:
         }
 
         // 1. Open active usb4_rdma* device(s) and pick RoCEv2 GIDs (honoring cfg.rails / SPULE_RDMA_RAILS).
+        if (cfg.rails > kMaxRails) {
+            err = "invalid rdma_rails=" + std::to_string(cfg.rails) +
+                  " (expected 0=auto, 1, or " + std::to_string(kMaxRails) + ")";
+            return SPULE_ERR_INVALID_ARG;
+        }
         uint32_t req_rails = cfg.rails;
         if (req_rails == 0u) {
             if (const char* rv = std::getenv("SPULE_RDMA_RAILS"); rv && rv[0]) {
-                const long n = std::strtol(rv, nullptr, 10);
-                if (n > 0) req_rails = static_cast<uint32_t>(n);
+                errno = 0;
+                char* end = nullptr;
+                const long n = std::strtol(rv, &end, 10);
+                if (errno != 0 || end == rv || *end != '\0' || n < 0 ||
+                    n > static_cast<long>(kMaxRails)) {
+                    err = std::string("invalid SPULE_RDMA_RAILS='") + rv +
+                          "' (expected 0, 1, or " + std::to_string(kMaxRails) + ")";
+                    return SPULE_ERR_INVALID_ARG;
+                }
+                req_rails = static_cast<uint32_t>(n);
             }
         }
         const uint32_t max_open =
-            !dev_override.empty() ? 1u : (req_rails == 0u ? kMaxRails : std::min<uint32_t>(req_rails, kMaxRails));
+            !dev_override.empty() ? 1u : (req_rails == 0u ? kMaxRails : req_rails);
         std::vector<OpenedUsb4Rail> opened;
         if (!open_active_usb4_devices(dev_override, max_open, opened, err)) {
             return SPULE_ERR_RDMA;
@@ -522,9 +553,12 @@ public:
         num_rails_ = static_cast<uint32_t>(opened.size());
         ibv_port_attr port_attr[kMaxRails]{};
         ibv_gid local_gid[kMaxRails]{};
+        // Transfer ownership of every opened ibv_context to ctx_[] before any fallible call.
         for (uint32_t r = 0u; r < num_rails_; ++r) {
             ctx_[r] = opened[r].ctx;
             port_attr[r] = opened[r].port_attr;
+        }
+        for (uint32_t r = 0u; r < num_rails_; ++r) {
             if (!select_gid_index(ctx_[r], gid_override, gid_index_[r], local_gid[r], err)) {
                 shutdown();
                 return SPULE_ERR_RDMA;
@@ -563,6 +597,11 @@ public:
                 return SPULE_ERR_HIP;
             }
             unpack_pending_[s] = false;
+        }
+        if (hipEventCreateWithFlags(&ev_doorbell_order_, hipEventDisableTiming) != hipSuccess) {
+            err = "hipEventCreateWithFlags failed for RDMA doorbell ordering";
+            shutdown();
+            return SPULE_ERR_HIP;
         }
 
         auto make_qp = [](ibv_pd* pd, ibv_cq* cq) -> ibv_qp* {
@@ -703,6 +742,45 @@ public:
             shutdown();
             return SPULE_ERR_RDMA;
         }
+        if (remote.remote_base_addr == 0u ||
+            remote.remote_base_addr > UINT64_MAX - static_cast<uint64_t>(kTotalUmaBytes)) {
+            err = "RDMA handshake invalid remote_base_addr";
+            shutdown();
+            return SPULE_ERR_RDMA;
+        }
+        if (remote.qpn_doorbell == 0u) {
+            err = "RDMA handshake invalid zero remote doorbell QPN";
+            shutdown();
+            return SPULE_ERR_RDMA;
+        }
+        for (uint32_t r = 0u; r < num_rails_; ++r) {
+            if (remote.qpn_host[r] == 0u) {
+                err = "RDMA handshake invalid zero remote host QPN on rail " + std::to_string(r);
+                shutdown();
+                return SPULE_ERR_RDMA;
+            }
+            ibv_gid rg{};
+            std::memcpy(rg.raw, remote.gid[r], 16);
+            if (!is_nonzero_gid(rg)) {
+                err = "RDMA handshake zero remote GID on rail " + std::to_string(r);
+                shutdown();
+                return SPULE_ERR_RDMA;
+            }
+            if (std::memcmp(local_gid[r].raw, rg.raw, 16) == 0) {
+                err = "RDMA handshake identical local and remote GID on rail " + std::to_string(r);
+                shutdown();
+                return SPULE_ERR_RDMA;
+            }
+            if (is_ipv4_mapped_gid(local_gid[r]) && is_ipv4_mapped_gid(rg)) {
+                if (local_gid[r].raw[12] != rg.raw[12] || local_gid[r].raw[13] != rg.raw[13] ||
+                    local_gid[r].raw[14] != rg.raw[14]) {
+                    err = "RDMA handshake IPv4 /24 subnet mismatch on rail " + std::to_string(r) +
+                          " (crossed USB4 cables or mismatched rail ordering)";
+                    shutdown();
+                    return SPULE_ERR_RDMA;
+                }
+            }
+        }
 
         for (uint32_t r = 0u; r < num_rails_; ++r) {
             remote_rkey_[r] = remote.rkey[r];
@@ -802,10 +880,14 @@ public:
             const size_t cur = std::min(chunk_elems, n_elems - done);
             const size_t bytes = cur * sizeof(uint16_t);
             const uint32_t slot = next_host_slot();
-            if (!drain_host_slot(slot)) return SPULE_ERR_HIP;
+            if (!drain_host_slot(slot)) {
+                abort_doorbell();
+                return SPULE_ERR_HIP;
+            }
             auto* send_p = reinterpret_cast<uint16_t*>(rail_send_ptr(0u, slot));
             auto* recv_p = reinterpret_cast<uint16_t*>(rail_recv_ptr(0u, slot));
             if (hipMemcpy(send_p, dev_ptr + done, bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+                abort_doorbell();
                 return SPULE_ERR_HIP;
             }
             const SpuleStatus st = exchange_host_qp_striped(slot, bytes, 0u);
@@ -827,6 +909,7 @@ public:
                 send_p[i] = static_cast<uint16_t>(us >> 16);
             }
             if (hipMemcpy(dev_ptr + done, send_p, bytes, hipMemcpyHostToDevice) != hipSuccess) {
+                abort_doorbell();
                 return SPULE_ERR_HIP;
             }
             done += cur;
@@ -860,8 +943,20 @@ public:
         if (total > SIZE_MAX / elem_bytes) return SPULE_ERR_INVALID_ARG;
         const size_t total_bytes = total * elem_bytes;
 
+        hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
+        const bool capturing =
+            (hipStreamIsCapturing(hip_s, &cap_status) == hipSuccess &&
+             cap_status != hipStreamCaptureStatusNone);
+
         // Fast path (HIP-Graph-capturable): single-block coherent UMA GPU doorbell.
         if (use_doorbell_ && total_bytes <= kSlotBytes) {
+            if (!capturing && ev_doorbell_order_ && last_doorbell_stream_ != nullptr &&
+                last_doorbell_stream_ != hip_s) {
+                if (hipStreamWaitEvent(hip_s, ev_doorbell_order_, 0) != hipSuccess) {
+                    abort_doorbell();
+                    return SPULE_ERR_HIP;
+                }
+            }
             const bool ok = kernels::launch_rdma_allreduce_doorbell(
                 buf_a,
                 n_a,
@@ -874,13 +969,22 @@ public:
                 doorbell_dev_,
                 use_bf16_wire,
                 hip_s);
-            return ok ? SPULE_OK : SPULE_ERR_HIP;
+            if (!ok) {
+                abort_doorbell();
+                return SPULE_ERR_HIP;
+            }
+            if (!capturing && ev_doorbell_order_) {
+                if (hipEventRecord(ev_doorbell_order_, hip_s) != hipSuccess) {
+                    abort_doorbell();
+                    return SPULE_ERR_HIP;
+                }
+                last_doorbell_stream_ = hip_s;
+            }
+            return SPULE_OK;
         }
 
         // Refuse non-capturable host-sync fallback while a HIP graph capture is active.
-        hipStreamCaptureStatus cap_status = hipStreamCaptureStatusNone;
-        if (hipStreamIsCapturing(hip_s, &cap_status) == hipSuccess &&
-            cap_status != hipStreamCaptureStatusNone) {
+        if (capturing) {
             return SPULE_ERR_INVALID_ARG;
         }
 
@@ -994,6 +1098,7 @@ public:
             const size_t pchunk = std::min(max_chunk_elems, total - poff);
             const uint32_t pslot = static_cast<uint32_t>((base_seq + pi + 1ull) & kHostMask);
             if (!enqueue_pack(poff, pchunk, pslot)) {
+                abort_doorbell();
                 return SPULE_ERR_HIP;
             }
         }
@@ -1004,6 +1109,7 @@ public:
             const uint32_t slot = static_cast<uint32_t>((base_seq + ci + 1ull) & kHostMask);
 
             if (hipEventSynchronize(ev_pack_[slot]) != hipSuccess) {
+                abort_doorbell();
                 return SPULE_ERR_HIP;
             }
 
@@ -1023,6 +1129,7 @@ public:
                 const SpuleStatus wst = wait_host_qp_striped(cur.seq0, cur.seq1, cur.use_r1);
                 if (wst != SPULE_OK) return wst;
                 if (!enqueue_unpack(cur.off, cur.chunk, cur.slot)) {
+                    abort_doorbell();
                     return SPULE_ERR_HIP;
                 }
                 const size_t next_pack_ci = ci + 1u;
@@ -1032,6 +1139,7 @@ public:
                     const uint32_t pslot =
                         static_cast<uint32_t>((base_seq + next_pack_ci + 1ull) & kHostMask);
                     if (!enqueue_pack(poff, pchunk, pslot)) {
+                        abort_doorbell();
                         return SPULE_ERR_HIP;
                     }
                 }
@@ -1042,6 +1150,7 @@ public:
             const SpuleStatus wst = wait_host_qp_striped(cur.seq0, cur.seq1, cur.use_r1);
             if (wst != SPULE_OK) return wst;
             if (!enqueue_unpack(cur.off, cur.chunk, cur.slot)) {
+                abort_doorbell();
                 return SPULE_ERR_HIP;
             }
         }
@@ -1097,7 +1206,10 @@ public:
         while (off < bytes_per_rank) {
             const size_t chunk = std::min(max_chunk, bytes_per_rank - off);
             const uint32_t slot = next_host_slot();
-            if (!drain_host_slot(slot)) return SPULE_ERR_HIP;
+            if (!drain_host_slot(slot)) {
+                abort_doorbell();
+                return SPULE_ERR_HIP;
+            }
             // Read from dst_self (already moved above) so multi-chunk in-place aliasing stays safe.
             std::memcpy(rail_send_ptr(0u, slot), dst_self + off, chunk);
             const SpuleStatus st = exchange_host_qp_striped(slot, chunk, 0u);
@@ -1122,7 +1234,10 @@ public:
         while (off < bytes) {
             const size_t chunk = std::min(max_chunk, bytes - off);
             const uint32_t slot = next_host_slot();
-            if (!drain_host_slot(slot)) return SPULE_ERR_HIP;
+            if (!drain_host_slot(slot)) {
+                abort_doorbell();
+                return SPULE_ERR_HIP;
+            }
             const size_t send_bytes = (rank_ == root_rank) ? chunk : 0u;
             if (rank_ == root_rank) {
                 std::memcpy(rail_send_ptr(0u, slot), static_cast<const uint8_t*>(buf) + off, chunk);
@@ -1240,7 +1355,7 @@ private:
         const uint64_t seq0 = ++host_seq_[0];
         const uint64_t seq1 = use_r1 ? ++host_seq_[1] : host_seq_[1];
 
-        auto post_rail = [&](uint32_t r, uint64_t seq, size_t bytes) -> bool {
+        auto post_rail = [&](uint32_t r, uint64_t seq, size_t bytes) -> int {
             ibv_sge sge{};
             sge.addr = reinterpret_cast<uintptr_t>(rail_send_ptr(r, slot));
             sge.length = static_cast<uint32_t>(bytes);
@@ -1256,12 +1371,16 @@ private:
             wr.imm_data = htonl(static_cast<uint32_t>(seq));
             wr.wr.rdma.remote_addr = remote_base_addr_ + rail_recv_offset(r, slot);
             wr.wr.rdma.rkey = remote_rkey_[r];
-            return ibv_post_send(qp_host_[r], &wr, &bad) == 0;
+            return ibv_post_send(qp_host_[r], &wr, &bad);
         };
 
-        if (!post_rail(0u, seq0, bytes0) || (use_r1 && !post_rail(1u, seq1, bytes1))) {
-            std::fprintf(stderr, "spule rdma[rank=%u]: host ibv_post_send failed (errno=%d)\n",
-                         rank_, errno);
+        int prc = post_rail(0u, seq0, bytes0);
+        if (prc == 0 && use_r1) {
+            prc = post_rail(1u, seq1, bytes1);
+        }
+        if (prc != 0) {
+            std::fprintf(stderr, "spule rdma[rank=%u]: host ibv_post_send failed (rc=%d)\n",
+                         rank_, prc);
             abort_doorbell();
             return SPULE_ERR_RDMA;
         }
@@ -1424,10 +1543,11 @@ private:
                 remote_base_addr_ + kRecvRingOffset + static_cast<size_t>(slot) * kSlotBytes;
             wr.wr.rdma.rkey = remote_rkey_[0];
 
-            if (ibv_post_send(qp_doorbell_, &wr, &bad) != 0) {
+            const int db_rc = ibv_post_send(qp_doorbell_, &wr, &bad);
+            if (db_rc != 0) {
                 std::fprintf(stderr,
-                             "spule rdma[rank=%u]: doorbell ibv_post_send failed (errno=%d)\n",
-                             rank_, errno);
+                             "spule rdma[rank=%u]: doorbell ibv_post_send failed (rc=%d)\n",
+                             rank_, db_rc);
                 abort_doorbell();
                 break;
             }
@@ -1543,6 +1663,11 @@ private:
             // before deregistering MRs or freeing coherent UMA staging memory.
             (void)hipDeviceSynchronize();
         }
+        if (ev_doorbell_order_) {
+            (void)hipEventDestroy(ev_doorbell_order_);
+            ev_doorbell_order_ = nullptr;
+        }
+        last_doorbell_stream_ = nullptr;
         for (uint32_t s = 0u; s < kHostSlots; ++s) {
             if (ev_pack_[s]) {
                 (void)hipEventDestroy(ev_pack_[s]);
@@ -1624,6 +1749,8 @@ private:
     void* uma_dev_ = nullptr;
     kernels::RdmaDoorbell* doorbell_host_ = nullptr;
     kernels::RdmaDoorbell* doorbell_dev_ = nullptr;
+    hipEvent_t ev_doorbell_order_ = nullptr;
+    hipStream_t last_doorbell_stream_ = nullptr;
     hipEvent_t ev_pack_[kHostSlots] = {};
     hipEvent_t ev_unpack_[kHostSlots] = {};
     bool unpack_pending_[kHostSlots] = {};

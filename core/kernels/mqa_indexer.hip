@@ -680,7 +680,6 @@ __launch_bounds__(128, 2) __global__
     __shared__ alignas(16) union {
         _Float16 k[kBK * kKRow];
         _Float16 vt[128 * kVTRow];
-        float s[kHQ * kBK];
     } sh_kv;
     __shared__ alignas(16) _Float16 sh_p[kHQ * kPRow];
     __shared__ float sh_m[kHQ];

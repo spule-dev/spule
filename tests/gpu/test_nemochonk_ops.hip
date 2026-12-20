@@ -1952,32 +1952,66 @@ bool test_review_regressions() {
               d_o0_ref.alloc(h_x.size()) && d_o1_ref.alloc(h_x.size()) &&
               d_o0_got.alloc(h_x.size()) && d_o1_got.alloc(h_x.size()));
         CHECK(launch_hc_init_streams(d_x.ptr, d_s32.ptr, N, D, nullptr) &&
-              launch_hc_init_streams_bf16(d_x.ptr, d_s16.ptr, N, D, nullptr) &&
-              launch_hc_read_rmsnorm_pair(d_s32.ptr, d_rw0.ptr, d_n0.ptr, d_o0_ref.ptr,
+              launch_hc_init_streams_bf16(d_x.ptr, d_s16.ptr, N, D, nullptr));
+        // Verify each BF16 HC op individually (no overwriting before compare).
+        std::vector<float> r0, r1, g0, g1;
+        CHECK(launch_hc_read_rmsnorm(d_s32.ptr, d_rw0.ptr, d_n0.ptr, d_o0_ref.ptr, N, D, eps, nullptr) &&
+              launch_hc_read_rmsnorm_bf16(d_s16.ptr, d_rw0.ptr, d_n0.ptr, d_o0_got.ptr, N, D, eps, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        CHECK(d_o0_ref.download(r0) && d_o0_got.download(g0));
+        const Metrics m_read = compare_vec(g0, r0);
+        CHECK(m_read.finite && m_read.cos > 0.9999);
+
+        CHECK(launch_hc_read_rmsnorm_pair(d_s32.ptr, d_rw0.ptr, d_n0.ptr, d_o0_ref.ptr,
                                           d_rw1.ptr, d_n1.ptr, d_o1_ref.ptr, N, D, eps, nullptr) &&
               launch_hc_read_rmsnorm_pair_bf16(d_s16.ptr, d_rw0.ptr, d_n0.ptr, d_o0_got.ptr,
-                                               d_rw1.ptr, d_n1.ptr, d_o1_got.ptr, N, D, eps, nullptr) &&
-              launch_hc_write_read_rmsnorm(d_s32.ptr, d_mix.ptr, d_ww.ptr, d_upd.ptr,
+                                               d_rw1.ptr, d_n1.ptr, d_o1_got.ptr, N, D, eps, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        CHECK(d_o0_ref.download(r0) && d_o1_ref.download(r1) &&
+              d_o0_got.download(g0) && d_o1_got.download(g1));
+        CHECK(compare_vec(g0, r0).cos > 0.9999 && compare_vec(g1, r1).cos > 0.9999);
+
+        CHECK(launch_hc_write_read_rmsnorm(d_s32.ptr, d_mix.ptr, d_ww.ptr, d_upd.ptr,
                                            d_rw0.ptr, d_n0.ptr, d_o0_ref.ptr, N, D, eps, nullptr) &&
               launch_hc_write_read_rmsnorm_bf16(d_s16.ptr, d_mix.ptr, d_ww.ptr, d_upd.ptr,
-                                                d_rw0.ptr, d_n0.ptr, d_o0_got.ptr, N, D, eps, nullptr) &&
-              launch_hc_write_read_rmsnorm_pair(d_s32.ptr, d_mix.ptr, d_ww.ptr, d_upd.ptr,
+                                                d_rw0.ptr, d_n0.ptr, d_o0_got.ptr, N, D, eps, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        CHECK(d_o0_ref.download(r0) && d_o0_got.download(g0));
+        CHECK(compare_vec(g0, r0).cos > 0.9999);
+
+        CHECK(launch_hc_write_read_rmsnorm_pair(d_s32.ptr, d_mix.ptr, d_ww.ptr, d_upd.ptr,
                                                 d_rw0.ptr, d_n0.ptr, d_o0_ref.ptr,
                                                 d_rw1.ptr, d_n1.ptr, d_o1_ref.ptr, N, D, eps, nullptr) &&
               launch_hc_write_read_rmsnorm_pair_bf16(d_s16.ptr, d_mix.ptr, d_ww.ptr, d_upd.ptr,
                                                      d_rw0.ptr, d_n0.ptr, d_o0_got.ptr,
                                                      d_rw1.ptr, d_n1.ptr, d_o1_got.ptr, N, D, eps, nullptr));
         HIP_OK(hipDeviceSynchronize());
-        std::vector<float> r0, r1, g0, g1;
         CHECK(d_o0_ref.download(r0) && d_o1_ref.download(r1) &&
               d_o0_got.download(g0) && d_o1_got.download(g1));
         const Metrics m0 = compare_vec(g0, r0);
         const Metrics m1 = compare_vec(g1, r1);
         CHECK(m0.finite && m0.cos > 0.9999 && m1.finite && m1.cos > 0.9999);
-        std::printf("  m52_hc_bf16_streams (N=257, D=3072): cos0=%.8f cos1=%.8f\n", m0.cos, m1.cos);
 
-        // (b) BF16 GDP conv1d_silu (both prefill tiled N=128 and tail N=12) bit-identical to FP32 on BF16 values
-        for (int nt : {128, 12}) {
+        // Verify NaN preservation in f32_to_bf16_rne (must never wrap 0x7FFFFFFF / 0x7F800001 into 0 or Inf)
+        {
+            std::vector<float> h_nan(8, 0.0f);
+            const uint32_t nan_bits[4] = {0x7FFFFFFFu, 0xFFFFFFFFu, 0x7F800001u, 0xFF800001u};
+            for (int i = 0; i < 4; ++i) std::memcpy(&h_nan[i], &nan_bits[i], 4);
+            DevBuf<float> d_nan_in;
+            DevBuf<uint16_t> d_nan_out;
+            CHECK(d_nan_in.upload(h_nan) && d_nan_out.alloc(24));
+            CHECK(launch_hc_init_streams_bf16(d_nan_in.ptr, d_nan_out.ptr, 1, 8, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<uint16_t> got_nan;
+            CHECK(d_nan_out.download(got_nan));
+            for (int i = 0; i < 4; ++i) {
+                CHECK((got_nan[i] & 0x7FFFu) > 0x7F80u);
+            }
+        }
+        std::printf("  m52_hc_bf16_streams (all 5 ops + NaN, N=257, D=3072): cos0=%.8f cos1=%.8f\n", m0.cos, m1.cos);
+
+        // (b) BF16 GDP conv1d_silu (tiled N=128, non-mult64 tiled N=65, tail N=12) bit-identical to FP32
+        for (int nt : {128, 65, 12}) {
             const int qd = 256, kd = 768, vd = 384;
             const int ch = qd + kd + vd;
             std::vector<uint16_t> q16(static_cast<size_t>(nt) * qd), k16(static_cast<size_t>(nt) * kd),
@@ -2044,6 +2078,122 @@ bool test_review_regressions() {
                 }
             }
             std::printf("  m52_f16_linear_bk64_wmma (N=257, K=3072, single+dual): ok\n");
+            // Also verify 32x64x64 tile (out_dim <= 64, N >= 256) and add_to_y=true on BK=64.
+            const int N_sm = 32;
+            std::vector<uint16_t> h_wsm(static_cast<size_t>(N_sm) * K);
+            for (auto& v : h_wsm) v = f32_to_f16_bits(rand_f32(rng, -0.2f, 0.2f));
+            std::vector<float> h_init(static_cast<size_t>(M) * N_sm);
+            for (auto& v : h_init) v = rand_f32(rng, -1.0f, 1.0f);
+            DevBuf<uint16_t> dwsm;
+            DevBuf<float> dosm;
+            CHECK(dwsm.upload(h_wsm) && dosm.upload(h_init));
+            CHECK(launch_f16_linear(dwsm.ptr, da.ptr, dosm.ptr, M, K, N_sm, true, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> gsm;
+            CHECK(dosm.download(gsm));
+            for (int row : {0, 127, 256}) {
+                for (int c = 0; c < N_sm; c += 7) {
+                    double s = h_init[row * N_sm + c];
+                    for (int k = 0; k < K; ++k) {
+                        s += static_cast<double>(h_a[row * K + k]) * f16_bits_to_f32(h_wsm[c * K + k]);
+                    }
+                    CHECK(std::abs(gsm[row * N_sm + c] - s) < 2e-2);
+                }
+            }
+            std::printf("  m55_f16_linear_32x64x64_add (N=257, out=32, add_to_y=true): ok\n");
+        }
+
+        // (c2) M5.5 edge cases: GDP chunkwise partial tail (N=21), indexer causal skip, MQA all--1 skip
+        {
+            const int N = 21, H = 2, D = 128, V = 64, P = 3;
+            const int ch = H * D + H * P * D + H * P * V;
+            std::vector<float> mix(static_cast<size_t>(N) * ch), alpha(static_cast<size_t>(N) * H),
+                beta(static_cast<size_t>(N) * H * P), sa(H), dt(H), ssm0(static_cast<size_t>(H) * D * V);
+            for (auto& v : mix) v = rand_f32(rng, -0.4f, 0.4f);
+            for (auto& v : alpha) v = rand_f32(rng, -1.0f, 1.0f);
+            for (auto& v : beta) v = rand_f32(rng, -1.0f, 1.0f);
+            for (auto& v : sa) v = -std::exp(rand_f32(rng, -2.0f, 0.0f));
+            for (auto& v : dt) v = rand_f32(rng, -1.0f, 1.0f);
+            for (auto& v : ssm0) v = rand_f32(rng, -0.2f, 0.2f);
+            DevBuf<float> dmix, da, db, dsa, ddt, dssm_ref, dssm_got, do_ref, do_got;
+            DevBuf<float> du, dg;
+            DevBuf<uint16_t> dw, dkt, dqd, daqk;
+            const size_t hc = static_cast<size_t>(H) * 2u;
+            CHECK(dmix.upload(mix) && da.upload(alpha) && db.upload(beta) && dsa.upload(sa) &&
+                  ddt.upload(dt) && dssm_ref.upload(ssm0) && dssm_got.upload(ssm0) &&
+                  do_ref.alloc(static_cast<size_t>(N) * H * V) &&
+                  do_got.alloc(static_cast<size_t>(N) * H * V) &&
+                  du.alloc(hc * 48u * 64u) && dw.alloc(hc * 48u * 128u) &&
+                  dkt.alloc(hc * 128u * 48u) && dqd.alloc(hc * 16u * 128u) &&
+                  daqk.alloc(hc * 16u * 48u) && dg.alloc(hc));
+            GdpChunkScratch sc{du.ptr, dw.ptr, dkt.ptr, dqd.ptr, daqk.ptr, dg.ptr, 2};
+            CHECK(launch_gdp_recurrence(dmix.ptr, da.ptr, db.ptr, dsa.ptr, ddt.ptr,
+                                        dssm_ref.ptr, do_ref.ptr, N, H, D, V, P, -8.0f, true, nullptr) &&
+                  launch_gdp_recurrence(dmix.ptr, da.ptr, db.ptr, dsa.ptr, ddt.ptr,
+                                        dssm_got.ptr, do_got.ptr, N, H, D, V, P, -8.0f, true, nullptr,
+                                        nullptr, &sc));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> oref, ogot, sref, sgot;
+            CHECK(do_ref.download(oref) && do_got.download(ogot) &&
+                  dssm_ref.download(sref) && dssm_got.download(sgot));
+            CHECK(compare_vec(ogot, oref).cos > 0.9999 && compare_vec(sgot, sref).cos > 0.9999);
+
+            // MQA FP8 all--1 tile skip (row 0: all -1 -> out == 0; row 1: first 64 = -1, next valid)
+            const int n_tok = 2, n_h = 16, hd = 256, kv_len = 96, topk = 128;
+            std::vector<float> hq(static_cast<size_t>(n_tok) * n_h * hd),
+                hk(static_cast<size_t>(kv_len) * hd), hv(static_cast<size_t>(kv_len) * hd);
+            for (auto& v : hq) v = rand_f32(rng, -0.5f, 0.5f);
+            for (auto& v : hk) v = rand_f32(rng, -0.5f, 0.5f);
+            for (auto& v : hv) v = rand_f32(rng, -0.5f, 0.5f);
+            std::vector<int32_t> hidx(static_cast<size_t>(n_tok) * topk, -1);
+            for (int j = 64; j < 80; ++j) hidx[topk + j] = j - 64;
+            DevBuf<float> dmq, dmk, dmv, dmo;
+            DevBuf<uint8_t> dkv_fp8;
+            DevBuf<int32_t> didx;
+            CHECK(dmq.upload(hq) && dmk.upload(hk) && dmv.upload(hv) &&
+                  dmo.alloc(hq.size()) && dkv_fp8.alloc(static_cast<size_t>(kv_len) * 528u) &&
+                  didx.upload(hidx));
+            CHECK(launch_kv_cache_append_fp8(dmk.ptr, dmv.ptr, dkv_fp8.ptr, 0, kv_len, hd, nullptr));
+            CHECK(launch_mqa_attention_fp8(dmq.ptr, dkv_fp8.ptr, didx.ptr, dmo.ptr,
+                                           0, n_tok, n_h, hd, topk, 1.0f / std::sqrt(float(hd)),
+                                           nullptr, nullptr));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> gout;
+            CHECK(dmo.download(gout));
+            for (int i = 0; i < n_h * hd; ++i) CHECK(gout[i] == 0.0f);
+            bool any_nz = false;
+            for (int i = 0; i < n_h * hd; ++i) {
+                CHECK(std::isfinite(gout[n_h * hd + i]));
+                if (gout[n_h * hd + i] != 0.0f) any_nz = true;
+            }
+            CHECK(any_nz);
+
+            // Indexer FP8 causal early-out (pos0=0, n=64, stride=128 -> upper half k >= 64 skipped)
+            const int in_n = 64, in_h = 4, in_d = 128, in_stride = 128;
+            std::vector<float> hiq(static_cast<size_t>(in_n) * in_h * in_d),
+                hiw(static_cast<size_t>(in_n) * in_h), hik(static_cast<size_t>(in_stride) * in_d);
+            for (auto& v : hiq) v = rand_f32(rng, -0.5f, 0.5f);
+            for (auto& v : hiw) v = rand_f32(rng, 0.1f, 0.5f);
+            for (auto& v : hik) v = rand_f32(rng, -0.5f, 0.5f);
+            DevBuf<float> diq, diw, dik, dsc;
+            DevBuf<uint8_t> dik_fp8;
+            CHECK(diq.upload(hiq) && diw.upload(hiw) && dik.upload(hik) &&
+                  dik_fp8.alloc(static_cast<size_t>(in_stride) * 132u) &&
+                  dsc.alloc(static_cast<size_t>(in_n) * in_stride));
+            CHECK(launch_idx_cache_append_fp8(dik.ptr, dik_fp8.ptr, 0, in_stride, in_d, nullptr));
+            CHECK(launch_indexer_scores_fp8(diq.ptr, diw.ptr, dik_fp8.ptr, dsc.ptr,
+                                            0, in_n, in_h, in_d, in_stride, nullptr, true));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> sc_got;
+            CHECK(dsc.download(sc_got));
+            for (int r = 0; r < in_n; ++r) {
+                for (int c = 0; c < in_stride; ++c) {
+                    const float v = sc_got[static_cast<size_t>(r) * in_stride + c];
+                    if (c > r) CHECK(v == -FLT_MAX);
+                    else CHECK(std::isfinite(v) && v > -FLT_MAX);
+                }
+            }
+            std::printf("  m55_gdp_tail21_mqa_neg1_and_idx_causal: ok\n");
         }
 
         // (d) M5.3: launch_set_ptr + indirect GDP conv1d/recurrence shared HIP graph across 2 sessions
