@@ -86,9 +86,9 @@ case $name in
     esac ;;
   usermod) echo "tester render video" >"$STATE/groups_db" ;;
   curl)
-    out="" url=""
+    out="" url="" resume=0
     while (( $# )); do
-      case $1 in -o) out=$2; shift ;; -H|-C|--retry|--retry-delay) shift ;; -*) ;; *) url=$1 ;; esac
+      case $1 in -o) out=$2; shift ;; -C) resume=1; shift ;; -H|-K|--retry|--retry-delay|--noproxy|--max-time) shift ;; -*) ;; *) url=$1 ;; esac
       shift
     done
     case $url in
@@ -97,6 +97,11 @@ case $name in
       *huggingface.co/*/resolve/*)
         f=${url##*/}
         [[ -f $STATE/fail_download ]] && exit 22
+        if (( resume )) && [[ -f $out ]]; then
+          local_sz=$(stat -c %s "$out")
+          want_sz=$(stat -c %s "$STATE/files/$f")
+          (( local_sz == want_sz )) && { echo "curl: (22) The requested URL returned error: 416" >&2; exit 22; }
+        fi
         cat "$STATE/files/$f" >"$out" ;;
       *health) [[ -f $STATE/healthy ]] || exit 7 ;;
       *github.com/linux-rdma/rdma-core/releases/*) cp "$STATE/rdma-core.tar.gz" "$out" ;;
@@ -104,7 +109,20 @@ case $name in
     esac ;;
   gpg)
     if [[ $* == *--dearmor* ]]; then cat; exit 0; fi
-    if [[ $* == *--show-keys* ]]; then echo "fpr:::::::::${FAKE_FPR:-CA8BB4727A47B4D09B4EE8969386B48A1A693C5C}:"; exit 0; fi ;;
+    if [[ $* == *--show-keys* ]]; then
+      if [[ -f $STATE/gpg_multi ]]; then
+        printf 'pub:u:4096:1:AAA:::\nfpr:::::::::%s:\npub:u:4096:1:BBB:::\nfpr:::::::::DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF:\n' \
+          "${FAKE_FPR:-CA8BB4727A47B4D09B4EE8969386B48A1A693C5C}"
+      else
+        printf 'pub:u:4096:1:AAA:::\nfpr:::::::::%s:\n' "${FAKE_FPR:-CA8BB4727A47B4D09B4EE8969386B48A1A693C5C}"
+      fi
+      exit 0
+    fi ;;
+  apt-cache)
+    if [[ ${1:-} == show ]]; then
+      [[ -f $STATE/no_apt_headers && ${2:-} == linux-headers-* ]] && exit 100
+      exit 0
+    fi ;;
   cmake)
     case ${1:-} in
       --version) echo "cmake version ${FAKE_CMAKE:-3.31.6}" ;;
@@ -112,7 +130,10 @@ case $name in
       --build) [[ -f $STATE/fail_build ]] && { echo "error: kaputt"; exit 1; }; : ;;
     esac ;;
   cargo)
-    if [[ ${1:-} == --version ]]; then echo "cargo ${FAKE_RUST:-1.90.0} (stub)"; exit 0; fi
+    if [[ ${1:-} == --version ]]; then
+      [[ -f $STATE/cargo_no_default ]] && { echo "error: rustup could not choose a version of cargo" >&2; exit 1; }
+      echo "cargo ${FAKE_RUST:-1.90.0} (stub)"; exit 0
+    fi
     mkdir -p app/target/release
     cat >app/target/release/spule <<'SP'
 #!/usr/bin/env bash
@@ -121,7 +142,9 @@ echo "spule stub $*" >>"$CALLS"
 exit 0
 SP
     chmod +x app/target/release/spule ;;
-  rustup) exit 0 ;;
+  rustup)
+    [[ ${1:-} == default ]] && rm -f "$STATE/cargo_no_default"
+    exit 0 ;;
   readelf)
     if [[ -f $STATE/no_runpath ]]; then echo " 0x1 (NEEDED) Shared library: [libc.so.6]"
     else echo " 0x000000000000001d (RUNPATH)            Library runpath: [$ROCM_LIB]"; fi ;;
@@ -150,10 +173,13 @@ SP
   ibv_devinfo) echo "state: PORT_ACTIVE (4)" ;;
   git)
     if [[ ${1:-} == clone ]]; then mkdir -p "${!#}"; cp -r "$STATE/donnerkeule/." "${!#}/"; fi
-    [[ ${3:-} == rev-parse ]] && echo abc1234
+    if [[ ${3:-} == rev-parse ]]; then
+      cat "$STATE/git_head" 2>/dev/null || echo "0d38536259aba36563df7e8e831da7d35e6cb5b9"
+    fi
     exit 0 ;;
   ninja) [[ ${1:-} == -C ]] && { mkdir -p "$(dirname "$2/$3")"; : >"$2/$3"; } ;;
-  modprobe|rmmod|ip|udevadm|update-grub|patch) : ;;
+  patch) [[ -f $STATE/patch_fail_verbs ]] && exit 1; exit 0 ;;
+  modprobe|rmmod|ip|udevadm|update-grub) : ;;
   install-strix-halo.sh) : ;;
   spule_test_rdma) [[ -f $STATE/rdmatest_fail ]] && exit 1; exit 0 ;;
   *) echo "stub: no behaviour for $name" >&2 ;;
@@ -161,7 +187,7 @@ esac
 exit 0
 EOF
   chmod +x "$bin/stub"
-  for t in uname lspci rocminfo dpkg-query sudo apt-get id usermod curl gpg cmake cargo rustup readelf ldd \
+  for t in uname lspci rocminfo dpkg-query sudo apt-get apt-cache id usermod curl gpg cmake cargo rustup readelf ldd \
            sg timeout systemctl loginctl modinfo dkms mokutil ibv_devinfo git modprobe rmmod ip udevadm \
            update-grub ninja patch; do
     ln -sf stub "$bin/$t"
@@ -490,6 +516,7 @@ fi
 
 hf_fixture() {
   printf '{"a":1}\n' >"$S/files/config.json"
+  printf '{"t":1}\n' >"$S/files/tokenizer.json"
   head -c 4096 /dev/zero >"$S/files/model.safetensors"
   local sha
   sha=$(sha256sum "$S/files/model.safetensors" | awk '{ print $1 }')
@@ -497,6 +524,7 @@ hf_fixture() {
   cat >"$S/hf_tree.json" <<EOF
 [{"type":"directory","path":"sub"},
  {"type":"file","path":"config.json","size":8},
+ {"type":"file","path":"tokenizer.json","size":8},
  {"type":"file","path":"model.safetensors","size":4096,"lfs":{"oid":"$sha","size":4096}}]
 EOF
 }
@@ -590,7 +618,7 @@ if want rdma_worker_setup; then
   check "driver via DKMS, no H2H" called "^install-strix-halo.sh --kver $KV_NEW --no-h2h"
   check "modprobe.d blacklist" file_has "$R/etc/modprobe.d/thunderbolt-ibverbs.conf" "blacklist thunderbolt_ibverbs"
   check "modprobe.d options" file_has "$R/etc/modprobe.d/thunderbolt-ibverbs.conf" "options thunderbolt_ibverbs roce_netdev=tbv0 dmabuf_verbs=0"
-  check "worker address" file_has "$R/etc/default/spule-usb4-rdma" "TBV0_ADDR=192.168.240.2/24"
+  check "worker address" file_has "$R/etc/default/spule-usb4-rdma" "TBV0_ADDR=10.77.0.2/24"
   check "helper" test -x "$R/usr/local/sbin/spule-usb4-rdma"
   check "unit" file_has "$R/etc/systemd/system/spule-usb4-rdma.service" "ExecStart=/usr/local/sbin/spule-usb4-rdma up"
   check "udev exclusion" file_has "$R/etc/udev/rules.d/60-rdma-persistent-naming.rules" 'KERNEL!="usb4_rdma*"'
@@ -622,10 +650,10 @@ if want rdma_provider_checksum; then
   check "61.0: wrong tarball refused" out_has "the rdma-core 61.0 tarball has the wrong SHA-256"
   check "61.0: exit 1" rc_is 1
   check "61.0: nothing installed" test ! -e "$R/usr/lib/x86_64-linux-gnu/libibverbs/libusb4_rdma-rdmav59.so"
-  echo "50.0-2build2" >"$S/ibv_version"
+  echo "99.0-1" >"$S/ibv_version"
   : >"$S/calls"
   run_inst --yes --role worker --only rdma
-  check "unknown version: manual step" out_has "no SHA-256 is known for rdma-core 50.0"
+  check "unknown version: manual step" out_has "no SHA-256 is known for rdma-core 99.0"
   check "unknown version: no download" not_called 'rdma-core/releases'
   check "unknown version: exit 2" rc_is 2
   run_inst --yes --role worker --only rdma --allow-unsupported
@@ -652,7 +680,7 @@ if want rdma_backup_foreign_config; then
   run_inst --yes --role leader --peer node2 --only rdma --dmabuf-verbs 1
   check "backup made" file_has "$R/etc/modprobe.d/thunderbolt-ibverbs.conf.bak-spule" "roce_netdev=tbv0"
   check "dmabuf 1 written" file_has "$R/etc/modprobe.d/thunderbolt-ibverbs.conf" "dmabuf_verbs=1"
-  check "leader address" file_has "$R/etc/default/spule-usb4-rdma" "TBV0_ADDR=192.168.240.1/24"
+  check "leader address" file_has "$R/etc/default/spule-usb4-rdma" "TBV0_ADDR=10.77.0.1/24"
   end_case
 fi
 
@@ -720,13 +748,14 @@ if want service_units; then
   new_case service_units
   mkdir -p "$H/.local/bin" "$T/model"
   printf '#!/bin/sh\n' >"$H/.local/bin/spule"; chmod +x "$H/.local/bin/spule"
-  echo '{}' >"$T/model/config.json"
+  echo '{}' >"$T/model/config.json"; echo '{}' >"$T/model/tokenizer.json"; : >"$T/model/m.safetensors"
   touch "$S/healthy"
   run_inst --yes --role single --only service --model-dir "$T/model"
   u="$H/.config/systemd/user/spule.service"
   check "exit 0" rc_is 0
   check "TP=1 flags" file_has "$u" "--max-context 1048576 --mtp-drafts 3 --prefix-cache-slots 12"
   check "loopback" file_has "$u" "--host 127.0.0.1 --port 8102"
+  check "no nonexistent network-online.target" test "$(grep -c 'network-online.target' "$u")" -le 1
   check "enabled" called '^systemctl --user enable spule.service'
   check "linger" called '^loginctl enable-linger tester'
   check "health" out_has "spule answers on http://127.0.0.1:8102"
@@ -742,7 +771,7 @@ if want service_tp2_waits_for_rdma; then
   new_case service_tp2_waits_for_rdma
   mkdir -p "$H/.local/bin" "$T/model"
   printf '#!/bin/sh\n' >"$H/.local/bin/spule"; chmod +x "$H/.local/bin/spule"
-  echo '{}' >"$T/model/config.json"
+  echo '{}' >"$T/model/config.json"; echo '{}' >"$T/model/tokenizer.json"; : >"$T/model/m.safetensors"
   run_inst --yes --role leader --peer node2 --only service --model-dir "$T/model"
   check "no devices: not started" not_called '^systemctl --user restart'
   check "no devices: manual step" out_has "once ibv_devices lists usb4_rdma* on both nodes"
@@ -760,7 +789,7 @@ if want service_crash_loop; then
   new_case service_crash_loop
   mkdir -p "$H/.local/bin" "$T/model"
   printf '#!/bin/sh\n' >"$H/.local/bin/spule"; chmod +x "$H/.local/bin/spule"
-  echo '{}' >"$T/model/config.json"
+  echo '{}' >"$T/model/config.json"; echo '{}' >"$T/model/tokenizer.json"; : >"$T/model/m.safetensors"
   touch "$S/crashloop"
   run_inst --yes --role single --only service --model-dir "$T/model"
   check "exit 1" rc_is 1
@@ -772,7 +801,7 @@ if want service_restart_after_rebuild; then
   new_case service_restart_after_rebuild
   mkdir -p "$H/.local/bin" "$T/model"
   printf '#!/bin/sh\n' >"$H/.local/bin/spule"; chmod +x "$H/.local/bin/spule"
-  echo '{}' >"$T/model/config.json"
+  echo '{}' >"$T/model/config.json"; echo '{}' >"$T/model/tokenizer.json"; : >"$T/model/m.safetensors"
   touch "$S/healthy" "$S/active"
   run_inst --yes --role single --only service --model-dir "$T/model"
   : >"$S/calls"
@@ -790,7 +819,7 @@ if want service_64gb_node; then
   echo "MemTotal:       63000000 kB" >"$R/proc/meminfo"
   mkdir -p "$H/.local/bin" "$T/model"
   printf '#!/bin/sh\n' >"$H/.local/bin/spule"; chmod +x "$H/.local/bin/spule"
-  echo '{}' >"$T/model/config.json"
+  echo '{}' >"$T/model/config.json"; echo '{}' >"$T/model/tokenizer.json"; : >"$T/model/m.safetensors"
   run_inst --yes --role worker --only service --model-dir "$T/model"
   check "smaller context" file_has "$H/.config/systemd/user/spule-worker.service" "--max-context 262144"
   end_case
@@ -806,7 +835,7 @@ fi
 
 if want saved_answers; then
   new_case saved_answers
-  run_inst --yes --role worker --only gpu-access --tbv0-addr 192.168.250.2/24
+  run_inst --yes --role worker --only gpu-access --tbv0-addr 10.77.1.2/24
   check "config written" file_has "$H/.config/spule/install.conf" "ROLE=worker"
   run_inst --yes --only gpu-access
   check "role reused" out_has "TP=2, node 2 (worker)"
@@ -850,7 +879,7 @@ if want helper_script; then
   helper="$R/usr/local/sbin/spule-usb4-rdma"
   sys="$T/sys"
   conf="$T/conf"
-  printf 'TBV0_ADDR=192.168.240.2/24\nDMABUF_VERBS=0\n' >"$conf"
+  printf 'TBV0_ADDR=10.77.0.2/24\nDMABUF_VERBS=0\n' >"$conf"
   hb="$T/helperbin"
   mkdir -p "$hb"
   for t in "${REAL_TOOLS[@]}"; do ln -sf "$STUBS/$t" "$hb/$t"; done
@@ -915,6 +944,150 @@ EOF
   echo 0 >"$sys/module/thunderbolt_ibverbs/refcnt"
   OUT=$(hrun down); RC=$?
   check "down idle: unloaded" test ! -d "$sys/module/thunderbolt_ibverbs"
+
+  # Config file must be parsed as key=value, never executed as shell code
+  printf 'TBV0_ADDR=10.77.0.2/24\n$(touch "%s/pwned")\nDMABUF_VERBS=0\n' "$T" >"$conf"
+  OUT=$(hrun status); RC=$?
+  check "helper config: no shell eval" test ! -e "$T/pwned"
+  end_case
+fi
+
+if want regression_gpg_multikey; then
+  new_case regression_gpg_multikey
+  rm -rf "$R/opt/rocm"
+  touch "$S/gpg_multi"
+  run_inst --yes --role single --only rocm
+  check "exit 1 on multi-key keyring" rc_is 1
+  check "key not installed" test ! -e "$R/etc/apt/keyrings/rocm.gpg"
+  end_case
+fi
+
+if want regression_model_resume_416; then
+  new_case regression_model_resume_416
+  hf_fixture
+  mkdir -p "$T/model"
+  cp "$S/files/model.safetensors" "$T/model/model.safetensors.part"
+  run_inst --yes --role single --only model --model-dir "$T/model"
+  check "full-size .part verified without HTTP 416" rc_is 0
+  check "no curl for completed .part" not_called 'resolve/sc_4.12bpw/model.safetensors'
+  check "moved into place" test -f "$T/model/model.safetensors" -a ! -e "$T/model/model.safetensors.part"
+  end_case
+fi
+
+if want regression_systemd_quoting; then
+  new_case regression_systemd_quoting
+  mdir="$T/my model %100"
+  mkdir -p "$H/.local/bin" "$mdir"
+  printf '#!/bin/sh\n' >"$H/.local/bin/spule"; chmod +x "$H/.local/bin/spule"
+  echo '{}' >"$mdir/config.json"; echo '{}' >"$mdir/tokenizer.json"; : >"$mdir/m.safetensors"
+  touch "$S/healthy"
+  run_inst --yes --role single --only service --model-dir "$mdir" --host ::1 --port 8102
+  u="$H/.config/systemd/user/spule.service"
+  check "exit 0" rc_is 0
+  check "systemd double-quoted with %% escape" file_has "$u" "\"$T/my model %%100\""
+  check "IPv6 health bracketed" called 'http://\[::1\]:8102/health'
+  check "invalid port rejected" bash -c "
+    OUT=\$(env -i PATH=\"$STUBS\" HOME=\"$H\" TMPDIR=\"$T\" NO_COLOR=1 SPULE_INSTALL_TEST_ROOT=\"$R\" SPULE_INSTALL_NO_TTY=1 CALLS=\"$S/calls\" STATE=\"$S\" FAKE_KVER=\"$KVER_CASE\" FAKE_PCI=\"$PCI_CASE\" bash \"$INSTALL\" --src \"$SRC\" --port 99999 2>&1) && exit 1 || grep -q 'between 1 and 65535' <<<\"\$OUT\"
+  "
+  end_case
+fi
+
+if want regression_gtt_carveout_and_grub; then
+  new_case regression_gtt_carveout_and_grub
+  echo "MemTotal:       30000000 kB" >"$R/proc/meminfo"
+  echo $((96 * 1073741824)) >"$R/sys/class/drm/card1/device/mem_info_vram_total"
+  echo $((16 * 1073741824)) >"$R/sys/class/drm/card1/device/mem_info_gtt_total"
+  echo "BOOT_IMAGE=/boot/vmlinuz ro quiet amdgpu.gttsize=24576 ttm.pages_limit=6291456" >"$R/proc/cmdline"
+  run_inst --yes --role single --only gtt
+  check "exit 2 (reboot + BIOS)" rc_is 2
+  check "writes ~119 GiB target, not 24 GiB" file_has "$R/etc/default/grub.d/90-spule-gtt.cfg" "amdgpu.gttsize=121856 ttm.pages_limit=31195136 ttm.page_pool_size=31195136 kho=off"
+  # Simulate previous update-grub failure: drop-in exists, grub.cfg lacks the limit
+  mkdir -p "$R/boot/grub"
+  echo "linux /boot/vmlinuz ro quiet" >"$R/boot/grub/grub.cfg"
+  : >"$S/calls"
+  run_inst --yes --role single --only gtt
+  check "missing from grub.cfg: re-runs update-grub" called '^update-grub'
+  end_case
+fi
+
+if want regression_rocm7_ignored_on_2604; then
+  new_case regression_rocm7_ignored_on_2604
+  rm -rf "$R/opt/rocm"
+  mkdir -p "$R/opt/rocm-7.2.4/lib/llvm/bin" "$R/opt/rocm-7.2.4/lib/cmake/hip"
+  : >"$R/opt/rocm-7.2.4/lib/llvm/bin/clang++"; chmod +x "$R/opt/rocm-7.2.4/lib/llvm/bin/clang++"
+  : >"$R/opt/rocm-7.2.4/lib/libamdhip64.so"
+  run_inst --dry-run --role single --only rocm
+  check "26.04 auto selects ROCm 10, not stale ROCm 7" out_has "preset rocm10"
+  end_case
+fi
+
+if want regression_rustup_no_default_and_cmake_rdma_cache; then
+  new_case regression_rustup_no_default_and_cmake_rdma_cache
+  touch "$S/cargo_no_default"
+  mkdir -p "$SRC/build/rocm10"
+  echo "_spule_ibverbs_library:FILEPATH=_spule_ibverbs_library-NOTFOUND" >"$SRC/build/rocm10/CMakeCache.txt"
+  run_inst --yes --role single --only build
+  check "exit 0" rc_is 0
+  check "sets default toolchain" called '^rustup default stable'
+  check "unsets stale ibverbs cache" called '^cmake --preset rocm10 -U _spule_ibverbs_include_dir -U _spule_ibverbs_library'
+  end_case
+fi
+
+if want regression_mainline_headers_and_50_patch; then
+  new_case regression_mainline_headers_and_50_patch
+  touch "$S/no_apt_headers"
+  run_inst --yes --role worker --only rdma
+  check "exit 1 (no headers)" rc_is 1
+  check "does not ask apt for missing mainline headers" not_called 'apt-get .*linux-headers-'
+  check "helpful headers error reached" out_has "no kernel headers for $KV_NEW"
+  # Verify 50.0 checksum is enforced on fake tarball, and 0003 verbs.h failure is skipped under -DENABLE_STATIC=0
+  mkdir -p "$R/lib/modules/$KV_NEW/build" "$T/tarsrc/rdma-core-50.0"
+  touch "$S/have_module" "$S/dkms_done" "$S/patch_fail_verbs"
+  rm "$R/usr/lib/x86_64-linux-gnu/libibverbs/libusb4_rdma-rdmav59.so" "$R/etc/libibverbs.d/usb4_rdma.driver"
+  echo "50.0-2build2" >"$S/ibv_version"
+  echo "0003-libibverbs-verbs.h-declare-verbs_provider_usb4_rdma.patch" >"$S/donnerkeule/packaging/rdma-core-patches/series"
+  : >"$S/donnerkeule/packaging/rdma-core-patches/0003-libibverbs-verbs.h-declare-verbs_provider_usb4_rdma.patch"
+  echo fake >"$T/tarsrc/rdma-core-50.0/README"
+  tar -czf "$S/rdma-core.tar.gz" -C "$T/tarsrc" rdma-core-50.0
+  run_inst --yes --role worker --only rdma
+  check "50.0: wrong tarball refused" out_has "the rdma-core 50.0 tarball has the wrong SHA-256"
+  echo "55.0-1" >"$S/ibv_version"
+  run_inst --yes --role worker --only rdma --allow-unsupported
+  check "0003 patch failure skipped under ENABLE_STATIC=0" out_has "skipping static-only patch"
+  end_case
+fi
+
+if want regression_unrelated_src_no_pull; then
+  new_case regression_unrelated_src_no_pull
+  mkdir -p "$T/other/.git"
+  OUT=$(cd "$T" && env -i PATH="$STUBS" HOME="$H" TMPDIR="$T" LANG=C.UTF-8 TERM=dumb NO_COLOR=1 \
+    SPULE_INSTALL_TEST_ROOT="$R" SPULE_INSTALL_NO_TTY=1 CALLS="$S/calls" STATE="$S" \
+    FAKE_KVER="$KVER_CASE" FAKE_PCI="$PCI_CASE" bash "$INSTALL" --src "$T/other" --yes --role single 2>&1)
+  RC=$?
+  check "exit 1" rc_is 1
+  check "no git pull on unrelated repo" not_called '^git -C .* pull'
+  check "refuses non-spule dir" out_has "exists but is not a spule checkout"
+  end_case
+fi
+
+if want regression_rdma_systemd_and_role_switch; then
+  new_case regression_rdma_systemd_and_role_switch
+  mkdir -p "$R/lib/modules/$KV_NEW/build"
+  touch "$S/have_module" "$S/dkms_done"
+  run_inst --yes --role leader --peer node2 --only rdma
+  check "DefaultDependencies=no in boot unit" file_has "$R/etc/systemd/system/spule-usb4-rdma.service" "DefaultDependencies=no"
+  check "leader tbv0 saved" file_has "$H/.config/spule/install.conf" "TBV0_ADDR=10.77.0.1/24"
+  run_inst --yes --role worker --only rdma
+  check "switching role resets tbv0 to .2" file_has "$R/etc/default/spule-usb4-rdma" "TBV0_ADDR=10.77.0.2/24"
+  end_case
+fi
+
+if want regression_only_glob_and_space; then
+  new_case regression_only_glob_and_space
+  run_inst --only 'rocm build'
+  check "space-separated --only rejected" rc_is 1
+  run_inst --only '*'
+  check "glob in --only rejected" rc_is 1
   end_case
 fi
 

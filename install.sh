@@ -35,6 +35,7 @@ DONNERKEULE_PIN="0d38536259aba36563df7e8e831da7d35e6cb5b9"
 # SHA-256 of the rdma-core release tarballs the usb4_rdma provider is built from (the same
 # file as Ubuntu's rdma-core_<version>.orig.tar.gz).
 declare -A RDMA_CORE_SHA256=(
+  [50.0]="405b9dd551120da9d1b8944c5ad24ab1f478fb13caedf5bf0d47053a6d6e20cc"
   [61.0]="340be509137103677ea30798d6ffe64a991148dae333b79a5bc0744e219fde2f"
 )
 MODEL_REPO="turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3"
@@ -136,6 +137,37 @@ show_cmd() { printf '   %s$ %s%s\n' "$C_D" "$*" "$C_0"; }
 
 quote_cmd() { local out="" a; for a in "$@"; do out+="$(printf '%q' "$a") "; done; printf '%s' "${out% }"; }
 
+systemd_quote_cmd() {
+  # Quotes a command line for systemd ExecStart= (systemd.syntax(7)): rejects newlines/CR,
+  # doubles % (specifiers) and $ (env expansion), escapes \ and ", and double-quotes when needed.
+  local out="" a
+  for a in "$@"; do
+    if [[ $a == *$'\n'* || $a == *$'\r'* ]]; then
+      die "cannot write a systemd unit with a newline in an argument."
+    fi
+    a=${a//\\/\\\\}
+    a=${a//\"/\\\"}
+    a=${a//%/%%}
+    a=${a//\$/\$\$}
+    if [[ -z $a || $a =~ [[:space:]\'\"\\\%\$\;\#] ]]; then
+      out+="\"$a\" "
+    else
+      out+="$a "
+    fi
+  done
+  printf '%s' "${out% }"
+}
+
+host_port() {
+  # Formats HOST:PORT, bracketing bare IPv6 literals.
+  local h=$1 p=$2
+  if [[ $h == *:* && $h != \[* ]]; then
+    printf '[%s]:%s' "$h" "$p"
+  else
+    printf '%s:%s' "$h" "$p"
+  fi
+}
+
 # ----------------------------------------------------------------------------------------
 # Questions
 # ----------------------------------------------------------------------------------------
@@ -157,7 +189,10 @@ confirm() {
   need_tty "$q"
   while true; do
     printf '   %s?%s %s %s ' "$C_C" "$C_0" "$q" "$hint" >/dev/tty
-    IFS= read -r ans </dev/tty || ans=""
+    if ! IFS= read -r ans </dev/tty; then
+      printf '\n' >/dev/tty
+      die "input closed while waiting for an answer ($q)." "re-run from a terminal or pass --yes."
+    fi
     ans=${ans,,}
     [[ -z $ans ]] && ans=$def
     case $ans in y|yes) return 0 ;; n|no) return 1 ;; esac
@@ -193,7 +228,10 @@ ask_value() {
     else
       printf '   %s?%s %s ' "$C_C" "$C_0" "$q" >/dev/tty
     fi
-    IFS= read -r ans </dev/tty || ans=""
+    if ! IFS= read -r ans </dev/tty; then
+      printf '\n' >/dev/tty
+      die "input closed while waiting for a value ($q)." "re-run from a terminal or pass it on the command line."
+    fi
     [[ -z $ans ]] && ans=$def
     if [[ -n $ans || -z $required ]]; then printf -v "$var" '%s' "$ans"; return 0; fi
   done
@@ -210,7 +248,10 @@ ask_choice() {
   for label in "$@"; do printf '      %d) %s\n' "$i" "$label" >/dev/tty; i=$((i + 1)); done
   while true; do
     printf '     choice [%s]: ' "$def" >/dev/tty
-    IFS= read -r ans </dev/tty || ans=""
+    if ! IFS= read -r ans </dev/tty; then
+      printf '\n' >/dev/tty
+      die "input closed while waiting for a choice ($q)." "re-run from a terminal or pass --role."
+    fi
     [[ -z $ans ]] && ans=$def
     if [[ $ans =~ ^[0-9]+$ ]] && (( ans >= 1 && ans <= $# )); then printf -v "$var" '%s' "$ans"; return 0; fi
   done
@@ -319,8 +360,14 @@ put_file() {
     info "$path changes:"
     diff -u "$dst" "$new" | tail -n +3 | sed 's/^/     /' || true
     if ! grep -q "spule install.sh" "$dst" 2>/dev/null; then
-      if [[ $who == root ]]; then as_root cp -a "$dst" "$dst.bak-spule"; else run cp -a "$dst" "$dst.bak-spule"; fi
-      info "backup: $path.bak-spule"
+      if [[ $who == root && $path == /etc/apt/* ]]; then
+        local bak="$ROOT/var/backups/spule/${path#/}.bak-spule"
+        as_root install -D -m 644 "$dst" "$bak"
+        info "backup: /var/backups/spule/${path#/}.bak-spule"
+      else
+        if [[ $who == root ]]; then as_root cp -a "$dst" "$dst.bak-spule"; else run cp -a "$dst" "$dst.bak-spule"; fi
+        info "backup: $path.bak-spule"
+      fi
     fi
   else
     info "creating $path"
@@ -404,12 +451,17 @@ declare -A CLI_SET=()
 load_conf() {
   # Saved answers fill in everything that was not given on the command line.
   [[ -r $CONF_FILE ]] || return 0
-  local key val k
-  while IFS='=' read -r key val; do
+  local key val k saved_role=""
+  while IFS='=' read -r key val || [[ -n $key ]]; do
+    [[ $key == ROLE ]] && saved_role=$val
     for k in "${CONF_KEYS[@]}"; do
       if [[ $k == "$key" && -z ${CLI_SET[$k]:-} && -n $val ]]; then printf -v "$k" '%s' "$val"; fi
     done
   done <"$CONF_FILE"
+  # Switching between leader and worker on the command line must not inherit the old role's tbv0 IP.
+  if [[ -n ${CLI_SET[ROLE]:-} && -n $saved_role && $ROLE != "$saved_role" && -z ${CLI_SET[TBV0_ADDR]:-} ]]; then
+    TBV0_ADDR=""
+  fi
   CONF_LOADED=1
 }
 CONF_LOADED=0
@@ -463,7 +515,7 @@ Model and service:
 TP=2 (USB4 RDMA, roles leader/worker):
   --peer HOST             leader: LAN hostname or IP of node 2 (the worker)
   --tbv0-addr CIDR        address of the dummy RoCE netdev tbv0
-                          (default 192.168.240.1/24 on the leader, .2 on the worker)
+                          (default 10.77.0.1/24 on the leader, .2 on the worker)
   --dmabuf-verbs 0|1      driver mode, must be the same on both nodes (default 0 = native framed)
   --no-ringfix            do not install donnerkeule's patched thunderbolt.ko
   --h2h                   also install the USB4 H2H SMU module (Sixunited AXB35-02 only, risky)
@@ -516,19 +568,28 @@ parse_args() {
 }
 
 validate_args() {
-  local p
+  local p list parts=()
   [[ -z $ROLE || $ROLE =~ ^(single|leader|worker)$ ]] || die "--role must be single, leader or worker (got '$ROLE')."
   [[ $ROCM_CHOICE =~ ^(auto|10|7)$ ]] || die "--rocm must be 10, 7 or auto (got '$ROCM_CHOICE')."
   [[ $DMABUF_VERBS =~ ^[01]$ ]] || die "--dmabuf-verbs must be 0 or 1 (got '$DMABUF_VERBS')."
-  [[ $HTTP_PORT =~ ^[0-9]+$ ]] || die "--port must be a number (got '$HTTP_PORT')."
+  [[ $HTTP_HOST =~ ^[A-Za-z0-9._:-]+$ ]] || die "--host must be a hostname or IP address (got '$HTTP_HOST')."
+  [[ $HTTP_PORT =~ ^[0-9]+$ ]] && (( HTTP_PORT >= 1 && HTTP_PORT <= 65535 )) ||
+    die "--port must be a number between 1 and 65535 (got '$HTTP_PORT')."
   [[ -z $JOBS || $JOBS =~ ^[1-9][0-9]*$ ]] || die "--jobs must be a positive number (got '$JOBS')."
   [[ -z $MAX_CONTEXT || $MAX_CONTEXT =~ ^[1-9][0-9]*$ ]] || die "--max-context must be a positive number."
   [[ -z $PEER || $PEER =~ ^[A-Za-z0-9._:-]+$ ]] || die "--peer must be a hostname or IP address (got '$PEER')."
   [[ -z $TBV0_ADDR || $TBV0_ADDR =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$ ]] ||
-    die "--tbv0-addr must look like 192.168.240.1/24 (got '$TBV0_ADDR')."
-  for p in ${ONLY//,/ } ${SKIP//,/ }; do
-    [[ $p =~ ^(rocm|gpu-access|gtt|build|model|rdma|rdma-test|service)$ ]] ||
-      die "unknown step '$p' in --only/--skip." "valid steps: rocm, gpu-access, gtt, build, model, rdma, rdma-test, service"
+    die "--tbv0-addr must look like 10.77.0.1/24 (got '$TBV0_ADDR')."
+  for list in "$ONLY" "$SKIP"; do
+    [[ -n $list ]] || continue
+    IFS=, read -ra parts <<<"$list"
+    for p in "${parts[@]}"; do
+      [[ $p =~ ^(rocm|gpu-access|gtt|build|model|rdma|rdma-test|service)$ ]] ||
+        die "unknown step '$p' in --only/--skip." "valid steps: rocm, gpu-access, gtt, build, model, rdma, rdma-test, service"
+    done
+  done
+  for p in "$MODEL_DIR" "$PREFIX" "$SRC_DIR" "$DONNERKEULE_DIR"; do
+    [[ $p != *$'\n'* && $p != *$'\r'* ]] || die "directory paths must not contain newlines."
   done
   MODEL_DIR=$(abs_path "$MODEL_DIR")
   PREFIX=$(abs_path "$PREFIX")
@@ -561,18 +622,14 @@ ensure_source() {
   SRC_DIR=${SRC_DIR:-$HOME/.local/src/spule}
   step "Getting the spule source"
   info "No spule checkout next to this script; using $SRC_DIR"
-  if [[ -e $SRC_DIR && ! -d $SRC_DIR/.git ]]; then
-    die "$SRC_DIR exists but is not a spule git checkout." "move it away or pass --src DIR."
+  if [[ -e $SRC_DIR ]]; then
+    die "$SRC_DIR exists but is not a spule checkout." "move it away or pass --src DIR."
   fi
   if ! command -v git >/dev/null 2>&1; then
     apt_install "git for cloning" git ca-certificates || die "git is needed to download spule."
   fi
-  if [[ -d $SRC_DIR/.git ]]; then
-    run git -C "$SRC_DIR" pull --ff-only
-  else
-    confirm "Clone $SPULE_GIT_URL to $SRC_DIR?" || die "no source checkout." "clone it yourself and run its install.sh."
-    run git clone "$SPULE_GIT_URL" "$SRC_DIR"
-  fi
+  confirm "Clone $SPULE_GIT_URL to $SRC_DIR?" || die "no source checkout." "clone it yourself and run its install.sh."
+  run git clone "$SPULE_GIT_URL" "$SRC_DIR"
   if (( DRY_RUN )); then
     info "(dry run: would continue with $SRC_DIR/install.sh)"
     exit 0
@@ -604,15 +661,22 @@ read_os() {
 }
 
 read_memory() {
-  local kb vram=0 gtt=0 f
+  local kb vram=0 gtt=0 f dev_dir fallback=""
   kb=$(awk '/^MemTotal:/ { print $2 }' "$ROOT/proc/meminfo" 2>/dev/null || echo 0)
   MEM_GIB=$(( kb / 1048576 ))
   for f in "$ROOT"/sys/class/drm/card*/device/mem_info_vram_total; do
     [[ -r $f ]] || continue
-    vram=$(<"$f")
-    gtt=$(cat "${f%vram_total}gtt_total" 2>/dev/null || echo 0)
-    break
+    [[ -z $fallback ]] && fallback=$f
+    dev_dir=$(dirname "$f")
+    if [[ "$(cat "$dev_dir/vendor" 2>/dev/null || true)" == "0x1002" && "$(cat "$dev_dir/device" 2>/dev/null || true)" == "0x1586" ]]; then
+      fallback=$f
+      break
+    fi
   done
+  if [[ -n $fallback ]]; then
+    vram=$(<"$fallback")
+    gtt=$(cat "${fallback%vram_total}gtt_total" 2>/dev/null || echo 0)
+  fi
   VRAM_GIB=$(( vram / 1073741824 ))
   GTT_GIB=$(( gtt / 1073741824 ))
   # Strix Halo boards come with 32/64/96/128 GB; MemTotal is a bit lower than the RAM.
@@ -634,9 +698,6 @@ detect_gpu() {
 
 preflight() {
   step "Checking this machine"
-  (( EUID != 0 )) || die "please run the installer as your normal user, not as root." \
-    "run ./install.sh without sudo; it asks for sudo only for the steps that need it."
-  (( BASH_VERSINFO[0] >= 4 )) || die "bash 4 or newer is needed."
   [[ "$(uname -m)" == x86_64 ]] || die "spule needs an x86-64 machine (AMD Strix Halo)."
 
   read_os
@@ -723,15 +784,27 @@ choose_role() {
 
 PRESET="" ROCM_PATH_SEL=""
 
-rocm_ok() { [[ -x "$ROOT$1/lib/llvm/bin/clang++" && -e "$ROOT$1/lib/libamdhip64.so" && -d "$ROOT$1/lib/cmake/hip" ]]; }
+rocm_ok() {
+  [[ -x "$ROOT$1/lib/llvm/bin/clang++" && -e "$ROOT$1/lib/libamdhip64.so" && -d "$ROOT$1/lib/cmake/hip" ]] || return 1
+  if [[ -z $ROOT ]]; then
+    "$1/lib/llvm/bin/clang++" --version >/dev/null 2>&1 || return 1
+  fi
+  return 0
+}
 
 select_rocm() {
   local want=$ROCM_CHOICE
   if [[ $want == auto ]]; then
-    if rocm_ok "$ROCM10_PREFIX"; then want=10
-    elif rocm_ok "$ROCM7_PREFIX"; then want=7
-    elif [[ $OS_VER == 24.04 ]]; then want=7
-    else want=10
+    if [[ $OS_VER == 26.04 ]]; then
+      want=10
+    elif [[ $OS_VER == 24.04 ]]; then
+      want=7
+    elif rocm_ok "$ROCM10_PREFIX"; then
+      want=10
+    elif rocm_ok "$ROCM7_PREFIX"; then
+      want=7
+    else
+      want=10
     fi
   fi
   if [[ $want == 10 ]]; then PRESET=rocm10 ROCM_PATH_SEL=$ROCM10_PREFIX; else PRESET=rocm7 ROCM_PATH_SEL=$ROCM7_PREFIX; fi
@@ -746,9 +819,10 @@ install_rocm_key() {
   if (( ! DRY_RUN )); then
     curl -fsSL --retry 3 "$ROCM_KEY_URL" | gpg --dearmor >"$TMP/rocm.gpg" ||
       die "could not download the AMD ROCm key from $ROCM_KEY_URL." "check the internet connection and re-run."
-    fpr=$(gpg --show-keys --with-colons "$TMP/rocm.gpg" 2>/dev/null | awk -F: '/^fpr:/ { print $10; exit }' || true)
+    fpr=$(gpg --show-keys --with-colons "$TMP/rocm.gpg" 2>/dev/null |
+      awk -F: '$1 == "pub" { pubs++ } $1 == "fpr" && pubs == 1 && !f { f = $10 } END { if (pubs == 1) print f }' || true)
     [[ $fpr == "$ROCM_KEY_FPR" ]] ||
-      die "the downloaded AMD key has fingerprint '$fpr', expected $ROCM_KEY_FPR." "do not continue; report this at https://github.com/spule-dev/spule/issues"
+      die "the downloaded AMD key has fingerprint '${fpr:-invalid or multiple keys}', expected $ROCM_KEY_FPR." "do not continue; report this at https://github.com/spule-dev/spule/issues"
     ok "AMD key fingerprint $fpr"
   fi
   as_root install -D -m 644 "$TMP/rocm.gpg" "$key"
@@ -807,6 +881,7 @@ deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/ro
 deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/graphics/7.2.4/ubuntu $codename main
 EOF
     put_file root /etc/apt/preferences.d/repo-radeon-pin-600 644 <<'EOF'
+# Added by spule install.sh
 Package: *
 Pin: release o=repo.radeon.com
 Pin-Priority: 600
@@ -852,7 +927,11 @@ phase_gpu_access() {
     fi
   fi
   NEED_RELOGIN=1
-  manual "log out and back in (or reboot) so the new group membership (${missing[*]}) takes effect"
+  if (( DRY_RUN )); then
+    info "(logging out and back in will be needed for the new group membership: ${missing[*]})"
+  else
+    manual "log out and back in (or reboot) so the new group membership (${missing[*]}) takes effect"
+  fi
 }
 
 # ----------------------------------------------------------------------------------------
@@ -863,41 +942,67 @@ NEED_REBOOT=0
 
 phase_gtt() {
   step "GPU memory limit (GTT)"
-  local cmdline target_gib gtt_mib pages dropin="/etc/default/grub.d/90-spule-gtt.cfg"
+  local cmdline target_gib gtt_mib pages params dropin="/etc/default/grub.d/90-spule-gtt.cfg"
   cmdline=$(cat "$ROOT/proc/cmdline" 2>/dev/null || true)
-  target_gib=$(( MEM_GIB - 4 ))
+  # When BIOS carves out > 4 GiB as static VRAM, compute from PHYS_GIB (assuming the user
+  # lowers the BIOS carveout to ~1 GiB) so we never bake a crippled GTT cap into GRUB.
+  if (( VRAM_GIB > 4 )); then
+    target_gib=$(( PHYS_GIB - 5 ))
+  else
+    target_gib=$(( MEM_GIB - 4 ))
+  fi
   (( target_gib < 8 )) && target_gib=8
   gtt_mib=$(( target_gib * 1024 ))
   pages=$(( gtt_mib * 256 ))
-  if [[ $cmdline == *"ttm.pages_limit="* ]]; then
+  params="amdgpu.gttsize=$gtt_mib ttm.pages_limit=$pages ttm.page_pool_size=$pages"
+  ver_ge "$(kernel_mm)" "7.0" && params+=" kho=off"
+
+  local cur_pages=0
+  if [[ $cmdline =~ ttm\.pages_limit=([0-9]+) ]]; then cur_pages=${BASH_REMATCH[1]}; fi
+  if (( cur_pages > 0 )) && (( GTT_GIB >= target_gib - 4 || (GTT_GIB == 0 && cur_pages * 10 >= pages * 9) )); then
     ok "kernel command line already sets ttm.pages_limit (GTT now ${GTT_GIB} GiB)"
     return 0
   fi
+  if (( cur_pages > 0 )); then
+    warn "kernel command line sets ttm.pages_limit=$cur_pages (GTT ${GTT_GIB} GiB), which is below the ${target_gib} GiB target"
+  fi
+  local grub_cfg="$ROOT/boot/grub/grub.cfg"
   if [[ -f "$ROOT$dropin" ]] && grep -q "ttm.pages_limit=$pages" "$ROOT$dropin"; then
-    ok "$dropin is in place; it takes effect after a reboot"
-    NEED_REBOOT=1
-    manual "reboot so the GTT setting from $dropin takes effect"
-    return 0
+    if [[ ! -f $grub_cfg ]] || grep -q "ttm.pages_limit=$pages" "$grub_cfg"; then
+      ok "$dropin is in place; it takes effect after a reboot"
+      NEED_REBOOT=1
+      if (( DRY_RUN )); then
+        info "(a reboot is needed so the GTT setting from $dropin takes effect)"
+      else
+        manual "reboot so the GTT setting from $dropin takes effect"
+      fi
+      return 0
+    fi
+    warn "$dropin exists, but /boot/grub/grub.cfg does not include it yet (previous update-grub failed?)"
   fi
   info "By default Linux lets the GPU use only about half of the RAM (now ${GTT_GIB} GiB)."
-  info "spule needs more: the installer can add 'amdgpu.gttsize=$gtt_mib ttm.pages_limit=$pages'"
+  info "spule needs more: the installer can add '$params'"
   info "(${target_gib} GiB) to the kernel command line through $dropin and run update-grub."
   if ! command -v update-grub >/dev/null 2>&1 || [[ ! -d "$ROOT/etc/default/grub.d" ]]; then
     warn "GRUB was not found (systemd-boot or another boot loader?)"
-    manual "add 'amdgpu.gttsize=$gtt_mib ttm.pages_limit=$pages' to the kernel command line of your boot loader and reboot"
+    manual "add '$params' to the kernel command line of your boot loader and reboot"
     return 0
   fi
   if ! confirm "Add the GTT setting to GRUB (uses sudo, needs a reboot)?"; then
-    manual "add 'amdgpu.gttsize=$gtt_mib ttm.pages_limit=$pages' to GRUB_CMDLINE_LINUX_DEFAULT, run sudo update-grub, reboot"
+    manual "add '$params' to GRUB_CMDLINE_LINUX_DEFAULT, run sudo update-grub, reboot"
     return 0
   fi
   put_file root "$dropin" 644 <<EOF
 # Added by spule install.sh: let the Strix Halo GPU use ${target_gib} GiB of the RAM (GTT).
-GRUB_CMDLINE_LINUX_DEFAULT="\$GRUB_CMDLINE_LINUX_DEFAULT amdgpu.gttsize=$gtt_mib ttm.pages_limit=$pages"
+GRUB_CMDLINE_LINUX_DEFAULT="\$GRUB_CMDLINE_LINUX_DEFAULT $params"
 EOF
   as_root update-grub
   NEED_REBOOT=1
-  manual "reboot so the new GTT size (${target_gib} GiB) takes effect"
+  if (( DRY_RUN )); then
+    info "(a reboot will be needed so the new GTT size (${target_gib} GiB) takes effect)"
+  else
+    manual "reboot so the new GTT size (${target_gib} GiB) takes effect"
+  fi
 }
 
 # ----------------------------------------------------------------------------------------
@@ -907,6 +1012,7 @@ EOF
 BIN=""
 BIN_CHANGED=0
 CARGO=""
+RUSTUP=""
 
 find_cargo() {
   if command -v cargo >/dev/null 2>&1; then CARGO=$(command -v cargo)
@@ -915,29 +1021,51 @@ find_cargo() {
   fi
 }
 
+find_rustup() {
+  if [[ -n $CARGO && -x "$(dirname "$CARGO")/rustup" ]]; then RUSTUP="$(dirname "$CARGO")/rustup"
+  elif command -v rustup >/dev/null 2>&1; then RUSTUP=$(command -v rustup)
+  elif [[ -x $HOME/.cargo/bin/rustup ]]; then RUSTUP=$HOME/.cargo/bin/rustup
+  else RUSTUP=""
+  fi
+}
+
 rust_version() { "$CARGO" --version 2>/dev/null | awk '{ print $2 }'; }
 
 ensure_rust() {
   find_cargo
-  if [[ -n $CARGO ]] && ver_ge "$(rust_version)" "$MIN_RUST"; then
-    ok "Rust $(rust_version) ($CARGO)"
+  find_rustup
+  local rv=""
+  [[ -n $CARGO ]] && rv=$(rust_version)
+  if [[ -n $CARGO && -n $rv ]] && ver_ge "$rv" "$MIN_RUST"; then
+    ok "Rust $rv ($CARGO)"
     return 0
   fi
-  if [[ -n $CARGO ]] && command -v rustup >/dev/null 2>&1; then
-    info "Rust $(rust_version) is older than $MIN_RUST."
-    confirm "Update the stable toolchain with rustup?" || { manual "rustup update stable"; return 1; }
-    run rustup update stable
+  if [[ -n $RUSTUP ]]; then
+    if [[ -z $rv ]]; then
+      info "rustup is installed, but no default Rust toolchain is configured yet."
+      confirm "Install and select the stable Rust toolchain with rustup?" ||
+        { manual "rustup toolchain install stable --profile minimal && rustup default stable"; return 1; }
+      run "$RUSTUP" toolchain install stable --profile minimal
+      run "$RUSTUP" default stable
+    else
+      info "Rust $rv is older than $MIN_RUST."
+      confirm "Update the stable toolchain with rustup?" || { manual "rustup update stable"; return 1; }
+      run "$RUSTUP" update stable
+    fi
+    find_cargo
+    [[ -n $CARGO ]] || CARGO=cargo
     return 0
   fi
   if [[ -n $CARGO ]]; then
-    die "Rust $(rust_version) from $CARGO is older than $MIN_RUST, and rustup is not installed." \
+    die "Rust ${rv:-unknown} from $CARGO is older than $MIN_RUST, and rustup is not installed." \
         "remove the distribution's cargo/rustc (sudo apt remove cargo rustc) and re-run; the installer then sets up rustup."
   fi
   info "Rust is not installed. The installer uses Ubuntu's rustup package and installs the stable toolchain"
   info "into ~/.rustup and ~/.cargo (about 300 MB download, no sudo needed for the toolchain)."
   apt_install "Rust toolchain manager" rustup || return 1
-  run rustup toolchain install stable --profile minimal
-  run rustup default stable
+  find_rustup
+  run "${RUSTUP:-rustup}" toolchain install stable --profile minimal
+  run "${RUSTUP:-rustup}" default stable
   find_cargo
   [[ -n $CARGO ]] || CARGO=cargo
 }
@@ -961,7 +1089,12 @@ phase_build() {
 
   LOG_DIR=${LOG_DIR:-$TMP}
   info "Building core/ with CMake preset $PRESET and $JOBS parallel jobs (the first build takes a while)."
-  run_logged -C "$SRC_DIR" "cmake-configure" cmake --preset "$PRESET" ||
+  local cmake_extra=()
+  local cache="$SRC_DIR/build/$PRESET/CMakeCache.txt"
+  if [[ -f $cache ]] && grep -qE '^_spule_ibverbs_(include_dir|library):.*-NOTFOUND$' "$cache"; then
+    cmake_extra=(-U _spule_ibverbs_include_dir -U _spule_ibverbs_library)
+  fi
+  run_logged -C "$SRC_DIR" "cmake-configure" cmake --preset "$PRESET" "${cmake_extra[@]}" ||
     die "CMake configure failed." "see the log above; a common cause is an incomplete ROCm install (./install.sh --only rocm)."
   run_logged -C "$SRC_DIR" "cmake-build" cmake --build --preset "$PRESET" -j "$JOBS" ||
     die "building core/ failed." "see the log above. If the machine ran out of memory, retry with --jobs 2."
@@ -1021,9 +1154,20 @@ phase_build() {
 
 default_model_dir() { printf '%s' "$HOME/models/${MODEL_REPO#*/}-$MODEL_REV"; }
 
+model_dir_ready() {
+  local d=$1 s
+  [[ -f $d/config.json && -f $d/tokenizer.json ]] || return 1
+  for s in "$d"/*.safetensors; do [[ -f $s ]] && return 0; done
+  return 1
+}
+
 hf_curl() {
   local auth=()
-  [[ -n ${HF_TOKEN:-} ]] && auth=(-H "Authorization: Bearer $HF_TOKEN")
+  if [[ -n ${HF_TOKEN:-} ]]; then
+    local cfg="$TMP/hf-auth.cfg"
+    ( umask 077; printf 'header = "Authorization: Bearer %s"\n' "$HF_TOKEN" >"$cfg" )
+    auth=(-K "$cfg")
+  fi
   curl -fL --retry 5 --retry-delay 5 "${auth[@]}" "$@"
 }
 
@@ -1064,13 +1208,20 @@ phase_model() {
   manifest=$(<"$TMP/manifest")
   [[ -n $manifest ]] || die "huggingface.co returned no files for $MODEL_REPO@$MODEL_REV."
 
-  local total=0 todo=0 nfiles=0 size sha path have
+  local total=0 todo=0 nfiles=0 size sha path have psize
   while IFS=$'\t' read -r size sha path; do
     [[ $path =~ ^[A-Za-z0-9._/-]+$ && $path != *..* && $path != /* ]] ||
       die "unexpected file name in the model listing: '$path'."
     total=$(( total + size )); nfiles=$(( nfiles + 1 ))
     have=$(stat -c %s "$MODEL_DIR/$path" 2>/dev/null || echo -1)
-    (( have == size )) || todo=$(( todo + size ))
+    if (( have != size )); then
+      psize=$(stat -c %s "$MODEL_DIR/$path.part" 2>/dev/null || echo 0)
+      if (( psize > 0 && psize <= size )); then
+        todo=$(( todo + size - psize ))
+      else
+        todo=$(( todo + size ))
+      fi
+    fi
   done <<<"$manifest"
 
   run mkdir -p "$MODEL_DIR"
@@ -1108,10 +1259,21 @@ phase_model() {
     fi
     url="https://huggingface.co/$MODEL_REPO/resolve/$MODEL_REV/$path"
     mkdir -p "$(dirname "$dst")"
-    if [[ -f $dst.part ]] && (( $(stat -c %s "$dst.part") > size )); then rm -f "$dst.part"; fi
-    info "downloading $path ($(gib "$size") GiB)"
-    hf_curl -C - --progress-bar -o "$dst.part" "$url" ||
-      die "download of $path failed." "re-run ./install.sh --only model; it resumes where it stopped."
+    local part_size=-1
+    if [[ -f $dst.part ]]; then
+      part_size=$(stat -c %s "$dst.part" 2>/dev/null || echo -1)
+      if (( part_size > size )); then
+        rm -f "$dst.part"
+        part_size=-1
+      fi
+    fi
+    if (( part_size != size )); then
+      info "downloading $path ($(gib "$size") GiB)"
+      hf_curl -C - --progress-bar -o "$dst.part" "$url" ||
+        die "download of $path failed." "re-run ./install.sh --only model; it resumes where it stopped."
+    else
+      info "resuming verification of completed download $path"
+    fi
     (( $(stat -c %s "$dst.part") == size )) || {
       rm -f "$dst.part"
       die "$path has the wrong size after the download." "re-run ./install.sh --only model."
@@ -1127,7 +1289,8 @@ phase_model() {
     mv -f "$dst.part" "$dst"
     [[ $sha == - ]] || printf '%s  %s\n' "$sha" "$path" >>"$verified"
   done <<<"$manifest"
-  [[ -f $MODEL_DIR/config.json ]] || die "the download finished, but $MODEL_DIR/config.json is missing."
+  model_dir_ready "$MODEL_DIR" ||
+    die "the download finished, but required model files (config.json, tokenizer.json, *.safetensors) are missing in $MODEL_DIR."
   printf '%s\n' "$MODEL_REPO@$MODEL_REV" >"$marker"
   note_done "model in $MODEL_DIR"
   ok "model complete in $MODEL_DIR"
@@ -1160,8 +1323,11 @@ dk_pkg_installed() {
 
 ringfix_present() {
   dk_pkg_installed thunderbolt-ringfix && return 0
-  # A thunderbolt.ko from /lib/modules/*/updates (self-built) counts as already patched.
-  [[ "$(modinfo -n thunderbolt 2>/dev/null || true)" == */updates/* ]]
+  # A thunderbolt.ko from /lib/modules/*/updates or /extra (self-built/DKMS) counts as already patched.
+  case "$(modinfo -n thunderbolt 2>/dev/null || true)" in
+    */updates/*|*/extra/*) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 ensure_donnerkeule_src() {
@@ -1171,15 +1337,35 @@ ensure_donnerkeule_src() {
     head=$(git -C "$DONNERKEULE_DIR" rev-parse HEAD 2>/dev/null || echo "no git")
     ok "donnerkeule source: $DONNERKEULE_DIR (${head:0:12})"
     if [[ $head != "$DONNERKEULE_PIN" ]]; then
-      info "(the installer is tested with donnerkeule ${DONNERKEULE_PIN:0:12}; this checkout is used as it is)"
+      warn "donnerkeule checkout is at ${head:0:12} (installer is tested with ${DONNERKEULE_PIN:0:12}); continuing with this checkout"
     fi
     return 0
   fi
   [[ -e $DONNERKEULE_DIR ]] && die "$DONNERKEULE_DIR exists but is no donnerkeule checkout." "move it away or pass --donnerkeule-dir."
   info "The USB4 RDMA driver comes from donnerkeule (GPL-2.0, $DONNERKEULE_GIT_URL)."
   confirm "Clone donnerkeule ($DONNERKEULE_REF) to $DONNERKEULE_DIR?" || { manual "clone $DONNERKEULE_GIT_URL"; return 1; }
-  run git clone --quiet "$DONNERKEULE_GIT_URL" "$DONNERKEULE_DIR"
-  run git -C "$DONNERKEULE_DIR" -c advice.detachedHead=false checkout --quiet "$DONNERKEULE_REF"
+  if (( DRY_RUN )); then
+    show_cmd "git clone --quiet $DONNERKEULE_GIT_URL $DONNERKEULE_DIR"
+    show_cmd "git -C $DONNERKEULE_DIR -c advice.detachedHead=false checkout --quiet $DONNERKEULE_REF"
+    return 0
+  fi
+  mkdir -p "$(dirname "$DONNERKEULE_DIR")"
+  local stage="$DONNERKEULE_DIR.tmp.$$"
+  rm -rf "$stage"
+  if ! try_run git clone --quiet "$DONNERKEULE_GIT_URL" "$stage" ||
+     ! try_run git -C "$stage" -c advice.detachedHead=false checkout --quiet "$DONNERKEULE_REF"; then
+    rm -rf "$stage"
+    die "could not clone donnerkeule ($DONNERKEULE_REF)." "check the internet connection and re-run."
+  fi
+  if [[ $DONNERKEULE_REF == "$DONNERKEULE_PIN" ]]; then
+    local got_head
+    got_head=$(git -C "$stage" rev-parse HEAD 2>/dev/null || true)
+    if [[ $got_head != "$DONNERKEULE_PIN" ]]; then
+      rm -rf "$stage"
+      die "donnerkeule checkout HEAD '$got_head' does not match pinned commit $DONNERKEULE_PIN."
+    fi
+  fi
+  mv "$stage" "$DONNERKEULE_DIR"
 }
 
 DRV_NEED=0
@@ -1225,7 +1411,7 @@ driver_plan() {
 install_driver_dkms() {
   local args=("${DRV_ARGS[@]}")
   info "Building the driver with DKMS (donnerkeule tools/install-strix-halo.sh ${args[*]})."
-  info "DKMS rebuilds it automatically after kernel updates."
+  info "DKMS rebuilds thunderbolt_ibverbs after kernel updates (thunderbolt-ringfix is tied to the exact kernel version)."
   confirm "Build and install the USB4 RDMA driver (uses sudo)?" || { manual "sudo $DONNERKEULE_DIR/tools/install-strix-halo.sh ${args[*]}"; return 1; }
   LOG_DIR=${LOG_DIR:-$TMP}
   show_cmd "sudo $DONNERKEULE_DIR/tools/install-strix-halo.sh ${args[*]}"
@@ -1306,10 +1492,15 @@ install_provider() {
     tar -xzf "$TMP/rdma-core.tar.gz" -C "$bdir" --strip-components=1 ||
       die "could not unpack the rdma-core $up tarball."
     local p
-    while IFS= read -r p; do
-      [[ -n $p ]] || continue
-      patch -d "$bdir" -p1 --forward --quiet <"$DONNERKEULE_DIR/packaging/rdma-core-patches/$p" ||
+    while IFS= read -r p || [[ -n $p ]]; do
+      [[ -n $p && $p != \#* ]] || continue
+      if ! patch -d "$bdir" -p1 --forward --quiet <"$DONNERKEULE_DIR/packaging/rdma-core-patches/$p"; then
+        if [[ $p == *verbs.h* ]]; then
+          info "skipping static-only patch $p on rdma-core $up (building with -DENABLE_STATIC=0)"
+          continue
+        fi
         die "donnerkeule's patch $p does not apply to rdma-core $up." "update donnerkeule (git -C $DONNERKEULE_DIR pull) and re-run."
+      fi
     done <"$DONNERKEULE_DIR/packaging/rdma-core-patches/series"
     run_logged "rdma-core-configure" cmake -S "$bdir" -B "$bdir/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DNO_MAN_PAGES=1 -DNO_PYVERBS=1 -DENABLE_STATIC=0 -DCMAKE_SKIP_RPATH=ON ||
@@ -1355,12 +1546,23 @@ helper_script() {
 #
 #   spule-usb4-rdma up | down | status
 set -eu
-TBV0_ADDR=192.168.240.1/24
+TBV0_ADDR=10.77.0.1/24
 DMABUF_VERBS=0
-CONF=${SPULE_USB4_CONF:-/etc/default/spule-usb4-rdma}
-SYS=${SPULE_SYSFS:-/sys}
-# shellcheck disable=SC1090
-[ -r "$CONF" ] && . "$CONF"
+if [ "$(id -u)" -eq 0 ]; then
+  CONF=/etc/default/spule-usb4-rdma
+  SYS=/sys
+else
+  CONF=${SPULE_USB4_CONF:-/etc/default/spule-usb4-rdma}
+  SYS=${SPULE_SYSFS:-/sys}
+fi
+if [ -r "$CONF" ]; then
+  while IFS='=' read -r k v || [ -n "$k" ]; do
+    case $k in
+      TBV0_ADDR) [ -n "$v" ] && TBV0_ADDR=$v ;;
+      DMABUF_VERBS) [ -n "$v" ] && DMABUF_VERBS=$v ;;
+    esac
+  done <"$CONF"
+fi
 MOD=thunderbolt_ibverbs
 
 loaded_value() {
@@ -1453,9 +1655,15 @@ EOF
 )"
   fi
 
-  [[ -n $TBV0_ADDR ]] || { if [[ $ROLE == leader ]]; then TBV0_ADDR=192.168.240.1/24; else TBV0_ADDR=192.168.240.2/24; fi; }
+  [[ -n $TBV0_ADDR ]] || { if [[ $ROLE == leader ]]; then TBV0_ADDR=10.77.0.1/24; else TBV0_ADDR=10.77.0.2/24; fi; }
   info "dummy RoCE netdev tbv0: $TBV0_ADDR; driver mode dmabuf_verbs=$DMABUF_VERBS (must be the same on both nodes)"
-  if command -v nmcli >/dev/null 2>&1 && nmcli -t -f NAME connection show 2>/dev/null | grep -qx tbv0; then
+  local memlock
+  memlock=$(ulimit -l 2>/dev/null || echo unlimited)
+  if [[ $memlock =~ ^[0-9]+$ ]] && (( memlock < 8192 )); then
+    warn "RLIMIT_MEMLOCK is ${memlock} KiB; RDMA needs at least 8192 KiB (8 MiB)"
+    manual "raise memlock (e.g. '* soft memlock unlimited' / '* hard memlock unlimited' in /etc/security/limits.d/90-spule-rdma.conf) and re-login"
+  fi
+  if command -v nmcli >/dev/null 2>&1 && grep -qx tbv0 <<<"$(nmcli -t -f NAME connection show 2>/dev/null || true)"; then
     warn "NetworkManager has a connection 'tbv0' (from the donnerkeule README); spule-usb4-rdma.service manages tbv0 now"
     manual "remove the NetworkManager connection: nmcli connection delete tbv0"
   fi
@@ -1471,11 +1679,16 @@ EOF
     need_provider=1
   fi
   if (( DRV_NEED )); then
-    apt_install "driver build (DKMS)" build-essential dkms git "linux-headers-$KVER" curl xz-utils ||
+    local drv_pkgs=(build-essential dkms git patch curl xz-utils)
+    if [[ ! -e "$ROOT/lib/modules/$KVER/build" ]] && command -v apt-cache >/dev/null 2>&1 &&
+       apt-cache show "linux-headers-$KVER" >/dev/null 2>&1; then
+      drv_pkgs+=("linux-headers-$KVER")
+    fi
+    apt_install "driver build (DKMS)" "${drv_pkgs[@]}" ||
       { manual "install the driver build packages, then re-run ./install.sh --only rdma"; return 0; }
     if [[ ! -e "$ROOT/lib/modules/$KVER/build" ]] && (( ! DRY_RUN )); then
       die "no kernel headers for $KVER (/lib/modules/$KVER/build)." \
-          "install the headers that belong to your kernel (sudo apt install linux-headers-$KVER, or from your kernel build)."
+          "install the headers that belong to your kernel (sudo apt install linux-headers-$KVER, or the matching mainline linux-headers-*.deb)."
     fi
   fi
   if (( need_provider )); then
@@ -1488,8 +1701,21 @@ EOF
   fi
   if (( DRV_NEED )); then install_driver_dkms || return 0; fi
   if (( need_provider )); then install_provider || return 0; fi
+
+  if [[ ! -f "$ROOT/etc/modprobe.d/thunderbolt-ibverbs.conf" || ! -f "$ROOT/etc/default/spule-usb4-rdma" ||
+        ! -x "$ROOT/usr/local/sbin/spule-usb4-rdma" || ! -f "$ROOT/etc/systemd/system/spule-usb4-rdma.service" ||
+        "$(systemctl is-enabled spule-usb4-rdma.service 2>/dev/null || true)" != enabled ]] ||
+     ! grep -qx "TBV0_ADDR=$TBV0_ADDR" "$ROOT/etc/default/spule-usb4-rdma" ||
+     ! grep -qx "DMABUF_VERBS=$DMABUF_VERBS" "$ROOT/etc/default/spule-usb4-rdma"; then
+    if ! confirm "Configure USB4 RDMA system files (udev, modprobe, tbv0 boot service; uses sudo)?"; then
+      manual "configure USB4 RDMA system files: ./install.sh --only rdma"
+      return 0
+    fi
+  fi
+
   install_udev_rule
 
+  local cfg_changed=0
   put_file root /etc/modprobe.d/thunderbolt-ibverbs.conf 644 <<EOF
 # Written by spule install.sh for TP=2 over USB4 RDMA (donnerkeule).
 # thunderbolt_net claims the DMA rings the RDMA rails need.
@@ -1499,6 +1725,7 @@ blacklist thunderbolt_net
 blacklist thunderbolt_ibverbs
 options thunderbolt_ibverbs roce_netdev=tbv0 dmabuf_verbs=$DMABUF_VERBS
 EOF
+  (( LAST_CHANGED )) && cfg_changed=1
   local f
   for f in "$ROOT"/etc/modules-load.d/*.conf; do
     [[ -f $f ]] || continue
@@ -1513,14 +1740,18 @@ EOF
 TBV0_ADDR=$TBV0_ADDR
 DMABUF_VERBS=$DMABUF_VERBS
 EOF
+  (( LAST_CHANGED )) && cfg_changed=1
   put_file root /usr/local/sbin/spule-usb4-rdma 755 < <(helper_script)
+  (( LAST_CHANGED )) && cfg_changed=1
   local unit_changed=0
   put_file root /etc/systemd/system/spule-usb4-rdma.service 644 <<'EOF'
 # Installed by spule install.sh
 [Unit]
 Description=spule: dummy RoCE netdev tbv0 and thunderbolt_ibverbs for TP=2
-After=systemd-modules-load.service systemd-udevd.service
-Before=network-pre.target
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service systemd-udevd.service
+Conflicts=shutdown.target
+Before=network-pre.target shutdown.target
 Wants=network-pre.target
 
 [Service]
@@ -1539,6 +1770,9 @@ EOF
 [keyfile]
 unmanaged-devices=interface-name:tbv0
 EOF
+    if (( LAST_CHANGED )) && command -v nmcli >/dev/null 2>&1; then
+      try_root nmcli general reload
+    fi
   fi
   (( unit_changed )) && as_root systemctl daemon-reload
   if [[ "$(systemctl is-enabled spule-usb4-rdma.service 2>/dev/null || true)" != enabled ]]; then
@@ -1556,6 +1790,8 @@ EOF
   case $loaded in Y) loaded=1 ;; N) loaded=0 ;; esac
   if [[ -n $loaded && $loaded == "$DMABUF_VERBS" && $netdev == tbv0 && $refcnt != 0 ]]; then
     ok "thunderbolt_ibverbs is loaded (dmabuf_verbs=$loaded, roce_netdev=tbv0) and in use; not touched"
+  elif [[ -n $loaded && $loaded == "$DMABUF_VERBS" && $netdev == tbv0 && $cfg_changed == 0 ]]; then
+    ok "thunderbolt_ibverbs is already loaded (dmabuf_verbs=$loaded, roce_netdev=tbv0); not restarted"
   elif [[ -n $loaded && $refcnt != 0 ]]; then
     warn "thunderbolt_ibverbs is loaded with dmabuf_verbs=$loaded roce_netdev=$netdev and in use (refcnt $refcnt)"
     manual "stop spule on both nodes, then: sudo systemctl restart spule-usb4-rdma.service"
@@ -1594,7 +1830,7 @@ EOF
     local s
     for s in "$ROOT"/sys/bus/thunderbolt/devices/*-*/rx_speed; do
       [[ -r $s ]] || continue
-      info "USB4 link $(basename "$(dirname "$s")"): $(cat "$s") x $(cat "$(dirname "$s")/rx_lanes" 2>/dev/null || echo '?') lanes"
+      info "USB4 link $(basename "$(dirname "$s")"): $(cat "$s" 2>/dev/null || echo '?') x $(cat "$(dirname "$s")/rx_lanes" 2>/dev/null || echo '?') lanes"
     done
   elif (( ! DRV_INSTALLED )); then
     info "no usb4_rdma devices yet. They appear once the other node runs the same setup"
@@ -1639,7 +1875,8 @@ phase_rdma_test() {
     info "This node waits for node 1. Start './install.sh --only rdma-test' on node 1 now."
   else
     [[ -n $PEER ]] || ask_value PEER "LAN hostname or IP of node 2 (the worker)" "" required
-    args=(--rank 0 --peer "$PEER:$RDMA_TEST_PORT")
+    [[ $PEER =~ ^[A-Za-z0-9._:-]+$ ]] || (( DRY_RUN )) || die "peer must be a hostname or IP address (got '$PEER')."
+    args=(--rank 0 --peer "$(host_port "$PEER" "$RDMA_TEST_PORT")")
     info "Start './install.sh --only rdma-test' on node 2 first, then continue here."
   fi
   confirm "Run spule_test_rdma now?" || return 0
@@ -1675,8 +1912,8 @@ phase_service() {
       manual "build spule (./install.sh --only build), then ./install.sh --only service"
       return 0
     fi
-    if [[ ! -f $MODEL_DIR/config.json ]]; then
-      info "no model in $MODEL_DIR yet: service skipped"
+    if ! model_dir_ready "$MODEL_DIR"; then
+      info "no complete model in $MODEL_DIR yet: service skipped"
       manual "download the model (./install.sh --only model), then ./install.sh --only service"
       return 0
     fi
@@ -1703,7 +1940,12 @@ phase_service() {
   [[ -d $HOME/.cache ]] && probe="$HOME/.cache"
   avail_gib=$(( $(df -Pk "$probe" | awk 'NR == 2 { print $4 }') / 1048576 ))
   (( dcache > avail_gib / 4 )) && dcache=$(( avail_gib / 4 ))
-  info "settings for ${PHYS_GIB} GiB RAM: --max-context $MAX_CONTEXT --mtp-drafts 3 --prefix-cache-slots $slots, disk cache ${dcache} GiB"
+  local dcache_label="disabled (< 16 GiB free)"
+  (( dcache >= 4 )) && dcache_label="${dcache} GiB"
+  info "settings for ${PHYS_GIB} GiB RAM: --max-context $MAX_CONTEXT --mtp-drafts 3 --prefix-cache-slots $slots, disk cache $dcache_label"
+  if [[ $ROLE != single ]] && (( dcache < 4 )); then
+    warn "TP=2 disk cache disabled on this node (< 16 GiB free); ensure disk cache is disabled on the other node too (or free space and re-run)"
+  fi
 
   local unit name exec
   local disk_args=()
@@ -1711,31 +1953,31 @@ phase_service() {
   case $ROLE in
     single)
       name=spule.service
-      exec=$(quote_cmd "$BIN" serve --model "$MODEL_DIR" --host "$HTTP_HOST" --port "$HTTP_PORT" \
+      exec=$(systemd_quote_cmd "$BIN" serve --model "$MODEL_DIR" --host "$HTTP_HOST" --port "$HTTP_PORT" \
         --max-context "$MAX_CONTEXT" --mtp-drafts 3 --prefix-cache-slots "$slots" "${disk_args[@]}")
       ;;
     leader)
       [[ -n $PEER ]] || ask_value PEER "LAN hostname or IP of node 2 (the worker)" "" required
+      [[ $PEER =~ ^[A-Za-z0-9._:-]+$ ]] || (( DRY_RUN )) || die "peer must be a hostname or IP address (got '$PEER')."
       name=spule.service
-      exec=$(quote_cmd "$BIN" serve --model "$MODEL_DIR" --host "$HTTP_HOST" --port "$HTTP_PORT" \
+      exec=$(systemd_quote_cmd "$BIN" serve --model "$MODEL_DIR" --host "$HTTP_HOST" --port "$HTTP_PORT" \
         --max-context "$MAX_CONTEXT" --mtp-drafts 3 --prefix-cache-slots "$slots" \
-        --world-size 2 --rdma-peer "$PEER:$RDMA_PORT" "${disk_args[@]}")
+        --world-size 2 --rdma-peer "$(host_port "$PEER" "$RDMA_PORT")" "${disk_args[@]}")
       ;;
     worker)
       name=spule-worker.service
       local wdisk=()
       (( dcache >= 4 )) && wdisk=(--disk-cache-dir "$cache_dir")
-      exec=$(quote_cmd "$BIN" worker --model "$MODEL_DIR" --max-context "$MAX_CONTEXT" --mtp-drafts 3 \
+      exec=$(systemd_quote_cmd "$BIN" worker --model "$MODEL_DIR" --max-context "$MAX_CONTEXT" --mtp-drafts 3 \
         --rdma-peer ":$RDMA_PORT" "${wdisk[@]}")
       ;;
   esac
   unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$name"
   put_file user "$unit" 644 <<EOF
 # Installed by spule install.sh (role: $ROLE). Re-run the installer to regenerate it.
+# Note: user units have no network-online.target; Restart=on-failure handles boot races.
 [Unit]
 Description=spule ($ROLE) NemoChonk-Nano EXL3
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=simple
@@ -1785,15 +2027,25 @@ EOF
     run systemctl --user restart "$name"
     (( DRY_RUN )) || note_done "started $name"
     if [[ $ROLE != worker ]] && (( ! DRY_RUN )); then
+      local probe_host=$HTTP_HOST
+      [[ $probe_host == 0.0.0.0 ]] && probe_host=127.0.0.1
+      [[ $probe_host == :: ]] && probe_host=::1
+      local health_url="http://$(host_port "$probe_host" "$HTTP_PORT")/health"
+      local display_url="http://$(host_port "$HTTP_HOST" "$HTTP_PORT")"
+      local max_restarts=1
+      [[ $ROLE == leader ]] && max_restarts=3
       info "loading the model (first start: a few minutes) ..."
       local i
       for (( i = 0; i < 120; i++ )); do
-        if curl -fsS "http://$HTTP_HOST:$HTTP_PORT/health" >/dev/null 2>&1; then ok "spule answers on http://$HTTP_HOST:$HTTP_PORT"; return 0; fi
+        if curl -fsS --noproxy '*' --max-time 3 "$health_url" >/dev/null 2>&1; then ok "spule answers on $display_url"; return 0; fi
         # Restart=on-failure hides a crash as "activating (auto-restart)", so look at the
         # restart counter as well (it starts at 0 with the restart above).
-        local st
+        local st nrestarts=0
         st=$(systemctl --user show -p ActiveState -p SubState -p NRestarts "$name" 2>/dev/null || true)
-        if [[ $st == *ActiveState=failed* || $st == *SubState=auto-restart* || $st =~ NRestarts=[1-9] ]]; then
+        if [[ $st =~ NRestarts=([0-9]+) ]]; then nrestarts=${BASH_REMATCH[1]}; fi
+        if [[ $st == *ActiveState=failed* ]] ||
+           { [[ $ROLE == single ]] && [[ $st == *SubState=auto-restart* ]]; } ||
+           (( nrestarts >= max_restarts )); then
           die "$name failed to start." "see: journalctl --user -u $name -n 50"
         fi
         sleep 5
@@ -1823,10 +2075,11 @@ summary() {
   fi
   for d in "${DONE[@]}"; do ok "$d"; done
   if [[ -n $BIN && -x $BIN && $ROLE != worker ]]; then
+    local url="http://$(host_port "$HTTP_HOST" "$HTTP_PORT")"
     info ""
     info "Try it (once the service is up):"
-    info "  curl http://$HTTP_HOST:$HTTP_PORT/health"
-    info "  curl http://$HTTP_HOST:$HTTP_PORT/v1/chat/completions -H 'Content-Type: application/json' \\"
+    info "  curl $url/health"
+    info "  curl $url/v1/chat/completions -H 'Content-Type: application/json' \\"
     info "       -d '{\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}]}'"
     info "Logs: journalctl --user -u spule -f"
   fi
@@ -1843,6 +2096,9 @@ summary() {
 main() {
   ORIG_ARGS=("$@")
   parse_args "$@"
+  (( BASH_VERSINFO[0] >= 4 )) || die "bash 4 or newer is needed."
+  (( EUID != 0 )) || die "please run the installer as your normal user, not as root." \
+    "run ./install.sh without sudo; it asks for sudo only for the steps that need it."
   load_conf
   validate_args
   TMP=$(mktemp -d "${TMPDIR:-/tmp}/spule-install.XXXXXX")
