@@ -278,6 +278,28 @@ if(SPULE_BUILD_TESTS)
   add_test(NAME flash_reference_selftest COMMAND spule_flash_reference self-test)
   set_tests_properties(flash_reference_selftest PROPERTIES LABELS cpu)
 
+  # EXL3 requantization of the Flash MTP layer (M7.5): CPU reference + bit-exact GPU encoder; a tool, not core.
+  add_executable(spule_exl3_quant
+    tools/exl3_quant/main.cpp
+    tools/exl3_quant/exl3_codec.cpp
+    tools/exl3_quant/viterbi_gpu.hip
+  )
+  target_include_directories(spule_exl3_quant
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/core"
+      "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/src"
+  )
+  target_link_libraries(spule_exl3_quant PRIVATE spule_core Threads::Threads)
+  target_compile_options(spule_exl3_quant PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic -march=x86-64-v3 -ffp-contract=off>
+    $<$<COMPILE_LANGUAGE:HIP>:-O3 -ffp-contract=off -Wall -Wextra -Wno-unused-command-line-argument>
+  )
+  set_target_properties(spule_exl3_quant PROPERTIES
+    BUILD_RPATH "${_spule_rpath}"
+  )
+  add_test(NAME exl3_quant_selftest COMMAND spule_exl3_quant self-test)
+  set_tests_properties(exl3_quant_selftest PROPERTIES LABELS cpu)
+
   add_executable(spule_test_sampling_speculative tests/cpu/test_sampling_speculative.cpp)
   target_include_directories(spule_test_sampling_speculative
     PRIVATE
