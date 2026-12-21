@@ -24,6 +24,25 @@ It targets both **single-box setups (`TP=1`)** and **2-node clusters (`TP=2`)** 
 - **OpenAI-compatible server:** `spule serve` provides `/v1/chat/completions` (SSE streaming, tool calls, `reasoning_content`, `reasoning_effort`, base64 image inputs, client cancellation), `/v1/models`, and `/health`.
 - **2-node USB4 RDMA (`TP=2`):** Direct `libibverbs` collectives (`AllReduce`, `AllGather`, barrier) without Ray, RCCL, or Python overhead. Decode AllReduces run as GPU-doorbell kernels inside HIP graphs, served by a CPU proxy thread.
 
+## Supported models
+
+| Model | Quant | Size / memory | Included | Model cards |
+|---|---|---|---|---|
+| **NemoChonk-Nano-95B-A7B-Preview** (95.2B total / 6.7B active) | EXL3 `sc_4.12bpw` (5-bit head, 6-bit vision) | ~49 GiB download. `TP=1`: 49.1 GiB weights + 4.1 GiB pool. `TP=2`: 25.5 GiB weights + 4.1 GiB pool per node | MTP, Pixtral Vision, 1M context | [mistralai (original)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [turboderp (EXL3)](https://huggingface.co/turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3/tree/sc_4.12bpw) |
+| *WIP:* **NemoChonk-Flash-422B-A24B-Preview** | EXL3 3.0bpw | `TP=2` only | Vision | [mistralai (original)](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) · [Mia-AiLab (EXL3)](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw) |
+
+Key numbers for NemoChonk-Nano (`main` @ `461d7d7`, official sampling defaults `temperature=1.0`, `min_p=0.005`, `mtp_drafts=3`; greedy = `temperature=0.0`):
+
+| Workload | `TP=1` TTFT | `TP=1` Decode | `TP=2` TTFT | `TP=2` Decode |
+|---|---:|---:|---:|---:|
+| Prose (short German chat, 512 tok) | `0.25 s` | `49.8 tok/s` | `0.17 s` | `73.1 tok/s` |
+| Code (Python code gen, 768 tok) | `0.19 s` | `66.9 tok/s` | `0.14 s` | `81.2 tok/s` |
+| Prefill, cold 25.6k document | `16.71 s` (`1,535 tok/s`) | `62.6 tok/s` | `12.94 s` (`1,982 tok/s`) | `84.5 tok/s` |
+| **Average decode** (all 8 sampled workloads) | | **`60.2 tok/s`** | | **`81.5 tok/s`** |
+| **Peak decode** (warm 25.6k, sampled / greedy) | `0.79 s` / `0.91 s` | `69.5` / `75.1 tok/s` | `0.42 s` / `0.40 s` | **`95.2` / `108.4 tok/s`** |
+
+All workloads, greedy numbers and memory details are under [Benchmarks](#benchmarks) below.
+
 ---
 
 ## Installation
@@ -159,6 +178,8 @@ sudo modprobe thunderbolt_ibverbs roce_netdev=tbv0 dmabuf_verbs=0
 Check that `ibv_devices` lists the `usb4_rdma*` devices on both nodes before starting the worker.
 
 ---
+
+<a id="benchmarks"></a>
 
 <details>
 <summary><strong>Benchmarks (NemoChonk-Nano-95B-A7B <code>sc_4.12bpw</code>, 1M context, Strix Halo <code>gfx1151</code>)</strong></summary>
