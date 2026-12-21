@@ -35,11 +35,12 @@ pub struct EngineArgs {
     /// generation_config.json, if not the model directory
     #[arg(long)]
     pub tokenizer: Option<PathBuf>,
-    /// Context length in tokens (every session, including each saved prefix-cache
-    /// state, reserves KV cache for all of it)
+    /// Context length in tokens (a session's KV cache grows on demand up to this
+    /// length, so a long limit costs memory only for sessions that use it)
     #[arg(long, default_value_t = 32768)]
     pub max_context: u32,
-    /// MTP draft tokens per decode step for greedy requests (0 disables MTP)
+    /// MTP draft tokens per decode step (0 disables MTP; greedy requests with a
+    /// repeat penalty decode one token per step)
     #[arg(long, default_value_t = 3)]
     pub mtp_drafts: u32,
     /// Use FP16 KV cache instead of FP8

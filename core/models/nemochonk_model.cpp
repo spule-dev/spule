@@ -244,6 +244,8 @@ NemoChonkEngine::~NemoChonkEngine() {
     }
     if (d_idx_scores_) (void)hipFree(d_idx_scores_);
     if (d_strix_ws_) (void)hipFree(d_strix_ws_);
+    if (dmb_b_.d_idx_scores) (void)hipFree(dmb_b_.d_idx_scores);
+    if (dmb_b_.d_strix_ws) (void)hipFree(dmb_b_.d_strix_ws);
     if (d_strix_ws_aux_) (void)hipFree(d_strix_ws_aux_);
     for (void* p : owned_weight_allocs_) {
         if (p) (void)hipFree(p);
@@ -264,6 +266,15 @@ NemoChonkEngine::~NemoChonkEngine() {
     if (ev_fork_) (void)hipEventDestroy(ev_fork_);
     if (ev_q_ready_) (void)hipEventDestroy(ev_q_ready_);
     if (ev_join_) (void)hipEventDestroy(ev_join_);
+    if (ev_dmb_fork_) (void)hipEventDestroy(ev_dmb_fork_);
+    if (ev_dmb_join_) (void)hipEventDestroy(ev_dmb_join_);
+    for (hipEvent_t ev : ev_dmb_step_) {
+        if (ev) (void)hipEventDestroy(ev);
+    }
+    for (hipEvent_t ev : trace_ev_) {
+        if (ev) (void)hipEventDestroy(ev);
+    }
+    if (dmb_b_.stream) (void)hipStreamDestroy(dmb_b_.stream);
     if (aux_stream_) (void)hipStreamDestroy(aux_stream_);
     if (stream_) (void)hipStreamDestroy(stream_);
 }
@@ -271,6 +282,7 @@ NemoChonkEngine::~NemoChonkEngine() {
 void NemoChonkEngine::sync_stream() noexcept {
     if (stream_) (void)hipStreamSynchronize(stream_);
     if (aux_stream_) (void)hipStreamSynchronize(aux_stream_);
+    if (dmb_b_.stream) (void)hipStreamSynchronize(dmb_b_.stream);
 }
 
 void NemoChonkEngine::on_session_destroy(const NemoChonkSession* session) noexcept {
@@ -683,7 +695,7 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
             kv_granule_ = static_cast<uint32_t>(std::clamp(parsed, 16L, 1L << 20));
         }
     }
-    prefill_chunk_ = static_cast<uint32_t>(kMaxPrefillChunk);
+    prefill_chunk_ = static_cast<uint32_t>(kDefaultPrefillChunk);
     if (const char* env_chunk = std::getenv("SPULE_PREFILL_CHUNK")) {
         errno = 0;
         char* end = nullptr;
@@ -717,14 +729,21 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         use_graphs_ = false;
     }
     use_aux_stream_ = !profile_enabled_ && !env_flag_true("SPULE_NO_AUX_STREAM");
+    // Dual micro-batch TP prefill (forward_trunk_dmb); off when profiling or running serially.
+    const bool dmb_wanted = (tp_size_ == 2u) && use_aux_stream_ &&
+                            !env_flag_true("SPULE_NO_DMB") &&
+                            prefill_chunk_ >= static_cast<uint32_t>(kDmbMinTokens);
+    // Test aid: split the chunks the same way but run the micro-batches one after the other.
+    dmb_reference_ = dmb_wanted && env_flag_true("SPULE_DMB_REFERENCE");
+    // Diagnostics: one stderr line per prefill with the AllReduce time split.
+    prefill_trace_ = env_flag_true("SPULE_PREFILL_TRACE");
     use_gdp_group_ = !env_flag_true("SPULE_NO_GDP_GROUP");
     use_prologue_fusion_ = !env_flag_true("SPULE_NO_PROLOGUE_FUSION");
     use_q1s_draft_ = !env_flag_true("SPULE_NO_Q1S_DRAFT");
+    // Default on; parsed like the TP fingerprint ("0", "false", "FALSE" disable it).
     mtp_adaptive_ = true;
-    if (const char* env_ma = std::getenv("SPULE_MTP_ADAPTIVE")) {
-        if (env_ma[0] != '\0') {
-            mtp_adaptive_ = (std::strcmp(env_ma, "0") != 0);
-        }
+    if (const char* env_ma = std::getenv("SPULE_MTP_ADAPTIVE"); env_ma && env_ma[0] != '\0') {
+        mtp_adaptive_ = env_flag_true("SPULE_MTP_ADAPTIVE");
     }
     auto parse_env_float = [](const char* name, bool allow_zero, float& dst) -> bool {
         const char* env = std::getenv(name);
@@ -1491,6 +1510,15 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
     if (!alloc_scratch(err)) {
         return SPULE_ERR_OUT_OF_MEMORY;
     }
+    if (dmb_wanted) {
+        // No fallback to the single-batch path on failure: both TP ranks must split the same way.
+        // The sequential reference mode runs on the main buffers and needs no second set.
+        if (!dmb_reference_) {
+            const SpuleStatus dst = init_dmb(err);
+            if (dst != SPULE_OK) return dst;
+        }
+        dmb_enabled_ = true;
+    }
     if (mtp_.present && use_q1s_draft_) {
         std::string q1s_err;
         bool q1s_oom = false;
@@ -1542,46 +1570,7 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
     const size_t d_g = H_gdp * cfg_.v_head_dim;
     const size_t mqa_q_dim = static_cast<size_t>(local_mqa_heads_) * cfg_.head_dim;
     const size_t mqa_kv_dim = static_cast<size_t>(cfg_.num_key_value_heads) * cfg_.head_dim;
-    const size_t max_ff = std::max(local_n_ff_, local_moe_h_);
-
-    const bool bf16_streams_ok = ((D & 7u) == 0u) && (D <= 4096u);
-    const size_t streams_floats = bf16_streams_ok
-        ? std::max<size_t>((N * 3u * D + 1u) / 2u, static_cast<size_t>(kMaxVerifyTokens) * 3u * D)
-        : (N * 3u * D);
-    if (!alloc_dev(d_tokens_, N, false, err) ||
-        !alloc_dev(d_streams_, streams_floats, false, err) ||
-        !alloc_dev(d_cur_, N * D, false, err) ||
-        !alloc_dev(d_upd_, N * D, false, err) ||
-        !alloc_dev(d_shortcut_, N * D, false, err) ||
-        !alloc_dev(d_tmp_d_, N * D, false, err)) {
-        return false;
-    }
-
-    // GDP scratch + chunkwise-WY WMMA workspace (sub-batched to stay inside the 32 MB MALL cache:
-    // 128 tok @ TP=1 / 256 tok @ TP=2 -> ~17 MB active working set instead of 1.08 GB DRAM thrash).
-    const int gdp_sub_tile = (tp_size_ > 1u) ? 256 : 128;
-    const size_t gdp_mixed_rows = std::max<size_t>(static_cast<size_t>(gdp_sub_tile),
-                                                   static_cast<size_t>(kMaxVerifyTokens));
-    const int max_chunks = (gdp_sub_tile + kernels::GdpChunkScratch::kChunkTokens - 1) /
-                           kernels::GdpChunkScratch::kChunkTokens;
-    const size_t hc = H_gdp * static_cast<size_t>(max_chunks);
-    if (!alloc_dev(d_q_, N * d_q, false, err) ||
-        !alloc_dev(d_k_, N * d_k, false, err) ||
-        !alloc_dev(d_v_, N * d_v, false, err) ||
-        !alloc_dev(d_gate_, N * d_g, false, err) ||
-        !alloc_dev(d_alpha_, N * H_gdp, false, err) ||
-        !alloc_dev(d_beta_, N * H_gdp * P, false, err) ||
-        !alloc_dev(d_gdp_mixed_, gdp_mixed_rows * gdp_channels_, false, err) ||
-        !alloc_dev(d_gdp_out_, N * d_g, false, err) ||
-        !alloc_dev(gdp_chunk_scratch_.u, hc * 48u * 64u, false, err) ||
-        !alloc_dev(gdp_chunk_scratch_.w, hc * 48u * 128u, false, err) ||
-        !alloc_dev(gdp_chunk_scratch_.k_t, hc * 128u * 48u, false, err) ||
-        !alloc_dev(gdp_chunk_scratch_.q_d, hc * 16u * 128u, false, err) ||
-        !alloc_dev(gdp_chunk_scratch_.a_qk, hc * 16u * 48u, false, err) ||
-        !alloc_dev(gdp_chunk_scratch_.g_end, hc, false, err)) {
-        return false;
-    }
-    gdp_chunk_scratch_.max_chunks = max_chunks;
+    if (!alloc_chunk_scratch(N, err)) return false;
 
     gdp_conv_stride_floats_ = 0u;
     gdp_ssm_stride_floats_ = 0u;
@@ -1605,45 +1594,6 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
     }
     active_gdp_blob_ptr_ = nullptr;
 
-    // MQA + DSA scratch
-    if (!alloc_dev(d_mqa_q_, N * mqa_q_dim, false, err) ||
-        !alloc_dev(d_mqa_k_, N * mqa_kv_dim, false, err) ||
-        !alloc_dev(d_mqa_v_, N * mqa_kv_dim, false, err) ||
-        !alloc_dev(d_mqa_out_, N * mqa_q_dim, false, err) ||
-        !alloc_dev(d_idx_q_, N * cfg_.dsa_n_heads * cfg_.dsa_head_dim, false, err) ||
-        !alloc_dev(d_idx_k_, N * cfg_.dsa_head_dim, false, err) ||
-        !alloc_dev(d_idx_w_, N * cfg_.dsa_n_heads, false, err) ||
-        !alloc_dev(d_topk_idx_, N * std::max(cfg_.dsa_topk, cfg_.mtp_dsa_topk), false, err) ||
-        !alloc_dev(mqa_split_scratch_.buf, kernels::MqaSplitScratch::Elems(), false, err) ||
-        !alloc_dev(d_radix_scratch_, static_cast<size_t>(kMaxRadixRows), false, err)) {
-        return false;
-    }
-
-    // Indexer scores buffer capped at 64 MiB (sub-batched when larger).
-    const size_t want_scores =
-        std::min(kMaxIdxScoresBytes, N * static_cast<size_t>(max_context_) * sizeof(float));
-    if (!ensure_idx_scores_cap(std::max<size_t>(1, want_scores / sizeof(float)), err)) {
-        return false;
-    }
-
-    // Dense FFN / MoE scratch
-    if (!alloc_dev(d_ffn_mid_, N * max_ff, false, err) ||
-        !alloc_dev(d_router_logits_, N * cfg_.num_routed_experts, false, err) ||
-        !alloc_dev(d_moe_ids_, N * cfg_.num_experts_per_tok, false, err) ||
-        !alloc_dev(d_moe_w_, N * cfg_.num_experts_per_tok, false, err) ||
-        !alloc_dev(d_latent_in_, N * cfg_.moe_expert_latent_dim, false, err) ||
-        !alloc_dev(d_latent_out_, N * cfg_.moe_expert_latent_dim, false, err) ||
-        (tp_size_ > 1u && !alloc_dev(d_latent_shard_, N * local_routed_up_in_, false, err))) {
-        return false;
-    }
-    moe_ws_bytes_ = kernels::exl3_moe_workspace_bytes(
-        static_cast<uint32_t>(N),
-        cfg_.num_experts_per_tok,
-        cfg_.moe_expert_latent_dim,
-        local_moe_h_);
-    uint8_t* moe_ws_u8 = nullptr;
-    if (!alloc_dev(moe_ws_u8, moe_ws_bytes_, false, err)) return false;
-    d_moe_ws_ = moe_ws_u8;
     if (telemetry_level_ > 0 && n_moe_ > 0) {
         const size_t telem_elems =
             static_cast<size_t>(n_moe_) * kMaxVerifyTokens * cfg_.num_experts_per_tok;
@@ -3790,38 +3740,22 @@ bool NemoChonkEngine::scatter_image_spans(
     return true;
 }
 
-bool NemoChonkEngine::forward_trunk_chunk(
-    NemoChonkSession& session,
-    const uint32_t* host_tokens,
-    int n_tokens,
-    bool compute_logits,
-    bool all_logits,
-    bool record_gdp_steps,
-    float* d_logits_out,
-    float* d_hidden_out,
-    std::string& err,
-    const EncodedImageSpan* img_spans,
-    size_t n_img_spans,
-    size_t chunk_off) {
+// Embeds a prefill chunk's tokens (plus image spans), initializes the HC streams and reads
+// the first layer's input(s).
+bool NemoChonkEngine::trunk_prologue(const uint32_t* host_tokens,
+                                     int n_tokens,
+                                     bool use_bf16_streams,
+                                     const EncodedImageSpan* img_spans,
+                                     size_t n_img_spans,
+                                     size_t chunk_off,
+                                     std::string& err) {
     const int D = static_cast<int>(cfg_.hidden_size);
-    const int H_gdp = static_cast<int>(local_gdp_heads_);
-    const int P = static_cast<int>(cfg_.num_householder);
-    const int d_state = static_cast<int>(cfg_.qk_head_dim);
-    const int v_hd = static_cast<int>(cfg_.v_head_dim);
-    const int q_dim = H_gdp * d_state;
-    const int k_dim = H_gdp * P * d_state;
-    const int v_dim = H_gdp * P * v_hd;
-    const int g_dim = H_gdp * v_hd;
     const float rms_eps = static_cast<float>(cfg_.rms_norm_eps);
-    const float clamp_scale = static_cast<float>(cfg_.squared_relu_tanh_clamp_scale);
-    const float decay_min = static_cast<float>(cfg_.gdp_decay_lower_bound);
-    const int pos0 = static_cast<int>(session.pos);
-
-    const bool use_bf16_streams = (n_tokens > kMaxVerifyTokens) && ((D & 7) == 0) && (D <= 4096);
     uint16_t* d_streams_bf16 = reinterpret_cast<uint16_t*>(d_streams_);
-
     prof_begin(PROF_EMBED_HC);
-    if (hipMemcpyAsync(d_tokens_, host_tokens, static_cast<size_t>(n_tokens) * sizeof(uint32_t),
+    // host_tokens == nullptr: the caller already uploaded the tokens to d_tokens_.
+    if (host_tokens != nullptr &&
+        hipMemcpyAsync(d_tokens_, host_tokens, static_cast<size_t>(n_tokens) * sizeof(uint32_t),
                        hipMemcpyHostToDevice, stream_) != hipSuccess) {
         prof_end();
         err = "token H2D copy failed";
@@ -3878,56 +3812,87 @@ bool NemoChonkEngine::forward_trunk_chunk(
         }
     }
     prof_end();
+    return true;
+}
 
-    auto write_and_prep_next = [&](const float* mix, const float* write_w, size_t next_il) -> bool {
-        if (next_il < layers_.size()) {
-            const TrunkLayer& Ln = layers_[next_il];
-            bool ok = false;
-            if (use_bf16_streams) {
-                ok = (Ln.spec.ffn == loader::FfnType::Moe)
-                    ? kernels::launch_hc_write_read_rmsnorm_pair_bf16(
-                          d_streams_bf16, mix, write_w, d_upd_,
-                          Ln.attn_read_w, Ln.attn_norm, d_cur_,
-                          Ln.moe.shortcut_read_w, Ln.moe.shortcut_pre_norm, d_shortcut_,
-                          n_tokens, D, rms_eps, stream_)
-                    : kernels::launch_hc_write_read_rmsnorm_bf16(
-                          d_streams_bf16, mix, write_w, d_upd_,
-                          Ln.attn_read_w, Ln.attn_norm, d_cur_,
-                          n_tokens, D, rms_eps, stream_);
-            } else {
-                ok = (Ln.spec.ffn == loader::FfnType::Moe)
-                    ? kernels::launch_hc_write_read_rmsnorm_pair(
-                          d_streams_, mix, write_w, d_upd_,
-                          Ln.attn_read_w, Ln.attn_norm, d_cur_,
-                          Ln.moe.shortcut_read_w, Ln.moe.shortcut_pre_norm, d_shortcut_,
-                          n_tokens, D, rms_eps, stream_)
-                    : kernels::launch_hc_write_read_rmsnorm(
-                          d_streams_, mix, write_w, d_upd_,
-                          Ln.attn_read_w, Ln.attn_norm, d_cur_,
-                          n_tokens, D, rms_eps, stream_);
-            }
-            if (!ok) {
-                err = "HC write+read_next failed at layer " + std::to_string(next_il);
-                return false;
-            }
-            return true;
+// Writes a sublayer's output into the HC streams and reads the next layer's input(s), or the
+// final readout + norm after the last layer.
+bool NemoChonkEngine::hc_write_and_prep_next(const float* mix,
+                                             const float* write_w,
+                                             size_t next_il,
+                                             int n_tokens,
+                                             bool use_bf16_streams,
+                                             std::string& err) {
+    const int D = static_cast<int>(cfg_.hidden_size);
+    const float rms_eps = static_cast<float>(cfg_.rms_norm_eps);
+    uint16_t* d_streams_bf16 = reinterpret_cast<uint16_t*>(d_streams_);
+    if (next_il < layers_.size()) {
+        const TrunkLayer& Ln = layers_[next_il];
+        bool ok = false;
+        if (use_bf16_streams) {
+            ok = (Ln.spec.ffn == loader::FfnType::Moe)
+                ? kernels::launch_hc_write_read_rmsnorm_pair_bf16(
+                      d_streams_bf16, mix, write_w, d_upd_,
+                      Ln.attn_read_w, Ln.attn_norm, d_cur_,
+                      Ln.moe.shortcut_read_w, Ln.moe.shortcut_pre_norm, d_shortcut_,
+                      n_tokens, D, rms_eps, stream_)
+                : kernels::launch_hc_write_read_rmsnorm_bf16(
+                      d_streams_bf16, mix, write_w, d_upd_,
+                      Ln.attn_read_w, Ln.attn_norm, d_cur_,
+                      n_tokens, D, rms_eps, stream_);
+        } else {
+            ok = (Ln.spec.ffn == loader::FfnType::Moe)
+                ? kernels::launch_hc_write_read_rmsnorm_pair(
+                      d_streams_, mix, write_w, d_upd_,
+                      Ln.attn_read_w, Ln.attn_norm, d_cur_,
+                      Ln.moe.shortcut_read_w, Ln.moe.shortcut_pre_norm, d_shortcut_,
+                      n_tokens, D, rms_eps, stream_)
+                : kernels::launch_hc_write_read_rmsnorm(
+                      d_streams_, mix, write_w, d_upd_,
+                      Ln.attn_read_w, Ln.attn_norm, d_cur_,
+                      n_tokens, D, rms_eps, stream_);
         }
-        const bool ok = use_bf16_streams
-            ? kernels::launch_hc_write_read_rmsnorm_bf16(
-                  d_streams_bf16, mix, write_w, d_upd_,
-                  d_final_read_w_, d_final_norm_, d_cur_,
-                  n_tokens, D, rms_eps, stream_)
-            : kernels::launch_hc_write_read_rmsnorm(
-                  d_streams_, mix, write_w, d_upd_,
-                  d_final_read_w_, d_final_norm_, d_cur_,
-                  n_tokens, D, rms_eps, stream_);
         if (!ok) {
-            err = "final HC write+readout+norm failed";
+            err = "HC write+read_next failed at layer " + std::to_string(next_il);
             return false;
         }
         return true;
-    };
+    }
+    const bool ok = use_bf16_streams
+        ? kernels::launch_hc_write_read_rmsnorm_bf16(
+              d_streams_bf16, mix, write_w, d_upd_,
+              d_final_read_w_, d_final_norm_, d_cur_,
+              n_tokens, D, rms_eps, stream_)
+        : kernels::launch_hc_write_read_rmsnorm(
+              d_streams_, mix, write_w, d_upd_,
+              d_final_read_w_, d_final_norm_, d_cur_,
+              n_tokens, D, rms_eps, stream_);
+    if (!ok) {
+        err = "final HC write+readout+norm failed";
+        return false;
+    }
+    return true;
+}
 
+// One GDP mixer over a prefill chunk: q/k/v/gate projections, conv1d + chunkwise recurrence +
+// gated norm, and o_proj into d_upd_ (a partial sum under TP).
+bool NemoChonkEngine::run_gdp_mixer_chunk(const TrunkLayer& L,
+                                          size_t il,
+                                          NemoChonkSession& session,
+                                          int n_tokens,
+                                          bool record_gdp_steps,
+                                          std::string& err) {
+    const int D = static_cast<int>(cfg_.hidden_size);
+    const int H_gdp = static_cast<int>(local_gdp_heads_);
+    const int P = static_cast<int>(cfg_.num_householder);
+    const int d_state = static_cast<int>(cfg_.qk_head_dim);
+    const int v_hd = static_cast<int>(cfg_.v_head_dim);
+    const int q_dim = H_gdp * d_state;
+    const int k_dim = H_gdp * P * d_state;
+    const int v_dim = H_gdp * P * v_hd;
+    const int g_dim = H_gdp * v_hd;
+    const float rms_eps = static_cast<float>(cfg_.rms_norm_eps);
+    const float decay_min = static_cast<float>(cfg_.gdp_decay_lower_bound);
     const size_t conv_step_stride =
         static_cast<size_t>(kMaxVerifyTokens) * (cfg_.conv_kernel_size - 1u) * gdp_channels_;
     const size_t ssm_step_stride = static_cast<size_t>(H_gdp) * d_state * v_hd;
@@ -3935,6 +3900,176 @@ bool NemoChonkEngine::forward_trunk_chunk(
     const size_t mixed_step_stride = replay_toks * gdp_channels_;
     const size_t alpha_step_stride = replay_toks * H_gdp;
     const size_t beta_step_stride = replay_toks * H_gdp * P;
+    strix_trellis::DeviceWeights dw_o{};
+    const bool use_o_pretransform =
+        !record_gdp_steps && n_tokens >= 256 && v_hd == 64 && (H_gdp > 0) &&
+        ((H_gdp & 1) == 0) && d_strix_ws_ != nullptr &&
+        (static_cast<size_t>(n_tokens) * g_dim * 2u <= strix_ws_bytes_) &&
+        strix_trellis::get_device_weights(L.gdp.o_proj, dw_o) &&
+        dw_o.input == g_dim && dw_o.output == D &&
+        strix_trellis::linear_pretransformed_no_partial(dw_o, n_tokens);
+    bool gdp_qkv_bf16 = false;
+    prof_begin(PROF_GDP_DENSE);
+    {
+        const strix_weights ws[4] = {
+            L.gdp.q_proj, L.gdp.k_proj, L.gdp.v_proj, L.gdp.o_gate_proj};
+        float* outs[4] = {d_q_, d_k_, d_v_, d_gate_};
+        const int odims[4] = {q_dim, k_dim, v_dim, g_dim};
+        if (!run_dense_exl3_batch(ws, outs, odims, 4, d_cur_, n_tokens, D, err,
+                                  use_o_pretransform ? &gdp_qkv_bf16 : nullptr)) {
+            prof_end();
+            return false;
+        }
+    }
+    if (!kernels::launch_f16_linear_dual(L.gdp.decay_beta_f16, d_cur_, d_alpha_, d_beta_,
+                                         n_tokens, D, H_gdp, H_gdp * P, stream_)) {
+        prof_end();
+        err = "GDP decay/beta projections failed";
+        return false;
+    }
+    prof_end();
+    float* step_conv_ptr = record_gdp_steps
+        ? (d_step_conv_ + static_cast<size_t>(L.gdp_slot) * conv_step_stride)
+        : nullptr;
+    float* step_ssm_ptr = record_gdp_steps
+        ? (d_step_ssm_ + static_cast<size_t>(L.gdp_slot) * ssm_step_stride)
+        : nullptr;
+    float* step_mixed_ptr = (record_gdp_steps && n_tokens > 2)
+        ? (d_step_mixed_ + static_cast<size_t>(L.gdp_slot) * mixed_step_stride)
+        : nullptr;
+    float* step_alpha_ptr = (record_gdp_steps && n_tokens > 2)
+        ? (d_step_alpha_ + static_cast<size_t>(L.gdp_slot) * alpha_step_stride)
+        : nullptr;
+    float* step_beta_ptr = (record_gdp_steps && n_tokens > 2)
+        ? (d_step_beta_ + static_cast<size_t>(L.gdp_slot) * beta_step_stride)
+        : nullptr;
+    prof_begin(PROF_GDP_REC);
+    if (record_gdp_steps) {
+        if (!kernels::launch_gdp_conv1d_silu(
+                d_q_, d_k_, d_v_, L.gdp.conv1d_w,
+                session.gdp_conv_state[L.gdp_slot], d_gdp_mixed_,
+                n_tokens, q_dim, k_dim, v_dim, static_cast<int>(cfg_.conv_kernel_size),
+                true, stream_, step_conv_ptr, step_mixed_ptr) ||
+            !kernels::launch_gdp_recurrence(
+                d_gdp_mixed_, d_alpha_, d_beta_, L.gdp.ssm_a, L.gdp.dt_bias,
+                session.gdp_ssm_state[L.gdp_slot], d_gdp_out_,
+                n_tokens, H_gdp, d_state, v_hd, P, decay_min,
+                true, stream_, step_ssm_ptr, nullptr,
+                true, step_alpha_ptr, step_beta_ptr) ||
+            !kernels::launch_gdp_gate_rmsnorm(
+                d_gdp_out_, d_gate_, L.gdp.o_norm,
+                n_tokens, H_gdp, v_hd, rms_eps, stream_)) {
+            prof_end();
+            err = "GDP conv/recurrence/gate failed at layer " + std::to_string(il);
+            return false;
+        }
+    } else {
+        // Sub-batch conv1d + chunkwise WY recurrence + gate_rmsnorm so d_gdp_mixed_ and
+        // gdp_chunk_scratch_ (~17 MB combined) stay resident in the 32 MB MALL cache.
+        // When use_o_pretransform is active, reuse d_gdp_out_ (768 KiB L2-resident) and
+        // fuse gate_rmsnorm + o_proj suh + H128 directly into d_strix_ws_ FP16.
+        const int gdp_sub_tile = gdp_tile_tokens();
+        for (int t_off = 0; t_off < n_tokens; t_off += gdp_sub_tile) {
+            const int sub_n = std::min(gdp_sub_tile, n_tokens - t_off);
+            const float* sub_alpha = d_alpha_ + static_cast<size_t>(t_off) * H_gdp;
+            const float* sub_beta = d_beta_ + static_cast<size_t>(t_off) * H_gdp * P;
+            float* sub_out = use_o_pretransform
+                ? d_gdp_out_
+                : (d_gdp_out_ + static_cast<size_t>(t_off) * g_dim);
+            const bool conv_ok = gdp_qkv_bf16
+                ? kernels::launch_gdp_conv1d_silu_bf16(
+                      reinterpret_cast<const uint16_t*>(d_q_) + static_cast<size_t>(t_off) * q_dim,
+                      reinterpret_cast<const uint16_t*>(d_k_) + static_cast<size_t>(t_off) * k_dim,
+                      reinterpret_cast<const uint16_t*>(d_v_) + static_cast<size_t>(t_off) * v_dim,
+                      L.gdp.conv1d_w, session.gdp_conv_state[L.gdp_slot], d_gdp_mixed_,
+                      sub_n, q_dim, k_dim, v_dim, static_cast<int>(cfg_.conv_kernel_size),
+                      true, stream_)
+                : kernels::launch_gdp_conv1d_silu(
+                      d_q_ + static_cast<size_t>(t_off) * q_dim,
+                      d_k_ + static_cast<size_t>(t_off) * k_dim,
+                      d_v_ + static_cast<size_t>(t_off) * v_dim,
+                      L.gdp.conv1d_w, session.gdp_conv_state[L.gdp_slot], d_gdp_mixed_,
+                      sub_n, q_dim, k_dim, v_dim, static_cast<int>(cfg_.conv_kernel_size),
+                      true, stream_);
+            const bool rec_ok = conv_ok && kernels::launch_gdp_recurrence(
+                d_gdp_mixed_, sub_alpha, sub_beta, L.gdp.ssm_a, L.gdp.dt_bias,
+                session.gdp_ssm_state[L.gdp_slot], sub_out,
+                sub_n, H_gdp, d_state, v_hd, P, decay_min,
+                true, stream_, nullptr, &gdp_chunk_scratch_);
+            bool gate_ok = false;
+            if (rec_ok) {
+                if (use_o_pretransform) {
+                    const void* sub_gate_ptr = gdp_qkv_bf16
+                        ? static_cast<const void*>(
+                              reinterpret_cast<const uint16_t*>(d_gate_) +
+                              static_cast<size_t>(t_off) * g_dim)
+                        : static_cast<const void*>(
+                              d_gate_ + static_cast<size_t>(t_off) * g_dim);
+                    void* sub_pre_f16 =
+                        static_cast<char*>(d_strix_ws_) + static_cast<size_t>(t_off) * g_dim * 2u;
+                    gate_ok = kernels::launch_gdp_gate_rmsnorm_pretransform(
+                        sub_out, sub_gate_ptr, gdp_qkv_bf16, L.gdp.o_norm,
+                        dw_o.suh, sub_pre_f16, sub_n, H_gdp, v_hd, rms_eps, stream_);
+                } else {
+                    gate_ok = kernels::launch_gdp_gate_rmsnorm(
+                        sub_out, d_gate_ + static_cast<size_t>(t_off) * g_dim, L.gdp.o_norm,
+                        sub_n, H_gdp, v_hd, rms_eps, stream_);
+                }
+            }
+            if (!gate_ok) {
+                prof_end();
+                err = "GDP conv/recurrence/gate failed at layer " + std::to_string(il);
+                return false;
+            }
+        }
+    }
+    prof_end();
+    prof_begin(PROF_GDP_DENSE);
+    bool o_ok = false;
+    if (use_o_pretransform) {
+        const hipError_t orc = strix_trellis::launch_linear_pretransformed(
+            dw_o, d_strix_ws_, d_upd_, n_tokens, d_strix_ws_, stream_, 1.0f, 0.0f);
+        if (orc != hipSuccess) {
+            err = std::string("GDP o_proj pretransformed failed: ") + hipGetErrorString(orc);
+        } else {
+            o_ok = true;
+        }
+    } else {
+        o_ok = run_dense_exl3(L.gdp.o_proj, d_gdp_out_, d_upd_, n_tokens, g_dim, D, err);
+    }
+    prof_end();
+    return o_ok;
+}
+
+bool NemoChonkEngine::forward_trunk_chunk(
+    NemoChonkSession& session,
+    const uint32_t* host_tokens,
+    int n_tokens,
+    bool compute_logits,
+    bool all_logits,
+    bool record_gdp_steps,
+    float* d_logits_out,
+    float* d_hidden_out,
+    std::string& err,
+    const EncodedImageSpan* img_spans,
+    size_t n_img_spans,
+    size_t chunk_off) {
+    const int D = static_cast<int>(cfg_.hidden_size);
+    const float rms_eps = static_cast<float>(cfg_.rms_norm_eps);
+    const float clamp_scale = static_cast<float>(cfg_.squared_relu_tanh_clamp_scale);
+    const int pos0 = static_cast<int>(session.pos);
+
+    const bool use_bf16_streams = (n_tokens > kMaxVerifyTokens) && ((D & 7) == 0) && (D <= 4096);
+    uint16_t* d_streams_bf16 = reinterpret_cast<uint16_t*>(d_streams_);
+
+    if (!trunk_prologue(host_tokens, n_tokens, use_bf16_streams, img_spans, n_img_spans,
+                        chunk_off, err)) {
+        return false;
+    }
+
+    auto write_and_prep_next = [&](const float* mix, const float* write_w, size_t next_il) -> bool {
+        return hc_write_and_prep_next(mix, write_w, next_il, n_tokens, use_bf16_streams, err);
+    };
 
     if (record_gdp_steps &&
         (n_tokens > kMaxVerifyTokens || !d_step_conv_ || !d_step_ssm_ ||
@@ -3955,145 +4090,7 @@ bool NemoChonkEngine::forward_trunk_chunk(
             (tp_size_ > 1u) && (n_tokens > kMaxVerifyTokens) &&
             (L.spec.ffn == loader::FfnType::Moe) && aux_stream_enabled() && !upd_uses_doorbell;
         if (L.spec.mixer == loader::MixerType::Gdp) {
-            strix_trellis::DeviceWeights dw_o{};
-            const bool use_o_pretransform =
-                !record_gdp_steps && n_tokens >= 256 && v_hd == 64 && (H_gdp > 0) &&
-                ((H_gdp & 1) == 0) && d_strix_ws_ != nullptr &&
-                (static_cast<size_t>(n_tokens) * g_dim * 2u <= strix_ws_bytes_) &&
-                strix_trellis::get_device_weights(L.gdp.o_proj, dw_o) &&
-                dw_o.input == g_dim && dw_o.output == D &&
-                strix_trellis::linear_pretransformed_no_partial(dw_o, n_tokens);
-            bool gdp_qkv_bf16 = false;
-            prof_begin(PROF_GDP_DENSE);
-            {
-                const strix_weights ws[4] = {
-                    L.gdp.q_proj, L.gdp.k_proj, L.gdp.v_proj, L.gdp.o_gate_proj};
-                float* outs[4] = {d_q_, d_k_, d_v_, d_gate_};
-                const int odims[4] = {q_dim, k_dim, v_dim, g_dim};
-                if (!run_dense_exl3_batch(ws, outs, odims, 4, d_cur_, n_tokens, D, err,
-                                          use_o_pretransform ? &gdp_qkv_bf16 : nullptr)) {
-                    prof_end();
-                    return false;
-                }
-            }
-            if (!kernels::launch_f16_linear_dual(L.gdp.decay_beta_f16, d_cur_, d_alpha_, d_beta_,
-                                                 n_tokens, D, H_gdp, H_gdp * P, stream_)) {
-                prof_end();
-                err = "GDP decay/beta projections failed";
-                return false;
-            }
-            prof_end();
-            float* step_conv_ptr = record_gdp_steps
-                ? (d_step_conv_ + static_cast<size_t>(L.gdp_slot) * conv_step_stride)
-                : nullptr;
-            float* step_ssm_ptr = record_gdp_steps
-                ? (d_step_ssm_ + static_cast<size_t>(L.gdp_slot) * ssm_step_stride)
-                : nullptr;
-            float* step_mixed_ptr = (record_gdp_steps && n_tokens > 2)
-                ? (d_step_mixed_ + static_cast<size_t>(L.gdp_slot) * mixed_step_stride)
-                : nullptr;
-            float* step_alpha_ptr = (record_gdp_steps && n_tokens > 2)
-                ? (d_step_alpha_ + static_cast<size_t>(L.gdp_slot) * alpha_step_stride)
-                : nullptr;
-            float* step_beta_ptr = (record_gdp_steps && n_tokens > 2)
-                ? (d_step_beta_ + static_cast<size_t>(L.gdp_slot) * beta_step_stride)
-                : nullptr;
-            prof_begin(PROF_GDP_REC);
-            if (record_gdp_steps) {
-                if (!kernels::launch_gdp_conv1d_silu(
-                        d_q_, d_k_, d_v_, L.gdp.conv1d_w,
-                        session.gdp_conv_state[L.gdp_slot], d_gdp_mixed_,
-                        n_tokens, q_dim, k_dim, v_dim, static_cast<int>(cfg_.conv_kernel_size),
-                        true, stream_, step_conv_ptr, step_mixed_ptr) ||
-                    !kernels::launch_gdp_recurrence(
-                        d_gdp_mixed_, d_alpha_, d_beta_, L.gdp.ssm_a, L.gdp.dt_bias,
-                        session.gdp_ssm_state[L.gdp_slot], d_gdp_out_,
-                        n_tokens, H_gdp, d_state, v_hd, P, decay_min,
-                        true, stream_, step_ssm_ptr, nullptr,
-                        true, step_alpha_ptr, step_beta_ptr) ||
-                    !kernels::launch_gdp_gate_rmsnorm(
-                        d_gdp_out_, d_gate_, L.gdp.o_norm,
-                        n_tokens, H_gdp, v_hd, rms_eps, stream_)) {
-                    prof_end();
-                    err = "GDP conv/recurrence/gate failed at layer " + std::to_string(il);
-                    return false;
-                }
-            } else {
-                // Sub-batch conv1d + chunkwise WY recurrence + gate_rmsnorm so d_gdp_mixed_ and
-                // gdp_chunk_scratch_ (~17 MB combined) stay resident in the 32 MB MALL cache.
-                // When use_o_pretransform is active, reuse d_gdp_out_ (768 KiB L2-resident) and
-                // fuse gate_rmsnorm + o_proj suh + H128 directly into d_strix_ws_ FP16.
-                const int gdp_sub_tile = (tp_size_ > 1u) ? 256 : 128;
-                for (int t_off = 0; t_off < n_tokens; t_off += gdp_sub_tile) {
-                    const int sub_n = std::min(gdp_sub_tile, n_tokens - t_off);
-                    const float* sub_alpha = d_alpha_ + static_cast<size_t>(t_off) * H_gdp;
-                    const float* sub_beta = d_beta_ + static_cast<size_t>(t_off) * H_gdp * P;
-                    float* sub_out = use_o_pretransform
-                        ? d_gdp_out_
-                        : (d_gdp_out_ + static_cast<size_t>(t_off) * g_dim);
-                    const bool conv_ok = gdp_qkv_bf16
-                        ? kernels::launch_gdp_conv1d_silu_bf16(
-                              reinterpret_cast<const uint16_t*>(d_q_) + static_cast<size_t>(t_off) * q_dim,
-                              reinterpret_cast<const uint16_t*>(d_k_) + static_cast<size_t>(t_off) * k_dim,
-                              reinterpret_cast<const uint16_t*>(d_v_) + static_cast<size_t>(t_off) * v_dim,
-                              L.gdp.conv1d_w, session.gdp_conv_state[L.gdp_slot], d_gdp_mixed_,
-                              sub_n, q_dim, k_dim, v_dim, static_cast<int>(cfg_.conv_kernel_size),
-                              true, stream_)
-                        : kernels::launch_gdp_conv1d_silu(
-                              d_q_ + static_cast<size_t>(t_off) * q_dim,
-                              d_k_ + static_cast<size_t>(t_off) * k_dim,
-                              d_v_ + static_cast<size_t>(t_off) * v_dim,
-                              L.gdp.conv1d_w, session.gdp_conv_state[L.gdp_slot], d_gdp_mixed_,
-                              sub_n, q_dim, k_dim, v_dim, static_cast<int>(cfg_.conv_kernel_size),
-                              true, stream_);
-                    const bool rec_ok = conv_ok && kernels::launch_gdp_recurrence(
-                        d_gdp_mixed_, sub_alpha, sub_beta, L.gdp.ssm_a, L.gdp.dt_bias,
-                        session.gdp_ssm_state[L.gdp_slot], sub_out,
-                        sub_n, H_gdp, d_state, v_hd, P, decay_min,
-                        true, stream_, nullptr, &gdp_chunk_scratch_);
-                    bool gate_ok = false;
-                    if (rec_ok) {
-                        if (use_o_pretransform) {
-                            const void* sub_gate_ptr = gdp_qkv_bf16
-                                ? static_cast<const void*>(
-                                      reinterpret_cast<const uint16_t*>(d_gate_) +
-                                      static_cast<size_t>(t_off) * g_dim)
-                                : static_cast<const void*>(
-                                      d_gate_ + static_cast<size_t>(t_off) * g_dim);
-                            void* sub_pre_f16 =
-                                static_cast<char*>(d_strix_ws_) + static_cast<size_t>(t_off) * g_dim * 2u;
-                            gate_ok = kernels::launch_gdp_gate_rmsnorm_pretransform(
-                                sub_out, sub_gate_ptr, gdp_qkv_bf16, L.gdp.o_norm,
-                                dw_o.suh, sub_pre_f16, sub_n, H_gdp, v_hd, rms_eps, stream_);
-                        } else {
-                            gate_ok = kernels::launch_gdp_gate_rmsnorm(
-                                sub_out, d_gate_ + static_cast<size_t>(t_off) * g_dim, L.gdp.o_norm,
-                                sub_n, H_gdp, v_hd, rms_eps, stream_);
-                        }
-                    }
-                    if (!gate_ok) {
-                        prof_end();
-                        err = "GDP conv/recurrence/gate failed at layer " + std::to_string(il);
-                        return false;
-                    }
-                }
-            }
-            prof_end();
-            prof_begin(PROF_GDP_DENSE);
-            bool o_ok = false;
-            if (use_o_pretransform) {
-                const hipError_t orc = strix_trellis::launch_linear_pretransformed(
-                    dw_o, d_strix_ws_, d_upd_, n_tokens, d_strix_ws_, stream_, 1.0f, 0.0f);
-                if (orc != hipSuccess) {
-                    err = std::string("GDP o_proj pretransformed failed: ") + hipGetErrorString(orc);
-                } else {
-                    o_ok = true;
-                }
-            } else {
-                o_ok = run_dense_exl3(L.gdp.o_proj, d_gdp_out_, d_upd_, n_tokens, g_dim, D, err);
-            }
-            prof_end();
-            if (!o_ok) {
+            if (!run_gdp_mixer_chunk(L, il, session, n_tokens, record_gdp_steps, err)) {
                 return false;
             }
             if (tp_size_ > 1u && !tp_prefill_overlap) {
@@ -4335,6 +4332,482 @@ bool NemoChonkEngine::forward_trunk_chunk(
         }
     }
 
+    session.pos += static_cast<uint32_t>(n_tokens);
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dual micro-batch TP prefill.
+//
+// A TP=2 prefill chunk is split into two micro-batches A (first rows) and B (the rest). Each runs
+// the same per-layer work as the TP path of forward_trunk_chunk, but stops at every AllReduce. The
+// host then interleaves them one AllReduce apart:
+//
+//   A.phase0  B.phase0  AR(A0)  A.phase1  AR(B0)  B.phase1  AR(A1)  A.phase2  ...
+//
+// While the host drives one micro-batch's (blocking) AllReduce, the GPU runs the other
+// micro-batch's queued compute, so the RDMA transfer hides behind it. B runs on its own stream with
+// its own per-chunk buffers (dmb_b_), swapped into the engine members while its work is enqueued.
+// The steps alternate on the GPU: B's step k waits for A's step k (whose mixers wrote the GDP state
+// and MQA KV rows that B reads) and A's step k+1 waits for B's step k, so each step has the whole
+// GPU (and the MALL) to itself. The per-token math is the same as in forward_trunk_chunk for the
+// same rows.
+// ---------------------------------------------------------------------------------------------
+
+bool NemoChonkEngine::alloc_chunk_scratch(size_t N, std::string& err) {
+    const size_t D = cfg_.hidden_size;
+    const size_t H_gdp = local_gdp_heads_;
+    const size_t P = cfg_.num_householder;
+    const size_t d_q = H_gdp * cfg_.qk_head_dim;
+    const size_t d_k = H_gdp * P * cfg_.qk_head_dim;
+    const size_t d_v = H_gdp * P * cfg_.v_head_dim;
+    const size_t d_g = H_gdp * cfg_.v_head_dim;
+    const size_t mqa_q_dim = static_cast<size_t>(local_mqa_heads_) * cfg_.head_dim;
+    const size_t mqa_kv_dim = static_cast<size_t>(cfg_.num_key_value_heads) * cfg_.head_dim;
+    const size_t max_ff = std::max(local_n_ff_, local_moe_h_);
+
+    const bool bf16_streams_ok = ((D & 7u) == 0u) && (D <= 4096u);
+    const size_t streams_floats = bf16_streams_ok
+        ? std::max<size_t>((N * 3u * D + 1u) / 2u, static_cast<size_t>(kMaxVerifyTokens) * 3u * D)
+        : (N * 3u * D);
+    if (!alloc_dev(d_tokens_, N, false, err) ||
+        !alloc_dev(d_streams_, streams_floats, false, err) ||
+        !alloc_dev(d_cur_, N * D, false, err) ||
+        !alloc_dev(d_upd_, N * D, false, err) ||
+        !alloc_dev(d_shortcut_, N * D, false, err) ||
+        !alloc_dev(d_tmp_d_, N * D, false, err)) {
+        return false;
+    }
+
+    // GDP scratch + chunkwise-WY WMMA workspace (sub-batched to stay inside the 32 MB MALL cache:
+    // 128 tok @ TP=1 / 256 tok @ TP=2 -> ~17 MB active working set instead of 1.08 GB DRAM thrash).
+    const int gdp_sub_tile = gdp_tile_tokens();
+    const size_t gdp_mixed_rows = std::max<size_t>(static_cast<size_t>(gdp_sub_tile),
+                                                   static_cast<size_t>(kMaxVerifyTokens));
+    const int max_chunks = (gdp_sub_tile + kernels::GdpChunkScratch::kChunkTokens - 1) /
+                           kernels::GdpChunkScratch::kChunkTokens;
+    const size_t hc = H_gdp * static_cast<size_t>(max_chunks);
+    if (!alloc_dev(d_q_, N * d_q, false, err) ||
+        !alloc_dev(d_k_, N * d_k, false, err) ||
+        !alloc_dev(d_v_, N * d_v, false, err) ||
+        !alloc_dev(d_gate_, N * d_g, false, err) ||
+        !alloc_dev(d_alpha_, N * H_gdp, false, err) ||
+        !alloc_dev(d_beta_, N * H_gdp * P, false, err) ||
+        !alloc_dev(d_gdp_mixed_, gdp_mixed_rows * gdp_channels_, false, err) ||
+        !alloc_dev(d_gdp_out_, N * d_g, false, err) ||
+        !alloc_dev(gdp_chunk_scratch_.u, hc * 48u * 64u, false, err) ||
+        !alloc_dev(gdp_chunk_scratch_.w, hc * 48u * 128u, false, err) ||
+        !alloc_dev(gdp_chunk_scratch_.k_t, hc * 128u * 48u, false, err) ||
+        !alloc_dev(gdp_chunk_scratch_.q_d, hc * 16u * 128u, false, err) ||
+        !alloc_dev(gdp_chunk_scratch_.a_qk, hc * 16u * 48u, false, err) ||
+        !alloc_dev(gdp_chunk_scratch_.g_end, hc, false, err)) {
+        return false;
+    }
+    gdp_chunk_scratch_.max_chunks = max_chunks;
+
+    // MQA + DSA scratch
+    if (!alloc_dev(d_mqa_q_, N * mqa_q_dim, false, err) ||
+        !alloc_dev(d_mqa_k_, N * mqa_kv_dim, false, err) ||
+        !alloc_dev(d_mqa_v_, N * mqa_kv_dim, false, err) ||
+        !alloc_dev(d_mqa_out_, N * mqa_q_dim, false, err) ||
+        !alloc_dev(d_idx_q_, N * cfg_.dsa_n_heads * cfg_.dsa_head_dim, false, err) ||
+        !alloc_dev(d_idx_k_, N * cfg_.dsa_head_dim, false, err) ||
+        !alloc_dev(d_idx_w_, N * cfg_.dsa_n_heads, false, err) ||
+        !alloc_dev(d_topk_idx_, N * std::max(cfg_.dsa_topk, cfg_.mtp_dsa_topk), false, err) ||
+        !alloc_dev(mqa_split_scratch_.buf, kernels::MqaSplitScratch::Elems(), false, err) ||
+        !alloc_dev(d_radix_scratch_, static_cast<size_t>(kMaxRadixRows), false, err)) {
+        return false;
+    }
+
+    // Indexer scores buffer capped at 64 MiB (sub-batched when larger).
+    const size_t want_scores =
+        std::min(kMaxIdxScoresBytes, N * static_cast<size_t>(max_context_) * sizeof(float));
+    if (!ensure_idx_scores_cap(std::max<size_t>(1, want_scores / sizeof(float)), err)) {
+        return false;
+    }
+
+    // Dense FFN / MoE scratch
+    if (!alloc_dev(d_ffn_mid_, N * max_ff, false, err) ||
+        !alloc_dev(d_router_logits_, N * cfg_.num_routed_experts, false, err) ||
+        !alloc_dev(d_moe_ids_, N * cfg_.num_experts_per_tok, false, err) ||
+        !alloc_dev(d_moe_w_, N * cfg_.num_experts_per_tok, false, err) ||
+        !alloc_dev(d_latent_in_, N * cfg_.moe_expert_latent_dim, false, err) ||
+        !alloc_dev(d_latent_out_, N * cfg_.moe_expert_latent_dim, false, err) ||
+        (tp_size_ > 1u && !alloc_dev(d_latent_shard_, N * local_routed_up_in_, false, err))) {
+        return false;
+    }
+    moe_ws_bytes_ = kernels::exl3_moe_workspace_bytes(
+        static_cast<uint32_t>(N),
+        cfg_.num_experts_per_tok,
+        cfg_.moe_expert_latent_dim,
+        local_moe_h_);
+    uint8_t* moe_ws_u8 = nullptr;
+    if (!alloc_dev(moe_ws_u8, moe_ws_bytes_, false, err)) return false;
+    d_moe_ws_ = moe_ws_u8;
+    return true;
+}
+
+void NemoChonkEngine::swap_chunk_bufs(ChunkBufs& b) noexcept {
+    std::swap(stream_, b.stream);
+    std::swap(d_tokens_, b.d_tokens);
+    std::swap(d_streams_, b.d_streams);
+    std::swap(d_cur_, b.d_cur);
+    std::swap(d_upd_, b.d_upd);
+    std::swap(d_shortcut_, b.d_shortcut);
+    std::swap(d_tmp_d_, b.d_tmp_d);
+    std::swap(d_q_, b.d_q);
+    std::swap(d_k_, b.d_k);
+    std::swap(d_v_, b.d_v);
+    std::swap(d_gate_, b.d_gate);
+    std::swap(d_alpha_, b.d_alpha);
+    std::swap(d_beta_, b.d_beta);
+    std::swap(d_gdp_mixed_, b.d_gdp_mixed);
+    std::swap(d_gdp_out_, b.d_gdp_out);
+    std::swap(gdp_chunk_scratch_, b.gdp_chunk_scratch);
+    std::swap(d_mqa_q_, b.d_mqa_q);
+    std::swap(d_mqa_k_, b.d_mqa_k);
+    std::swap(d_mqa_v_, b.d_mqa_v);
+    std::swap(d_mqa_out_, b.d_mqa_out);
+    std::swap(d_idx_q_, b.d_idx_q);
+    std::swap(d_idx_k_, b.d_idx_k);
+    std::swap(d_idx_w_, b.d_idx_w);
+    std::swap(d_topk_idx_, b.d_topk_idx);
+    std::swap(d_idx_scores_, b.d_idx_scores);
+    std::swap(idx_scores_cap_floats_, b.idx_scores_cap_floats);
+    std::swap(mqa_split_scratch_, b.mqa_split_scratch);
+    std::swap(d_radix_scratch_, b.d_radix_scratch);
+    std::swap(d_ffn_mid_, b.d_ffn_mid);
+    std::swap(d_router_logits_, b.d_router_logits);
+    std::swap(d_moe_ids_, b.d_moe_ids);
+    std::swap(d_moe_w_, b.d_moe_w);
+    std::swap(d_latent_in_, b.d_latent_in);
+    std::swap(d_latent_out_, b.d_latent_out);
+    std::swap(d_latent_shard_, b.d_latent_shard);
+    std::swap(d_moe_ws_, b.d_moe_ws);
+    std::swap(moe_ws_bytes_, b.moe_ws_bytes);
+    std::swap(d_strix_ws_, b.d_strix_ws);
+    std::swap(strix_ws_bytes_, b.strix_ws_bytes);
+}
+
+void NemoChonkEngine::dmb_bind(bool second) noexcept {
+    if (second == dmb_b_bound_) return;
+    swap_chunk_bufs(dmb_b_);
+    dmb_b_bound_ = second;
+}
+
+SpuleStatus NemoChonkEngine::init_dmb(std::string& err) {
+    // B never holds more than half a chunk (see dmb_split).
+    const size_t rows_b = static_cast<size_t>(prefill_chunk_) / 2u;
+    if (hipStreamCreateWithFlags(&dmb_b_.stream, hipStreamNonBlocking) != hipSuccess ||
+        hipEventCreateWithFlags(&ev_dmb_fork_, hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&ev_dmb_join_, hipEventDisableTiming) != hipSuccess) {
+        err = "failed to create the dual micro-batch stream/events";
+        return SPULE_ERR_HIP;
+    }
+    for (hipEvent_t& ev : ev_dmb_step_) {
+        if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess) {
+            err = "failed to create the dual micro-batch step events";
+            return SPULE_ERR_HIP;
+        }
+    }
+    dmb_bind(true);
+    bool ok = alloc_chunk_scratch(rows_b, err);
+    if (ok) {
+        // Same strix workspace size as the main set (held by dmb_b_ while B is bound), which
+        // covers every row count up to a chunk.
+        const size_t ws_bytes = dmb_b_.strix_ws_bytes;
+        if (hipMalloc(&d_strix_ws_, ws_bytes) != hipSuccess) {
+            (void)hipGetLastError();
+            d_strix_ws_ = nullptr;
+            err = "hipMalloc dual micro-batch strix workspace failed";
+            ok = false;
+        } else {
+            strix_ws_bytes_ = ws_bytes;
+            pool_bytes_ += ws_bytes;
+        }
+    }
+    dmb_bind(false);
+    return ok ? SPULE_OK : SPULE_ERR_OUT_OF_MEMORY;
+}
+
+bool NemoChonkEngine::dmb_eligible(int n_tokens) const noexcept {
+    return dmb_enabled_ && n_tokens >= kDmbMinTokens;
+}
+
+int NemoChonkEngine::dmb_split(int n_tokens) const noexcept {
+    // A gets ceil(n/2) rounded up to the GDP sub-tile, so its tiles line up with an unsplit chunk
+    // and B keeps at most floor(n/2) rows (init_dmb sizes B's buffers for half a chunk).
+    const int tile = gdp_tile_tokens();
+    const int half = (n_tokens + 1) / 2;
+    return std::min((half + tile - 1) / tile * tile, n_tokens - 1);
+}
+
+bool NemoChonkEngine::dmb_advance(DmbMicro& m, NemoChonkSession& session, std::string& err) {
+    const int D = static_cast<int>(cfg_.hidden_size);
+    const float rms_eps = static_cast<float>(cfg_.rms_norm_eps);
+    const float clamp_scale = static_cast<float>(cfg_.squared_relu_tanh_clamp_scale);
+    const int latent = static_cast<int>(cfg_.moe_expert_latent_dim);
+    const int n = m.n;
+    const size_t rows_d = static_cast<size_t>(n) * static_cast<size_t>(D);
+    const bool use_bf16_streams = (n > kMaxVerifyTokens) && ((D & 7) == 0) && (D <= 4096);
+    uint16_t* d_streams_bf16 = reinterpret_cast<uint16_t*>(d_streams_);
+    hipEvent_t ev_own = ev_dmb_step_[m.is_b ? 1 : 0];
+    hipEvent_t ev_other = ev_dmb_step_[m.is_b ? 0 : 1];
+    // Step k of B starts after step k of A (which wrote the GDP state / MQA KV rows that B's mixer
+    // reads); step k+1 of A starts after step k of B, so only one micro-batch computes at a time
+    // while the other one's AllReduce runs. (B's first wait is in forward_trunk_dmb.)
+    if (m.steps > 0u && hipStreamWaitEvent(stream_, ev_other, 0) != hipSuccess) {
+        err = "dual micro-batch step wait failed";
+        return false;
+    }
+    ++m.steps;
+    hipEvent_t trace_end = nullptr;
+    if (prefill_trace_) {
+        hipEvent_t t0 = trace_take_event();
+        trace_end = trace_take_event();
+        if (t0 != nullptr && trace_end != nullptr) {
+            (void)hipEventRecord(t0, stream_);
+            trace_steps_.emplace_back(trace_ev_used_ - 2u, m.is_b ? 1 : 0);
+        } else {
+            trace_end = nullptr;
+        }
+    }
+    auto end_step = [&]() -> bool {
+        if (trace_end != nullptr) (void)hipEventRecord(trace_end, stream_);
+        if (hipEventRecord(ev_own, stream_) != hipSuccess) {
+            err = "dual micro-batch step record failed";
+            return false;
+        }
+        return true;
+    };
+    while (m.il < layers_.size()) {
+        const size_t il = m.il;
+        const TrunkLayer& L = layers_[il];
+        if (m.phase == DmbPhase::Mixer) {
+            if (L.spec.mixer == loader::MixerType::Gdp) {
+                if (!run_gdp_mixer_chunk(L, il, session, n, false, err)) return false;
+            } else if (!run_mqa_block(L.mqa, d_cur_, session.mqa_cache[L.mqa_slot], d_upd_,
+                                      m.pos0, n, static_cast<int>(cfg_.dsa_topk), false, err,
+                                      false, true)) {
+                return false;
+            }
+            m.ar_a = d_upd_;
+            m.ar_na = rows_d;
+            m.ar_b = nullptr;
+            m.ar_nb = 0u;
+            m.ar_tag = "prefill_dmb_mixer";
+            if (L.spec.ffn == loader::FfnType::Moe) {
+                // The routed experts read the pre-mixer shortcut; their latent partial sums are
+                // reduced together with the mixer output.
+                if (!launch_moe_routed_branch(L.moe, d_shortcut_, n, L.moe_slot, false, err, false)) {
+                    return false;
+                }
+                m.ar_b = d_latent_out_;
+                m.ar_nb = static_cast<size_t>(n) * static_cast<size_t>(latent);
+            }
+            m.phase = DmbPhase::Ffn;
+            return end_step();
+        }
+        if (m.phase == DmbPhase::Ffn) {
+            if (L.spec.ffn == loader::FfnType::None) {
+                if (!hc_write_and_prep_next(L.attn_mix, L.attn_write_w, il + 1, n,
+                                            use_bf16_streams, err)) {
+                    return false;
+                }
+                ++m.il;
+                m.phase = DmbPhase::Mixer;
+                continue;
+            }
+            const bool hc_mid_ok = use_bf16_streams
+                ? kernels::launch_hc_write_read_rmsnorm_bf16(
+                      d_streams_bf16, L.attn_mix, L.attn_write_w, d_upd_,
+                      L.ffn_read_w, L.ffn_norm, d_cur_, n, D, rms_eps, stream_)
+                : kernels::launch_hc_write_read_rmsnorm(
+                      d_streams_, L.attn_mix, L.attn_write_w, d_upd_,
+                      L.ffn_read_w, L.ffn_norm, d_cur_, n, D, rms_eps, stream_);
+            if (!hc_mid_ok) {
+                err = "HC attn_write+ffn_read failed at layer " + std::to_string(il);
+                return false;
+            }
+            if (L.spec.ffn == loader::FfnType::Dense) {
+                if (!run_fused_ffn_pair(L.dense_w1, L.dense_w2, d_cur_, d_upd_, n, D,
+                                        static_cast<int>(local_n_ff_), D, clamp_scale, 0.0f, err)) {
+                    return false;
+                }
+                m.ar_tag = "prefill_dmb_dense_ffn";
+            } else {
+                // Same order as the overlapped TP path: shared expert first, routed_up added.
+                const int routed_up_in = static_cast<int>(local_routed_up_in_);
+                if (!run_fused_ffn_pair(L.moe.shared_w1, L.moe.shared_w2, d_cur_, d_upd_, n, D,
+                                        static_cast<int>(local_moe_h_), D, clamp_scale, 0.0f,
+                                        err)) {
+                    return false;
+                }
+                if (!kernels::launch_rmsnorm_slice(
+                        d_latent_out_, L.moe.routed_norm, d_latent_shard_, n, latent,
+                        static_cast<int>(tp_rank_ * local_routed_up_in_), routed_up_in, rms_eps,
+                        stream_) ||
+                    !run_dense_exl3(L.moe.routed_up, d_latent_shard_, d_upd_, n, routed_up_in, D,
+                                    err, true, 1.0f)) {
+                    if (err.empty()) err = "dual micro-batch MoE post-reduce failed";
+                    return false;
+                }
+                m.ar_tag = "prefill_dmb_moe_out";
+            }
+            m.ar_a = d_upd_;
+            m.ar_na = rows_d;
+            m.ar_b = nullptr;
+            m.ar_nb = 0u;
+            m.phase = DmbPhase::PostFfn;
+            return end_step();
+        }
+        if (!hc_write_and_prep_next(L.ffn_mix, L.ffn_write_w, il + 1, n, use_bf16_streams, err)) {
+            return false;
+        }
+        ++m.il;
+        m.phase = DmbPhase::Mixer;
+    }
+    // The last hc_write_and_prep_next left the final normed hidden states in d_cur_.
+    if (m.d_hidden_out != nullptr &&
+        hipMemcpyAsync(m.d_hidden_out + static_cast<size_t>(m.row0) * static_cast<size_t>(D),
+                       d_cur_, rows_d * sizeof(float), hipMemcpyDeviceToDevice,
+                       stream_) != hipSuccess) {
+        err = "failed to copy dual micro-batch hidden states";
+        return false;
+    }
+    m.done = true;
+    return end_step();
+}
+
+hipEvent_t NemoChonkEngine::trace_take_event() {
+    if (trace_ev_used_ == trace_ev_.size()) {
+        if (trace_ev_.size() >= 4096u) return nullptr;
+        hipEvent_t ev = nullptr;
+        if (hipEventCreate(&ev) != hipSuccess) return nullptr;
+        trace_ev_.push_back(ev);
+    }
+    return trace_ev_[trace_ev_used_++];
+}
+
+void NemoChonkEngine::trace_collect() {
+    // Diagnostics only: the host sync per chunk removes overlap between chunks, so traced prefills
+    // run slightly slower than untraced ones.
+    if (hipStreamSynchronize(stream_) != hipSuccess) {
+        trace_steps_.clear();
+        trace_ev_used_ = 0;
+        return;
+    }
+    for (const auto& st : trace_steps_) {
+        float ms = 0.0f;
+        if (hipEventElapsedTime(&ms, trace_ev_[st.first], trace_ev_[st.first + 1u]) == hipSuccess) {
+            trace_step_ms_[st.second] += static_cast<double>(ms);
+        }
+    }
+    trace_steps_.clear();
+    trace_ev_used_ = 0;
+}
+
+bool NemoChonkEngine::forward_trunk_dmb(NemoChonkSession& session,
+                                        const uint32_t* host_tokens,
+                                        int n_tokens,
+                                        bool compute_logits,
+                                        float* d_logits_out,
+                                        float* d_hidden_out,
+                                        std::string& err,
+                                        const EncodedImageSpan* img_spans,
+                                        size_t n_img_spans,
+                                        size_t chunk_off) {
+    const int D = static_cast<int>(cfg_.hidden_size);
+    const int n_a = dmb_split(n_tokens);
+    if (n_tokens > static_cast<int>(prefill_chunk_) ||
+        n_tokens - n_a > static_cast<int>(prefill_chunk_ / 2u)) {
+        err = "dual micro-batch split exceeds the second buffer set";
+        return false;
+    }
+    DmbMicro mb[2];
+    mb[0].is_b = false;
+    mb[0].row0 = 0;
+    mb[0].n = n_a;
+    mb[0].pos0 = static_cast<int>(session.pos);
+    mb[1].is_b = true;
+    mb[1].row0 = n_a;
+    mb[1].n = n_tokens - n_a;
+    mb[1].pos0 = static_cast<int>(session.pos) + n_a;
+    mb[0].d_hidden_out = d_hidden_out;
+    mb[1].d_hidden_out = d_hidden_out;
+
+    // Leave A's buffers bound on every exit path.
+    struct BindGuard {
+        NemoChonkEngine* eng;
+        ~BindGuard() { eng->dmb_bind(false); }
+    } bind_guard{this};
+
+    // B's stream starts after everything queued so far (earlier chunks, the MTP cache pass).
+    if (hipEventRecord(ev_dmb_fork_, stream_) != hipSuccess ||
+        hipStreamWaitEvent(dmb_b_.stream, ev_dmb_fork_, 0) != hipSuccess) {
+        err = "dual micro-batch fork failed";
+        return false;
+    }
+    for (DmbMicro& m : mb) {
+        dmb_bind(m.is_b);
+        const uint32_t* prologue_tokens = host_tokens + m.row0;
+        if (m.is_b) {
+            // B's tokens go to its own buffer first (a pageable copy may block the host until the
+            // stream reaches it); the rest of B's first step starts after A's first step.
+            if (hipMemcpyAsync(d_tokens_, prologue_tokens,
+                               static_cast<size_t>(m.n) * sizeof(uint32_t),
+                               hipMemcpyHostToDevice, stream_) != hipSuccess ||
+                hipStreamWaitEvent(stream_, ev_dmb_step_[0], 0) != hipSuccess) {
+                err = "dual micro-batch first step setup failed";
+                return false;
+            }
+            prologue_tokens = nullptr;
+        }
+        const bool use_bf16_streams = (m.n > kMaxVerifyTokens) && ((D & 7) == 0) && (D <= 4096);
+        if (!trunk_prologue(prologue_tokens, m.n, use_bf16_streams, img_spans, n_img_spans,
+                            chunk_off + static_cast<size_t>(m.row0), err) ||
+            !dmb_advance(m, session, err)) {
+            return false;
+        }
+    }
+    while (!mb[0].done || !mb[1].done) {
+        for (DmbMicro& m : mb) {
+            if (m.done) continue;
+            dmb_bind(m.is_b);
+            if (!all_reduce_pair_checked(m.ar_a, m.ar_na, m.ar_b, m.ar_nb, m.ar_tag, err) ||
+                !dmb_advance(m, session, err)) {
+                return false;
+            }
+        }
+    }
+
+    // Join: A's stream continues after B.
+    dmb_bind(true);
+    if (hipEventRecord(ev_dmb_join_, stream_) != hipSuccess) {
+        err = "dual micro-batch join record failed";
+        return false;
+    }
+    dmb_bind(false);
+    if (hipStreamWaitEvent(stream_, ev_dmb_join_, 0) != hipSuccess) {
+        err = "dual micro-batch join wait failed";
+        return false;
+    }
+    if (prefill_trace_) trace_collect();
+
+    const float* d_last = dmb_b_.d_cur + static_cast<size_t>(mb[1].n - 1) * static_cast<size_t>(D);
+    if (hipMemcpyAsync(session.d_last_hidden, d_last, static_cast<size_t>(D) * sizeof(float),
+                       hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+        err = "failed to save d_last_hidden";
+        return false;
+    }
+    if (compute_logits && d_logits_out != nullptr) {
+        prof_begin(PROF_LM_HEAD);
+        const bool ok = run_dense_exl3(lm_head_, d_last, d_logits_out, 1, D,
+                                       static_cast<int>(local_vocab_), err,
+                                       d_logits_out != session.d_last_logits);
+        prof_end();
+        if (!ok) return false;
+    }
     session.pos += static_cast<uint32_t>(n_tokens);
     return true;
 }
@@ -5748,6 +6221,11 @@ SpuleStatus NemoChonkEngine::prefill_impl(
         }
     }
 
+    const auto t_trace0 = std::chrono::steady_clock::now();
+    size_t dmb_chunks = 0;
+    if (prefill_trace_ && tp_size_ > 1u) comm_->reset_stats();
+    trace_step_ms_[0] = 0.0;
+    trace_step_ms_[1] = 0.0;
     for (size_t off = 0; off < total; off += prefill_chunk_) {
         // Check cancellation symmetrically across both ranks at every chunk boundary so
         // TP=2 never breaks lockstep or triggers an asymmetric RDMA timeout.
@@ -5780,11 +6258,32 @@ SpuleStatus NemoChonkEngine::prefill_impl(
                 return fail_hip();
             }
         }
-        if (!forward_trunk_chunk(session, ptr, chunk, is_last, false, false,
-                                 is_last ? session.d_last_logits : nullptr,
-                                 mtp_.present ? d_chunk_h_ : nullptr,
-                                 err,
-                                 img_spans.data(), img_spans.size(), off)) {
+        float* const d_chunk_hidden = mtp_.present ? d_chunk_h_ : nullptr;
+        float* const d_logits_out = is_last ? session.d_last_logits : nullptr;
+        if (dmb_eligible(chunk)) ++dmb_chunks;
+        if (dmb_eligible(chunk) && !dmb_reference_) {
+            if (!forward_trunk_dmb(session, ptr, chunk, is_last, d_logits_out, d_chunk_hidden, err,
+                                   img_spans.data(), img_spans.size(), off)) {
+                return fail_hip();
+            }
+        } else if (dmb_eligible(chunk)) {
+            // SPULE_DMB_REFERENCE: the same micro-batches, one after the other.
+            const int n_a = dmb_split(chunk);
+            const size_t D_h = cfg_.hidden_size;
+            if (!forward_trunk_chunk(session, ptr, n_a, false, false, false, nullptr,
+                                     d_chunk_hidden, err, img_spans.data(), img_spans.size(),
+                                     off) ||
+                !forward_trunk_chunk(session, ptr + n_a, chunk - n_a, is_last, false, false,
+                                     d_logits_out,
+                                     d_chunk_hidden ? d_chunk_hidden + static_cast<size_t>(n_a) * D_h
+                                                    : nullptr,
+                                     err, img_spans.data(), img_spans.size(),
+                                     off + static_cast<size_t>(n_a))) {
+                return fail_hip();
+            }
+        } else if (!forward_trunk_chunk(session, ptr, chunk, is_last, false, false, d_logits_out,
+                                        d_chunk_hidden, err, img_spans.data(), img_spans.size(),
+                                        off)) {
             return fail_hip();
         }
         if (mtp_.present && chunk > 1) {
@@ -5812,6 +6311,20 @@ SpuleStatus NemoChonkEngine::prefill_impl(
     if (tp_size_ > 1u && comm_->check_device_error() != SPULE_OK) {
         err = "RDMA doorbell device error detected after prefill";
         return fail_hip();
+    }
+    if (prefill_trace_) {
+        const dist::CommStats cs = (tp_size_ > 1u) ? comm_->stats() : dist::CommStats{};
+        const char* mode = (dmb_chunks == 0u) ? "single" : dmb_reference_ ? "dmb-ref" : "dmb";
+        std::fprintf(stderr,
+                     "spule prefill-trace[rank=%u]: tokens=%zu chunk=%u mode=%s ms=%.1f "
+                     "ar_calls=%llu ar_MB=%.1f ar_ms=%.1f first=%.1f gpu=%.1f net=%.1f "
+                     "steps_gpu_ms=%.1f+%.1f\n",
+                     tp_rank_, total, prefill_chunk_, mode,
+                     ms_between(t_trace0, std::chrono::steady_clock::now()),
+                     static_cast<unsigned long long>(cs.all_reduce_calls),
+                     static_cast<double>(cs.all_reduce_bytes) / 1e6, cs.all_reduce_wait_ms,
+                     cs.all_reduce_first_ms, cs.all_reduce_gpu_ms, cs.all_reduce_net_ms,
+                     trace_step_ms_[0], trace_step_ms_[1]);
     }
     if (comm_ && telemetry_level_ > 0) {
         comm_->reset_stats();

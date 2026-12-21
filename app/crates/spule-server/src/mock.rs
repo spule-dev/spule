@@ -101,8 +101,8 @@ pub struct MockBackend {
     pub script: Script,
     pub max_context: usize,
     pub has_vision: bool,
-    /// Tokens per greedy decode step after the first (models speculative
-    /// decoding, which the engine only uses for greedy sampling).
+    /// Tokens per decode step after the first (models speculative decoding, which
+    /// the core uses when sampling and for greedy decoding without a repeat penalty).
     pub tokens_per_step: usize,
     pub step_delay: Duration,
     /// Time to create or fork a session (the real engine builds HIP graphs).

@@ -10,3 +10,4 @@ compile_commands.json
 *.bin
 *.swp
 .DS_Store
+.rocprofv3/

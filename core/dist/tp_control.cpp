@@ -221,16 +221,16 @@ uint64_t compute_tp_model_fingerprint(
 
     // Runtime env knobs that alter the count or shape of RDMA collectives / MTP loop iterations.
     mix_env_flag(h, "SPULE_NO_AUX_STREAM", false);
+    mix_env_flag(h, "SPULE_NO_DMB", false);
+    mix_env_flag(h, "SPULE_DMB_REFERENCE", false);
     mix_env_flag(h, "SPULE_PROFILE", false);
     mix_env_flag(h, "SPULE_NO_Q1S_DRAFT", false);
     mix_env_flag(h, "SPULE_MTP_ADAPTIVE", true);
     mix_env_flag(h, "SPULE_RDMA_FP32", false);
+    mix_env_flag(h, "SPULE_RDMA_STREAM", true);
     mix_env_flag(h, "SPULE_RDMA_HOST_SYNC", false);
     mix_env_str(h, "SPULE_PREFILL_CHUNK");
     mix_env_str(h, "SPULE_KV_GRANULE");
-    mix_env_str(h, "SPULE_MTP_DRAFT_COST");
-    mix_env_str(h, "SPULE_MTP_VERIFY_SLOPE");
-    mix_env_str(h, "SPULE_MTP_VERIFY_BASE");
     mix_env_str(h, "SPULE_MTP_GAMMA");
     return h;
 }

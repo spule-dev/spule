@@ -13,6 +13,7 @@
 #include <cstring>
 #include <vector>
 
+#include "kernels/comm_ops.hpp"
 #include "kernels/common_ops.hpp"
 #include "kernels/gdp.hpp"
 #include "kernels/mqa_indexer.hpp"
@@ -2303,6 +2304,125 @@ bool test_review_regressions() {
     return true;
 }
 
+// The streamed RDMA AllReduce launcher must reject argument sets that could make the kernel touch
+// rail-1 slots it was not given, run with fewer than 4 staging slots or misaligned staging. The
+// doorbell's abort flag is set, so a launch that is (rightly or wrongly) accepted exits at once.
+bool test_rdma_stream_launch_validation() {
+    constexpr uint32_t kSlotBytes = 2048u;
+    constexpr uint32_t kElems = 4096u;
+    void* host_mem = nullptr;
+    const size_t staging_bytes = 4u * 4u * kSlotBytes;  // send0, recv0, send1, recv1 x 4 slots
+    if (hipHostMalloc(&host_mem, staging_bytes + 4096u,
+                      hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) {
+        std::fprintf(stderr, "FAIL rdma stream validation: hipHostMalloc\n");
+        return false;
+    }
+    std::memset(host_mem, 0, staging_bytes + 4096u);
+    uint8_t* staging = static_cast<uint8_t*>(host_mem);
+    auto* doorbell = reinterpret_cast<RdmaDoorbell*>(staging + staging_bytes);
+    auto* ctl = reinterpret_cast<RdmaStreamCtl*>(staging + staging_bytes + 1024u);
+    doorbell->abort_flag = 1u;
+    void* dev_doorbell = nullptr;
+    float* d_buf = nullptr;
+    if (hipHostGetDevicePointer(&dev_doorbell, host_mem, 0) != hipSuccess ||
+        hipMalloc(&d_buf, kElems * sizeof(float)) != hipSuccess) {
+        std::fprintf(stderr, "FAIL rdma stream validation: device pointers\n");
+        (void)hipHostFree(host_mem);
+        return false;
+    }
+    uint8_t* dev_staging = static_cast<uint8_t*>(dev_doorbell);
+    auto base = [&]() {
+        RdmaStreamArgs a{};
+        a.buf_a = d_buf;
+        a.n_a = kElems;
+        a.send0 = dev_staging;
+        a.recv0 = dev_staging + 4u * kSlotBytes;
+        a.slot_bytes0 = kSlotBytes;
+        a.slot_mask = 3u;
+        a.chunk_elems = kSlotBytes / 2u;  // BF16 wire
+        a.rail0_max_elems = kSlotBytes / 2u;
+        a.n_chunks = kElems / a.chunk_elems;
+        a.ctl = reinterpret_cast<RdmaStreamCtl*>(dev_staging + staging_bytes + 1024u);
+        a.doorbell = reinterpret_cast<RdmaDoorbell*>(dev_staging + staging_bytes);
+        return a;
+    };
+    auto with_rail1 = [&](RdmaStreamArgs a) {
+        a.send1 = dev_staging + 8u * kSlotBytes;
+        a.recv1 = dev_staging + 12u * kSlotBytes;
+        a.slot_bytes1 = kSlotBytes;
+        a.stripe_min_elems = 256u;
+        return a;
+    };
+    struct Case {
+        const char* name;
+        RdmaStreamArgs args;
+        bool expect;
+    };
+    std::vector<Case> cases;
+    cases.push_back({"single rail", base(), true});
+    cases.push_back({"two rails, striped", with_rail1(base()), true});
+    {
+        RdmaStreamArgs a = base();
+        a.stripe_min_elems = 256u;  // striping without rail-1 slots
+        cases.push_back({"stripe without rail 1", a, false});
+    }
+    {
+        RdmaStreamArgs a = with_rail1(base());
+        a.slot_bytes1 = 0u;
+        cases.push_back({"rail-1 slots too small", a, false});
+    }
+    {
+        RdmaStreamArgs a = base();
+        a.slot_mask = 1u;
+        cases.push_back({"two slots", a, false});
+    }
+    {
+        RdmaStreamArgs a = base();
+        a.slot_mask = 0xFFFFFFFFu;
+        cases.push_back({"slot mask wraps", a, false});
+    }
+    {
+        RdmaStreamArgs a = base();
+        a.chunk_elems *= 2u;  // overflows rail 0 with no striping configured
+        a.n_chunks = kElems / a.chunk_elems;
+        cases.push_back({"chunk exceeds rail 0", a, false});
+    }
+    {
+        RdmaStreamArgs a = with_rail1(base());
+        a.chunk_elems *= 4u;  // more than both rails hold
+        a.n_chunks = kElems / a.chunk_elems;
+        cases.push_back({"chunk exceeds both rails", a, false});
+    }
+    {
+        RdmaStreamArgs a = base();
+        a.send0 += 1;
+        cases.push_back({"misaligned send slot", a, false});
+    }
+    {
+        RdmaStreamArgs a = base();
+        a.n_chunks += 1u;
+        cases.push_back({"chunk count mismatch", a, false});
+    }
+    bool ok = true;
+    for (const Case& c : cases) {
+        const bool got = launch_rdma_allreduce_stream(c.args, true, nullptr);
+        if (got != c.expect) {
+            std::fprintf(stderr, "FAIL rdma stream validation: %s (accepted=%d)\n", c.name,
+                         got ? 1 : 0);
+            ok = false;
+        }
+    }
+    if (hipDeviceSynchronize() != hipSuccess) {
+        std::fprintf(stderr, "FAIL rdma stream validation: aborted launches did not exit\n");
+        ok = false;
+    }
+    (void)ctl;
+    (void)hipFree(d_buf);
+    (void)hipHostFree(host_mem);
+    if (ok) std::printf("PASS rdma stream launch validation (%zu cases)\n", cases.size());
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -2313,6 +2433,7 @@ int main() {
     if (!test_gdp()) return 1;
     if (!test_mqa_and_indexer()) return 1;
     if (!test_review_regressions()) return 1;
+    if (!test_rdma_stream_launch_validation()) return 1;
     std::printf("ALL NEMOCHONK OPS TESTS PASSED\n");
     return 0;
 }

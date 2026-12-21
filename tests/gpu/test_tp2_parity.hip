@@ -7,11 +7,17 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "dist/local_comm.hpp"
 #include "kernels/common_ops.hpp"
@@ -806,14 +812,182 @@ bool run_real_model_parity(const std::string& model_path, bool wire_bf16, uint32
     return true;
 }
 
+void print_device_memory(const char* when) {
+    size_t free_b = 0, total_b = 0;
+    if (hipMemGetInfo(&free_b, &total_b) == hipSuccess) {
+        std::printf("device memory %s: %.1f GiB free of %.1f GiB\n", when,
+                    static_cast<double>(free_b) / 1073741824.0,
+                    static_cast<double>(total_b) / 1073741824.0);
+    }
+}
+
+// Drops the page cache of the model's safetensors files (clean pages no longer mapped).
+void evict_model_page_cache(const std::string& model_path) {
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(model_path, ec)) {
+        if (entry.path().extension() != ".safetensors") continue;
+        const int fd = ::open(entry.path().c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        ::close(fd);
+    }
+}
+
+// Dual micro-batch TP=2 prefill (forward_trunk_dmb) must match its sequential reference
+// (SPULE_DMB_REFERENCE=1: the same split, micro-batches one after the other) bit for bit: the
+// last-position hidden state and logits after a two-chunk prefill (a 4096-token chunk that splits,
+// then a remainder that does not), and the greedy N=1 and MTP tokens that follow.
+bool run_dmb_parity(const std::string& model_path, uint32_t n_gen) {
+    constexpr size_t kPromptTokens = 6000u;
+    std::vector<uint32_t> prompt(kPromptTokens);
+    uint32_t seed = 0x5eed1234u;
+    prompt[0] = 1u;
+    for (size_t i = 1; i < prompt.size(); ++i) prompt[i] = 1000u + lcg(seed) % 60000u;
+    SpuleEngineConfig cfg{};
+    cfg.struct_size = sizeof(cfg);
+    cfg.model_path = model_path.c_str();
+    cfg.max_context = 8192;
+    cfg.world_size = 1;
+    cfg.rank = 0;
+    cfg.kv_fp8 = 1;
+    cfg.enable_mtp = 1;
+    cfg.mtp_drafts = 3;
+    // Smallest chunk that still splits (kDmbMinTokens), to keep two in-process engines small.
+    setenv("SPULE_PREFILL_CHUNK", "4096", 1);
+    print_device_memory("before the DMB parity check");
+
+    struct RankOut {
+        std::vector<float> hidden;
+        std::vector<float> logits;
+        std::vector<uint32_t> n1;
+        std::vector<uint32_t> mtp;
+        std::string err;
+        bool ok = false;
+    };
+    auto run_mode = [&](bool reference, RankOut (&out)[2]) {
+        if (reference) {
+            setenv("SPULE_DMB_REFERENCE", "1", 1);
+        } else {
+            unsetenv("SPULE_DMB_REFERENCE");
+        }
+        std::unique_ptr<spule::dist::Comm> comms[2];
+        {
+            auto pair = spule::dist::make_local_two_rank_comms(true);
+            comms[0] = std::move(pair.first);
+            comms[1] = std::move(pair.second);
+        }
+        // Both ranks share one UMA node here (never in production). Loading them at once keeps
+        // the model files' page cache hot while both allocate GPU memory, and near the end the
+        // allocations fail because the kernel cannot reclaim that cache in time. load() issues
+        // no collectives, so the ranks load one after the other and the cache is dropped after
+        // each load.
+        std::mutex load_mu;
+        auto run_rank_body = [&](int r, spule::dist::Comm* comm) {
+            RankOut& o = out[r];
+            spule::models::NemoChonkEngine eng;
+            {
+                std::lock_guard<std::mutex> lock(load_mu);
+                const SpuleStatus st = eng.load(cfg, o.err, comm);
+                evict_model_page_cache(model_path);
+                if (st != SPULE_OK) return;
+            }
+            std::unique_ptr<spule::models::NemoChonkSession> s, sf;
+            if (eng.create_session(s, o.err) != SPULE_OK ||
+                eng.prefill(*s, prompt.data(), prompt.size(), nullptr, nullptr, o.err) != SPULE_OK) {
+                return;
+            }
+            const size_t d = eng.config().hidden_size;
+            const size_t n_logits = eng.config().vocab_size / eng.tp_size();
+            o.hidden.resize(d);
+            o.logits.resize(n_logits);
+            if (hipMemcpy(o.hidden.data(), s->d_last_hidden, d * sizeof(float),
+                          hipMemcpyDeviceToHost) != hipSuccess ||
+                hipMemcpy(o.logits.data(), s->d_last_logits, n_logits * sizeof(float),
+                          hipMemcpyDeviceToHost) != hipSuccess) {
+                o.err = "D2H of hidden/logits failed";
+                return;
+            }
+            if (eng.fork_session(*s, sf, o.err) != SPULE_OK) return;
+            SpuleSamplingParams greedy{};
+            greedy.temperature = 0.0f;
+            greedy.repeat_penalty = 1.0f;
+            while (o.n1.size() < n_gen) {
+                uint32_t tok[1] = {};
+                uint32_t n_out = 0;
+                if (eng.decode_step(*s, greedy, tok, 1, &n_out, nullptr, nullptr, o.err) != SPULE_OK) {
+                    return;
+                }
+                o.n1.push_back(tok[0]);
+            }
+            while (o.mtp.size() < n_gen) {
+                uint32_t toks[8] = {};
+                uint32_t n_out = 0;
+                if (eng.decode_step(*sf, greedy, toks, 4, &n_out, nullptr, nullptr, o.err) != SPULE_OK) {
+                    return;
+                }
+                for (uint32_t i = 0; i < n_out && o.mtp.size() < n_gen; ++i) o.mtp.push_back(toks[i]);
+            }
+            o.ok = true;
+        };
+        // A rank that fails destroys its comm (after its engine), which aborts the shared hub so
+        // the peer's pending collective returns instead of waiting forever.
+        auto run_rank = [&](int r) {
+            run_rank_body(r, comms[r].get());
+            if (!out[r].ok) comms[r].reset();
+        };
+        std::thread t0(run_rank, 0);
+        std::thread t1(run_rank, 1);
+        t0.join();
+        t1.join();
+    };
+
+    RankOut dmb[2], ref[2];
+    run_mode(false, dmb);
+    run_mode(true, ref);
+    unsetenv("SPULE_DMB_REFERENCE");
+    unsetenv("SPULE_PREFILL_CHUNK");
+    for (int r = 0; r < 2; ++r) {
+        if (!dmb[r].ok || !ref[r].ok) {
+            std::fprintf(stderr, "FAIL DMB parity rank %d: dmb [%s] reference [%s]\n", r,
+                         dmb[r].err.c_str(), ref[r].err.c_str());
+            print_device_memory("after the failure");
+            return false;
+        }
+        const bool same_hidden = std::memcmp(dmb[r].hidden.data(), ref[r].hidden.data(),
+                                             dmb[r].hidden.size() * sizeof(float)) == 0;
+        const bool same_logits = std::memcmp(dmb[r].logits.data(), ref[r].logits.data(),
+                                             dmb[r].logits.size() * sizeof(float)) == 0;
+        if (!same_hidden || !same_logits || dmb[r].n1 != ref[r].n1 || dmb[r].mtp != ref[r].mtp) {
+            std::fprintf(stderr,
+                         "FAIL DMB parity rank %d: hidden %s, logits %s, N=1 %s, MTP %s\n", r,
+                         same_hidden ? "same" : "DIFF", same_logits ? "same" : "DIFF",
+                         dmb[r].n1 == ref[r].n1 ? "same" : "DIFF",
+                         dmb[r].mtp == ref[r].mtp ? "same" : "DIFF");
+            return false;
+        }
+    }
+    if (dmb[0].n1 != dmb[1].n1 || dmb[0].mtp != dmb[1].mtp) {
+        std::fprintf(stderr, "FAIL DMB parity: ranks decoded different tokens\n");
+        return false;
+    }
+    std::printf("PASS DMB prefill == sequential reference (%zu-token prompt: hidden, logits, "
+                "%u N=1 + %u MTP tokens bit-exact on both ranks)\n",
+                kPromptTokens, n_gen, n_gen);
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::string model_path;
     bool wire_bf16 = false;
+    bool dmb_only = false;
     uint32_t n_gen = 64;
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
+        if (std::strcmp(argv[i], "--dmb-only") == 0) {
+            dmb_only = true;
+        } else if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
             model_path = argv[++i];
         } else if (std::strcmp(argv[i], "--bf16") == 0) {
             wire_bf16 = true;
@@ -825,6 +999,15 @@ int main(int argc, char** argv) {
     if (hipSetDevice(0) != hipSuccess) {
         std::fprintf(stderr, "hipSetDevice(0) failed\n");
         return 1;
+    }
+    if (dmb_only) {
+        if (model_path.empty()) {
+            std::fprintf(stderr, "--dmb-only needs --model\n");
+            return 1;
+        }
+        const bool dmb_ok = run_dmb_parity(model_path, 32u);
+        std::printf("spule_test_tp2_parity: %s\n", dmb_ok ? "PASS" : "FAIL");
+        return dmb_ok ? 0 : 1;
     }
     hipStream_t stream = nullptr;
     if (hipStreamCreate(&stream) != hipSuccess) {
@@ -851,6 +1034,10 @@ int main(int argc, char** argv) {
     (void)hipStreamDestroy(stream);
 
     if (ok && !model_path.empty()) {
+        ok = run_dmb_parity(model_path, 32u);
+    }
+    if (ok && !model_path.empty()) {
+        print_device_memory("before the TP=1/TP=2 parity check");
         ok = run_real_model_parity(model_path, wire_bf16, n_gen);
     }
 

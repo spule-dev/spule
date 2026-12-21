@@ -320,6 +320,60 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 2c. Multi-chunk AllReduces separated only by barriers (one of them back to back), on two
+    // streams and without stream syncs: a barrier's exchange must not let the peer overwrite a
+    // receive slot whose (streamed) unpack is still running.
+    {
+        hipStream_t stream2 = nullptr;
+        if (hipStreamCreate(&stream2) != hipSuccess) return fail("hipStreamCreate stream2 (barrier)");
+        const size_t n1 = 200u * 3072u;  // 1.2 MiB BF16: 3 host chunks
+        const size_t n2 = 150u * 3072u;  // 0.9 MiB BF16: 2 host chunks
+        const size_t n3 = 180u * 3072u;  // 1.05 MiB BF16: 3 host chunks
+        const size_t ns[3] = {n1, n2, n3};
+        float* ds[3] = {d_a, d_a + n1, d_a + n1 + n2};
+        std::vector<float> hs[3];
+        for (int k = 0; k < 3; ++k) {
+            hs[k].resize(ns[k]);
+            for (size_t i = 0; i < ns[k]; ++i) hs[k][i] = gen_val(comm->rank(), 401 + k, i);
+            if (hipMemcpy(ds[k], hs[k].data(), ns[k] * sizeof(float), hipMemcpyHostToDevice) !=
+                hipSuccess) {
+                (void)hipStreamDestroy(stream2);
+                return fail("barrier-interleave H2D");
+            }
+        }
+        if (comm->all_reduce_f32_pair(ds[0], n1, nullptr, 0, true, stream) != SPULE_OK ||
+            comm->barrier() != SPULE_OK ||
+            comm->all_reduce_f32_pair(ds[1], n2, nullptr, 0, true, stream) != SPULE_OK ||
+            comm->barrier() != SPULE_OK || comm->barrier() != SPULE_OK ||
+            comm->all_reduce_f32_pair(ds[2], n3, nullptr, 0, true, stream2) != SPULE_OK ||
+            comm->barrier() != SPULE_OK) {
+            (void)hipStreamDestroy(stream2);
+            return fail("barrier-interleaved all_reduce");
+        }
+        if (hipStreamSynchronize(stream) != hipSuccess ||
+            hipStreamSynchronize(stream2) != hipSuccess ||
+            comm->check_device_error() != SPULE_OK) {
+            (void)hipStreamDestroy(stream2);
+            return fail("barrier-interleaved sync");
+        }
+        (void)hipStreamDestroy(stream2);
+        const uint32_t peer = 1u - comm->rank();
+        for (int k = 0; k < 3; ++k) {
+            std::vector<float> g(ns[k]);
+            if (hipMemcpy(g.data(), ds[k], ns[k] * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
+                return fail("barrier-interleave D2H");
+            }
+            for (size_t i = 0; i < ns[k]; ++i) {
+                const float y = gen_val(peer, 401 + k, i);
+                const float exp_v = hs[k][i] + host_bf16_to_f32(host_f32_to_bf16_rne(y));
+                if (g[i] != exp_v) return fail("barrier-interleaved mismatch");
+            }
+        }
+        if (comm->rank() == 0u) {
+            std::printf("PASS multi-chunk AllReduce + barrier interleaving on 2 streams (bit-exact)\n");
+        }
+    }
+
     // 3. Verify HIP-Graph capture + multi-replay (8 back-to-back AllReduces in ONE hipGraphExec_t).
     if (comm->supports_graph_capture()) {
         const size_t na = 4u * 3072u;

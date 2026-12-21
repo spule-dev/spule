@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -68,6 +69,11 @@ constexpr size_t kSendRingOffset = 0u;
 constexpr size_t kRecvRingOffset = kSendRingOffset + kRingSlots * kSlotBytes;
 constexpr size_t kDoorbellOffset = kRecvRingOffset + kRingSlots * kSlotBytes;
 constexpr size_t kHostBaseOffset = kDoorbellOffset + 4096u;  // 1028 KiB (4 KiB page-aligned)
+// Streamed AllReduce flags share the doorbell page.
+constexpr size_t kStreamCtlOffset = kDoorbellOffset + 1024u;
+static_assert(sizeof(spule::kernels::RdmaDoorbell) <= 1024u, "doorbell must fit below the stream flags");
+static_assert(1024u + sizeof(spule::kernels::RdmaStreamCtl) <= 4096u,
+              "stream flags must fit in the doorbell page");
 // Single-rail host region: [kHostBaseOffset, kHostBaseOffset + 4 MiB) -> 2 MiB send + 2 MiB recv
 constexpr size_t kSingleHostSendOffset = kHostBaseOffset;
 constexpr size_t kSingleHostRecvOffset = kSingleHostSendOffset + kHostSlots * kSingleRailChunkBytes;
@@ -503,6 +509,7 @@ public:
         }
         wire_bf16_ = cfg.wire_bf16 && !env_flag_enabled("SPULE_RDMA_FP32", false);
         use_doorbell_ = !cfg.force_host_sync && !env_flag_enabled("SPULE_RDMA_HOST_SYNC", false);
+        use_stream_ = env_flag_enabled("SPULE_RDMA_STREAM", true);
 
         std::string dev_override = cfg.device_override;
         if (dev_override.empty()) {
@@ -588,6 +595,15 @@ public:
             static_cast<uint8_t*>(uma_host_) + kDoorbellOffset);
         doorbell_dev_ = reinterpret_cast<kernels::RdmaDoorbell*>(
             static_cast<uint8_t*>(uma_dev_) + kDoorbellOffset);
+        stream_ctl_host_ = new (static_cast<uint8_t*>(uma_host_) + kStreamCtlOffset)
+            kernels::RdmaStreamCtl{};
+        stream_ctl_dev_ = reinterpret_cast<kernels::RdmaStreamCtl*>(
+            static_cast<uint8_t*>(uma_dev_) + kStreamCtlOffset);
+        if (hipEventCreateWithFlags(&ev_stream_order_, hipEventDisableTiming) != hipSuccess) {
+            err = "hipEventCreateWithFlags failed for RDMA stream ordering";
+            shutdown();
+            return SPULE_ERR_HIP;
+        }
 
         for (uint32_t s = 0u; s < kHostSlots; ++s) {
             if (hipEventCreateWithFlags(&ev_pack_[s], hipEventDisableTiming) != hipSuccess ||
@@ -881,6 +897,10 @@ public:
             const size_t cur = std::min(chunk_elems, n_elems - done);
             const size_t bytes = cur * sizeof(uint16_t);
             const uint32_t slot = next_host_slot();
+            if (const SpuleStatus dst = drain_stream(); dst != SPULE_OK) {
+                abort_doorbell();
+                return dst;
+            }
             if (!drain_host_slot(slot)) {
                 abort_doorbell();
                 return SPULE_ERR_HIP;
@@ -988,6 +1008,13 @@ public:
         if (capturing) {
             return SPULE_ERR_INVALID_ARG;
         }
+        if (use_stream_ && total <= 0xFFFFFFFFu) {
+            return all_reduce_stream(buf_a, n_a, buf_b, n_b, use_bf16_wire, hip_s);
+        }
+        if (const SpuleStatus dst = drain_stream(); dst != SPULE_OK) {
+            abort_doorbell();
+            return dst;
+        }
 
         // 4-slot, depth-2 in-flight pipelined, optionally 2-rail striped large-buffer AllReduce.
         // Invariant: before posting exchange seq (slot = seq & 3), we drain (slot + 2) & 3 so
@@ -1092,6 +1119,9 @@ public:
         const size_t n_chunks = (total + max_chunk_elems - 1u) / max_chunk_elems;
         size_t call_bytes = 0u;
         const uint64_t t_call0 = now_ns();
+        uint64_t first_ns = 0u;
+        uint64_t gpu_ns = 0u;
+        uint64_t net_ns = 0u;
 
         // Prime first up to 2 chunks' GPU packs (slots are guaranteed free by prior drain).
         for (size_t pi = 0u; pi < std::min<size_t>(kMaxInFlight, n_chunks); ++pi) {
@@ -1109,10 +1139,13 @@ public:
             const size_t chunk = std::min(max_chunk_elems, total - off);
             const uint32_t slot = static_cast<uint32_t>((base_seq + ci + 1ull) & kHostMask);
 
+            const uint64_t t_sync0 = now_ns();
             if (hipEventSynchronize(ev_pack_[slot]) != hipSuccess) {
                 abort_doorbell();
                 return SPULE_ERR_HIP;
             }
+            const uint64_t t_sync1 = now_ns();
+            (ci == 0u ? first_ns : gpu_ns) += t_sync1 - t_sync0;
 
             size_t n0 = 0u, n1 = 0u;
             split_rails(chunk, n0, n1);
@@ -1120,15 +1153,19 @@ public:
             const size_t bytes1 = n1 * elem_bytes;
             uint64_t seq0 = 0u, seq1 = 0u;
             bool use_r1 = false;
+            // The post drains older slots' GPU unpacks first.
             const SpuleStatus pst = post_host_qp_striped(slot, bytes0, bytes1, seq0, seq1, use_r1);
             if (pst != SPULE_OK) return pst;
+            gpu_ns += now_ns() - t_sync1;
             call_bytes += bytes0 + bytes1;
             ring[q_tail++ & (kMaxInFlight - 1u)] = {slot, seq0, seq1, use_r1, off, chunk};
 
             if (q_tail - q_head == kMaxInFlight) {
                 const InFlight cur = ring[q_head++ & (kMaxInFlight - 1u)];
+                const uint64_t t_net0 = now_ns();
                 const SpuleStatus wst = wait_host_qp_striped(cur.seq0, cur.seq1, cur.use_r1);
                 if (wst != SPULE_OK) return wst;
+                net_ns += now_ns() - t_net0;
                 if (!enqueue_unpack(cur.off, cur.chunk, cur.slot)) {
                     abort_doorbell();
                     return SPULE_ERR_HIP;
@@ -1148,8 +1185,10 @@ public:
         }
         while (q_head < q_tail) {
             const InFlight cur = ring[q_head++ & (kMaxInFlight - 1u)];
+            const uint64_t t_net0 = now_ns();
             const SpuleStatus wst = wait_host_qp_striped(cur.seq0, cur.seq1, cur.use_r1);
             if (wst != SPULE_OK) return wst;
+            net_ns += now_ns() - t_net0;
             if (!enqueue_unpack(cur.off, cur.chunk, cur.slot)) {
                 abort_doorbell();
                 return SPULE_ERR_HIP;
@@ -1159,6 +1198,9 @@ public:
         stat_ar_calls_.fetch_add(1u, std::memory_order_relaxed);
         stat_ar_bytes_.fetch_add(call_bytes, std::memory_order_relaxed);
         stat_ar_wait_ns_.fetch_add(t_call1 - t_call0, std::memory_order_relaxed);
+        stat_ar_first_ns_.fetch_add(first_ns, std::memory_order_relaxed);
+        stat_ar_gpu_ns_.fetch_add(gpu_ns, std::memory_order_relaxed);
+        stat_ar_net_ns_.fetch_add(net_ns, std::memory_order_relaxed);
         return SPULE_OK;
     }
 
@@ -1207,6 +1249,10 @@ public:
         while (off < bytes_per_rank) {
             const size_t chunk = std::min(max_chunk, bytes_per_rank - off);
             const uint32_t slot = next_host_slot();
+            if (const SpuleStatus dst = drain_stream(); dst != SPULE_OK) {
+                abort_doorbell();
+                return dst;
+            }
             if (!drain_host_slot(slot)) {
                 abort_doorbell();
                 return SPULE_ERR_HIP;
@@ -1235,6 +1281,10 @@ public:
         while (off < bytes) {
             const size_t chunk = std::min(max_chunk, bytes - off);
             const uint32_t slot = next_host_slot();
+            if (const SpuleStatus dst = drain_stream(); dst != SPULE_OK) {
+                abort_doorbell();
+                return dst;
+            }
             if (!drain_host_slot(slot)) {
                 abort_doorbell();
                 return SPULE_ERR_HIP;
@@ -1258,6 +1308,11 @@ public:
 
     SpuleStatus barrier() override {
         if (failed_.load(std::memory_order_acquire)) return SPULE_ERR_RDMA;
+        // Its exchange advances the ring like any other: streamed unpacks must be finished first.
+        if (const SpuleStatus dst = drain_stream(); dst != SPULE_OK) {
+            abort_doorbell();
+            return dst;
+        }
         return exchange_host_qp_striped(next_host_slot(), 0u, 0u);
     }
 
@@ -1274,6 +1329,9 @@ public:
         stat_ar_calls_.store(0u, std::memory_order_relaxed);
         stat_ar_bytes_.store(0u, std::memory_order_relaxed);
         stat_ar_wait_ns_.store(0u, std::memory_order_relaxed);
+        stat_ar_first_ns_.store(0u, std::memory_order_relaxed);
+        stat_ar_gpu_ns_.store(0u, std::memory_order_relaxed);
+        stat_ar_net_ns_.store(0u, std::memory_order_relaxed);
         stat_hc_calls_.store(0u, std::memory_order_relaxed);
         stat_hc_ns_.store(0u, std::memory_order_relaxed);
     }
@@ -1284,6 +1342,12 @@ public:
         s.all_reduce_bytes = stat_ar_bytes_.load(std::memory_order_relaxed);
         s.all_reduce_wait_ms =
             static_cast<double>(stat_ar_wait_ns_.load(std::memory_order_relaxed)) / 1e6;
+        s.all_reduce_first_ms =
+            static_cast<double>(stat_ar_first_ns_.load(std::memory_order_relaxed)) / 1e6;
+        s.all_reduce_gpu_ms =
+            static_cast<double>(stat_ar_gpu_ns_.load(std::memory_order_relaxed)) / 1e6;
+        s.all_reduce_net_ms =
+            static_cast<double>(stat_ar_net_ns_.load(std::memory_order_relaxed)) / 1e6;
         s.host_collective_calls = stat_hc_calls_.load(std::memory_order_relaxed);
         s.host_collective_ms =
             static_cast<double>(stat_hc_ns_.load(std::memory_order_relaxed)) / 1e6;
@@ -1328,6 +1392,186 @@ private:
         return static_cast<const uint8_t*>(uma_dev_) + rail_recv_offset(rail, slot);
     }
 
+    // Wait until every block of the streamed AllReduce kernels has packed chunk pack_need and
+    // unpacked chunk unpack_need (exchange sequence numbers; 0 = no requirement). SPULE_ERR_HIP if
+    // the stream that runs the kernel reports an error, SPULE_ERR_RDMA on failure or timeout.
+    SpuleStatus wait_stream_lanes(uint64_t pack_need, uint64_t unpack_need) noexcept {
+        if (stream_ctl_host_ == nullptr) return SPULE_ERR_RDMA;
+        auto ready = [&]() noexcept {
+            for (uint32_t b = 0u; b < kernels::kRdmaStreamBlocks; ++b) {
+                const kernels::RdmaStreamLane& l = stream_ctl_host_->lane[b];
+                if (__atomic_load_n(&l.pack_seq, __ATOMIC_ACQUIRE) < pack_need ||
+                    __atomic_load_n(&l.unpack_seq, __ATOMIC_ACQUIRE) < unpack_need) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (ready()) return SPULE_OK;
+        const uint64_t t0 = now_ns();
+        const uint64_t deadline = t0 + static_cast<uint64_t>(timeout_ms_) * 1000000ull;
+        uint64_t next_query = t0 + 1000000ull;
+        while (!ready()) {
+            if (failed_.load(std::memory_order_acquire)) return SPULE_ERR_RDMA;
+            const uint64_t t = now_ns();
+            if (t >= next_query && ev_stream_order_ != nullptr) {
+                next_query = t + 1000000ull;
+                const hipError_t qe = hipEventQuery(ev_stream_order_);
+                if (qe != hipSuccess && qe != hipErrorNotReady) {
+                    std::fprintf(stderr, "spule rdma[rank=%u]: streamed AllReduce stream error: %s\n",
+                                 rank_, hipGetErrorString(qe));
+                    return SPULE_ERR_HIP;
+                }
+            }
+            if (t >= deadline) {
+                std::fprintf(stderr,
+                             "spule rdma[rank=%u]: streamed AllReduce GPU timeout (pack %llu, unpack %llu)\n",
+                             rank_, static_cast<unsigned long long>(pack_need),
+                             static_cast<unsigned long long>(unpack_need));
+                return SPULE_ERR_RDMA;
+            }
+            __builtin_ia32_pause();
+        }
+        return SPULE_OK;
+    }
+
+    // Before a host-path exchange reuses the staging: wait for the last streamed kernel's unpacks.
+    SpuleStatus drain_stream() noexcept {
+        if (stream_last_seq_ == 0u) return SPULE_OK;
+        const SpuleStatus st = wait_stream_lanes(0u, stream_last_seq_);
+        if (st != SPULE_OK) return st;
+        stream_last_seq_ = 0u;
+        return SPULE_OK;
+    }
+
+    // Large AllReduce with one GPU kernel (launch_rdma_allreduce_stream) doing every chunk's pack and
+    // unpack; this thread posts each chunk once all blocks packed it and reports completions back.
+    // Same exchanges, slots and depth-2 rule as the chunked path in all_reduce_f32_pair.
+    SpuleStatus all_reduce_stream(float* buf_a, size_t n_a, float* buf_b, size_t n_b,
+                                  bool use_bf16_wire, hipStream_t hip_s) {
+        const size_t elem_bytes = use_bf16_wire ? sizeof(uint16_t) : sizeof(float);
+        const size_t total = n_a + n_b;
+        const size_t max_chunk_bytes =
+            (num_rails_ == 2u) ? (2u * kDualRailChunkBytes) : kSingleRailChunkBytes;
+        kernels::RdmaStreamArgs args{};
+        args.buf_a = buf_a;
+        args.buf_b = buf_b;
+        args.n_a = static_cast<uint32_t>(n_a);
+        args.n_b = static_cast<uint32_t>(n_b);
+        args.send0 = static_cast<uint8_t*>(rail_send_dev_ptr(0u, 0u));
+        args.recv0 = static_cast<const uint8_t*>(rail_recv_dev_ptr(0u, 0u));
+        args.slot_bytes0 = static_cast<uint32_t>(rail0_chunk_bytes());
+        if (num_rails_ == 2u) {
+            args.send1 = static_cast<uint8_t*>(rail_send_dev_ptr(1u, 0u));
+            args.recv1 = static_cast<const uint8_t*>(rail_recv_dev_ptr(1u, 0u));
+            args.slot_bytes1 = static_cast<uint32_t>(kDualRailChunkBytes);
+            args.stripe_min_elems = static_cast<uint32_t>(kDualRailMinBytes / elem_bytes);
+        }
+        args.slot_mask = kHostMask;
+        args.chunk_elems = static_cast<uint32_t>(max_chunk_bytes / elem_bytes);
+        args.rail0_max_elems = static_cast<uint32_t>(rail0_chunk_bytes() / elem_bytes);
+        args.n_chunks = static_cast<uint32_t>((total + args.chunk_elems - 1u) / args.chunk_elems);
+        args.base_seq = host_seq_[0];
+        args.ctl = stream_ctl_dev_;
+        args.doorbell = doorbell_dev_;
+
+        // Keep the lanes monotonic: never run two streamed kernels at once.
+        if (last_stream_hip_ != nullptr && last_stream_hip_ != hip_s &&
+            hipStreamWaitEvent(hip_s, ev_stream_order_, 0) != hipSuccess) {
+            abort_doorbell();
+            return SPULE_ERR_HIP;
+        }
+        if (!kernels::launch_rdma_allreduce_stream(args, use_bf16_wire, hip_s) ||
+            hipEventRecord(ev_stream_order_, hip_s) != hipSuccess) {
+            abort_doorbell();
+            return SPULE_ERR_HIP;
+        }
+        last_stream_hip_ = hip_s;
+        const uint64_t base_seq = args.base_seq;
+        const uint64_t prev_last = stream_last_seq_;
+        stream_last_seq_ = base_seq + args.n_chunks;
+
+        struct InFlight {
+            uint64_t seq0;
+            uint64_t seq1;
+            bool use_r1;
+        };
+        constexpr size_t kMaxInFlight = 2u;
+        InFlight ring[kMaxInFlight]{};
+        size_t q_head = 0u;
+        size_t q_tail = 0u;
+        size_t call_bytes = 0u;
+        uint64_t first_ns = 0u;
+        uint64_t gpu_ns = 0u;
+        uint64_t net_ns = 0u;
+        const uint64_t t_call0 = now_ns();
+        auto complete_oldest = [&]() -> SpuleStatus {
+            const InFlight cur = ring[q_head++ & (kMaxInFlight - 1u)];
+            const uint64_t t_net0 = now_ns();
+            const SpuleStatus wst = wait_host_qp_striped(cur.seq0, cur.seq1, cur.use_r1);
+            if (wst != SPULE_OK) return wst;
+            net_ns += now_ns() - t_net0;
+            __atomic_store_n(&stream_ctl_host_->recv_seq, cur.seq0, __ATOMIC_RELEASE);
+            return SPULE_OK;
+        };
+        for (uint32_t ci = 0u; ci < args.n_chunks; ++ci) {
+            const uint64_t seq = base_seq + ci + 1u;
+            const uint32_t slot = static_cast<uint32_t>(seq & kHostMask);
+            // The peer may write seq + 2 into the slot of seq - 2 once we post seq: the newest
+            // streamed chunk at or before seq - 2 must be unpacked (host-path chunks are consumed
+            // synchronously).
+            uint64_t unpack_need = 0u;
+            if (seq >= 3u) {
+                unpack_need = seq - 2u;
+                if (unpack_need <= base_seq && unpack_need > prev_last) unpack_need = prev_last;
+            }
+            const uint64_t t_sync0 = now_ns();
+            if (const SpuleStatus wst = wait_stream_lanes(seq, unpack_need); wst != SPULE_OK) {
+                abort_doorbell();
+                return wst;
+            }
+            const uint64_t t_post0 = now_ns();
+            (ci == 0u ? first_ns : gpu_ns) += t_post0 - t_sync0;
+
+            const uint32_t off = ci * args.chunk_elems;
+            const uint32_t len = std::min<uint32_t>(args.chunk_elems,
+                                                    static_cast<uint32_t>(total) - off);
+            uint32_t n0 = 0u, n1 = 0u;
+            kernels::rdma_stream_split(len, args.rail0_max_elems, args.stripe_min_elems, n0, n1);
+            uint64_t seq0 = 0u, seq1 = 0u;
+            bool use_r1 = false;
+            const SpuleStatus pst = post_host_qp_striped(slot, n0 * elem_bytes, n1 * elem_bytes,
+                                                         seq0, seq1, use_r1);
+            if (pst != SPULE_OK) return pst;
+            gpu_ns += now_ns() - t_post0;  // as on the chunked path, posting counts as GPU-side time
+            if (seq0 != seq) {
+                std::fprintf(stderr, "spule rdma[rank=%u]: streamed AllReduce seq %llu != %llu\n",
+                             rank_, static_cast<unsigned long long>(seq0),
+                             static_cast<unsigned long long>(seq));
+                abort_doorbell();
+                return SPULE_ERR_RDMA;
+            }
+            call_bytes += static_cast<size_t>(len) * elem_bytes;
+            ring[q_tail++ & (kMaxInFlight - 1u)] = {seq0, seq1, use_r1};
+            if (q_tail - q_head == kMaxInFlight) {
+                const SpuleStatus wst = complete_oldest();
+                if (wst != SPULE_OK) return wst;
+            }
+        }
+        while (q_head < q_tail) {
+            const SpuleStatus wst = complete_oldest();
+            if (wst != SPULE_OK) return wst;
+        }
+        const uint64_t t_call1 = now_ns();
+        stat_ar_calls_.fetch_add(1u, std::memory_order_relaxed);
+        stat_ar_bytes_.fetch_add(call_bytes, std::memory_order_relaxed);
+        stat_ar_wait_ns_.fetch_add(t_call1 - t_call0, std::memory_order_relaxed);
+        stat_ar_first_ns_.fetch_add(first_ns, std::memory_order_relaxed);
+        stat_ar_gpu_ns_.fetch_add(gpu_ns, std::memory_order_relaxed);
+        stat_ar_net_ns_.fetch_add(net_ns, std::memory_order_relaxed);
+        return SPULE_OK;
+    }
+
     bool drain_host_slot(uint32_t slot) noexcept {
         if (!unpack_pending_[slot]) return true;
         if (hipEventSynchronize(ev_unpack_[slot]) != hipSuccess) return false;
@@ -1336,8 +1580,10 @@ private:
     }
 
     // Non-blocking post of one symmetric RDMA_WRITE_WITH_IMM exchange on rail 0 (and rail 1 when
-    // bytes1 > 0 and num_rails_ == 2). Drains both (slot + 1) & 3 and (slot + 2) & 3 before posting
-    // so peer with up to 2 in-flight ops can never overwrite an in-flight GPU unpack on recv.
+    // bytes1 > 0 and num_rails_ == 2). Drains the chunked path's pending unpacks of both
+    // (slot + 1) & 3 and (slot + 2) & 3 before posting so peer with up to 2 in-flight ops can never
+    // overwrite an in-flight GPU unpack on recv. Streamed unpacks are not tracked here: every
+    // caller first runs drain_stream() or, in all_reduce_stream, waits for them itself.
     SpuleStatus post_host_qp_striped(
         uint32_t slot,
         size_t bytes0,
@@ -1669,6 +1915,12 @@ private:
             ev_doorbell_order_ = nullptr;
         }
         last_doorbell_stream_ = nullptr;
+        if (ev_stream_order_) {
+            (void)hipEventDestroy(ev_stream_order_);
+            ev_stream_order_ = nullptr;
+        }
+        last_stream_hip_ = nullptr;
+        stream_last_seq_ = 0u;
         for (uint32_t s = 0u; s < kHostSlots; ++s) {
             if (ev_pack_[s]) {
                 (void)hipEventDestroy(ev_pack_[s]);
@@ -1720,6 +1972,8 @@ private:
             uma_dev_ = nullptr;
             doorbell_host_ = nullptr;
             doorbell_dev_ = nullptr;
+            stream_ctl_host_ = nullptr;
+            stream_ctl_dev_ = nullptr;
         }
         if (tcp_fd_ >= 0) {
             ::close(tcp_fd_);
@@ -1750,6 +2004,12 @@ private:
     void* uma_dev_ = nullptr;
     kernels::RdmaDoorbell* doorbell_host_ = nullptr;
     kernels::RdmaDoorbell* doorbell_dev_ = nullptr;
+    bool use_stream_ = true;  // SPULE_RDMA_STREAM (default on): large AllReduces via all_reduce_stream
+    kernels::RdmaStreamCtl* stream_ctl_host_ = nullptr;
+    kernels::RdmaStreamCtl* stream_ctl_dev_ = nullptr;
+    hipEvent_t ev_stream_order_ = nullptr;
+    hipStream_t last_stream_hip_ = nullptr;
+    uint64_t stream_last_seq_ = 0;  // last chunk a streamed kernel unpacks (0: all drained)
     hipEvent_t ev_doorbell_order_ = nullptr;
     hipStream_t last_doorbell_stream_ = nullptr;
     hipEvent_t ev_pack_[kHostSlots] = {};
@@ -1766,6 +2026,9 @@ private:
     std::atomic<uint64_t> stat_ar_calls_{0};
     std::atomic<uint64_t> stat_ar_bytes_{0};
     std::atomic<uint64_t> stat_ar_wait_ns_{0};
+    std::atomic<uint64_t> stat_ar_first_ns_{0};
+    std::atomic<uint64_t> stat_ar_gpu_ns_{0};
+    std::atomic<uint64_t> stat_ar_net_ns_{0};
     std::atomic<uint64_t> stat_hc_calls_{0};
     std::atomic<uint64_t> stat_hc_ns_{0};
 };

@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <hip/hip_runtime.h>
@@ -162,7 +163,9 @@ struct NemoChonkSession {
 
 class NemoChonkEngine {
 public:
-    static constexpr int kMaxPrefillChunk = 8192;
+    // Default prefill chunk; SPULE_PREFILL_CHUNK may raise it up to kMaxPrefillChunk.
+    static constexpr int kDefaultPrefillChunk = 8192;
+    static constexpr int kMaxPrefillChunk = 16384;
     static constexpr int kMaxRadixRows = 128;
     static constexpr int kMaxVerifyTokens = 8;
 
@@ -462,6 +465,114 @@ private:
                              size_t n_img_spans = 0,
                              size_t chunk_off = 0);
 
+    // Pieces of the prefill trunk shared by forward_trunk_chunk and forward_trunk_dmb.
+    bool trunk_prologue(const uint32_t* host_tokens,
+                        int n_tokens,
+                        bool use_bf16_streams,
+                        const EncodedImageSpan* img_spans,
+                        size_t n_img_spans,
+                        size_t chunk_off,
+                        std::string& err);
+    bool hc_write_and_prep_next(const float* mix,
+                                const float* write_w,
+                                size_t next_il,
+                                int n_tokens,
+                                bool use_bf16_streams,
+                                std::string& err);
+    bool run_gdp_mixer_chunk(const TrunkLayer& L,
+                             size_t il,
+                             NemoChonkSession& session,
+                             int n_tokens,
+                             bool record_gdp_steps,
+                             std::string& err);
+
+    // Dual micro-batch TP prefill: a chunk is split into two micro-batches that run one
+    // AllReduce apart on two streams, so each one's AllReduce overlaps the other's compute.
+    // The second micro-batch has its own copy of the per-chunk buffers (dmb_b_), which is
+    // swapped into the engine members while its work is enqueued.
+    struct ChunkBufs {
+        hipStream_t stream = nullptr;
+        uint32_t* d_tokens = nullptr;
+        float* d_streams = nullptr;
+        float* d_cur = nullptr;
+        float* d_upd = nullptr;
+        float* d_shortcut = nullptr;
+        float* d_tmp_d = nullptr;
+        float* d_q = nullptr;
+        float* d_k = nullptr;
+        float* d_v = nullptr;
+        float* d_gate = nullptr;
+        float* d_alpha = nullptr;
+        float* d_beta = nullptr;
+        float* d_gdp_mixed = nullptr;
+        float* d_gdp_out = nullptr;
+        kernels::GdpChunkScratch gdp_chunk_scratch{};
+        float* d_mqa_q = nullptr;
+        float* d_mqa_k = nullptr;
+        float* d_mqa_v = nullptr;
+        float* d_mqa_out = nullptr;
+        float* d_idx_q = nullptr;
+        float* d_idx_k = nullptr;
+        float* d_idx_w = nullptr;
+        int32_t* d_topk_idx = nullptr;
+        float* d_idx_scores = nullptr;
+        size_t idx_scores_cap_floats = 0;
+        kernels::MqaSplitScratch mqa_split_scratch{};
+        kernels::RadixScratch* d_radix_scratch = nullptr;
+        float* d_ffn_mid = nullptr;
+        float* d_router_logits = nullptr;
+        int32_t* d_moe_ids = nullptr;
+        float* d_moe_w = nullptr;
+        float* d_latent_in = nullptr;
+        float* d_latent_out = nullptr;
+        float* d_latent_shard = nullptr;
+        void* d_moe_ws = nullptr;
+        size_t moe_ws_bytes = 0;
+        void* d_strix_ws = nullptr;
+        size_t strix_ws_bytes = 0;
+    };
+    enum class DmbPhase : uint8_t { Mixer, Ffn, PostFfn };
+    struct DmbMicro {
+        bool is_b = false;
+        int row0 = 0;
+        int n = 0;
+        int pos0 = 0;
+        size_t il = 0;
+        DmbPhase phase = DmbPhase::Mixer;
+        uint32_t steps = 0;  // dmb_advance calls so far
+        bool done = false;
+        float* d_hidden_out = nullptr;
+        float* ar_a = nullptr;
+        size_t ar_na = 0;
+        float* ar_b = nullptr;
+        size_t ar_nb = 0;
+        const char* ar_tag = "";
+    };
+    // Smallest chunk split into micro-batches: below ~4k tokens the second pass over the expert
+    // weights costs more than the hidden AllReduce saves (measured on M1+M2).
+    static constexpr int kDmbMinTokens = 4096;
+    // GDP prefill sub-tile (tokens per gdp_chunk pass); micro-batch splits stay aligned to it.
+    static constexpr int kGdpSubTileTp1 = 128;
+    static constexpr int kGdpSubTileTp = 256;
+    int gdp_tile_tokens() const noexcept { return tp_size_ > 1u ? kGdpSubTileTp : kGdpSubTileTp1; }
+    bool alloc_chunk_scratch(size_t N, std::string& err);
+    SpuleStatus init_dmb(std::string& err);
+    void swap_chunk_bufs(ChunkBufs& b) noexcept;
+    void dmb_bind(bool second) noexcept;
+    bool dmb_eligible(int n_tokens) const noexcept;
+    int dmb_split(int n_tokens) const noexcept;
+    bool dmb_advance(DmbMicro& m, NemoChonkSession& session, std::string& err);
+    bool forward_trunk_dmb(NemoChonkSession& session,
+                           const uint32_t* host_tokens,
+                           int n_tokens,
+                           bool compute_logits,
+                           float* d_logits_out,
+                           float* d_hidden_out,
+                           std::string& err,
+                           const EncodedImageSpan* img_spans,
+                           size_t n_img_spans,
+                           size_t chunk_off);
+
     bool restore_gdp_step(NemoChonkSession& session, int step_idx, std::string& err);
 
     bool forward_mtp_cache_only(NemoChonkSession& session,
@@ -596,7 +707,7 @@ private:
     uint32_t local_vocab_ = 0;
     uint32_t vocab_offset_ = 0;
     uint32_t max_context_ = 4096;
-    uint32_t prefill_chunk_ = kMaxPrefillChunk;
+    uint32_t prefill_chunk_ = kDefaultPrefillChunk;
     uint32_t n_gdp_ = 0;
     uint32_t n_mqa_ = 0;
     uint32_t n_moe_ = 0;
@@ -648,6 +759,22 @@ private:
     hipEvent_t ev_fork_ = nullptr;
     hipEvent_t ev_q_ready_ = nullptr;
     hipEvent_t ev_join_ = nullptr;
+    // Dual micro-batch TP prefill (see forward_trunk_dmb); dmb_b_.stream is the second stream.
+    ChunkBufs dmb_b_{};
+    bool dmb_b_bound_ = false;
+    bool dmb_enabled_ = false;
+    bool dmb_reference_ = false;
+    bool prefill_trace_ = false;
+    // SPULE_PREFILL_TRACE: GPU time of the dual micro-batch steps (timing events, read per chunk).
+    std::vector<hipEvent_t> trace_ev_;
+    size_t trace_ev_used_ = 0;
+    std::vector<std::pair<size_t, int>> trace_steps_;  // (first event index, micro-batch)
+    double trace_step_ms_[2] = {0.0, 0.0};
+    hipEvent_t trace_take_event();
+    void trace_collect();
+    hipEvent_t ev_dmb_fork_ = nullptr;
+    hipEvent_t ev_dmb_join_ = nullptr;
+    hipEvent_t ev_dmb_step_[2] = {nullptr, nullptr};  // end of each micro-batch's latest step
     strix_context strix_ctx_ = nullptr;
     kernels::Exl3EmbedGpu embed_;
     float* d_final_read_w_ = nullptr;

@@ -16,6 +16,12 @@ struct CommStats {
     uint64_t all_reduce_calls = 0;
     uint64_t all_reduce_bytes = 0;
     double all_reduce_wait_ms = 0.0;
+    // Split of all_reduce_wait_ms on the host paths (chunked and streamed): waiting for the first
+    // chunk's GPU pack (i.e. for the producer kernels), for later chunks' GPU pack/unpack and the
+    // posts, and for RDMA completions.
+    double all_reduce_first_ms = 0.0;
+    double all_reduce_gpu_ms = 0.0;
+    double all_reduce_net_ms = 0.0;
     uint64_t host_collective_calls = 0;
     double host_collective_ms = 0.0;
 };
