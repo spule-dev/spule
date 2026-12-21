@@ -349,10 +349,6 @@ void exl3_forward(const Exl3& w, const float* X, int T, float* Y, Pool* pool) {
         float* r = &xr[static_cast<size_t>(t) * I];
         for (int i = 0; i < I; ++i) r[i] = X[static_cast<size_t>(t) * I + i] * half_at(w.suh, i);
         for (int b = 0; b < I; b += 128) hadamard128(r + b);
-        static const bool f16_in = std::getenv("FLASHREF_F16_IN") != nullptr;  // debug: FP16 rotated input
-        if (f16_in) {
-            for (int i = 0; i < I; ++i) r[i] = host_half(f32_to_f16_bits(r[i]));
-        }
     }
     const int n_tiles = N / 16;
     const int i_tiles = I / 16;
@@ -1148,7 +1144,7 @@ bool Reference::moe_ffn(const std::string& pfx, const Rows& ffn_in, const Rows& 
             pr[static_cast<size_t>(e)] = sigmoid(lg);
             cand[static_cast<size_t>(e)] = {(bias_on_logits ? lg : pr[static_cast<size_t>(e)]) + bias[static_cast<size_t>(e)], e};
         }
-        std::partial_sort(cand.begin(), cand.begin() + topk, cand.end(), [](const auto& l, const auto& r) {
+        std::partial_sort(cand.begin(), cand.begin() + std::min(topk + 1, E), cand.end(), [](const auto& l, const auto& r) {
             return l.first != r.first ? l.first > r.first : l.second < r.second;
         });
         double wsum = 0.0;
@@ -1233,11 +1229,6 @@ bool Reference::moe_ffn(const std::string& pfx, const Rows& ffn_in, const Rows& 
             std::memcpy(&xe[static_cast<size_t>(i) * L], &lat_in[static_cast<size_t>(t) * L], static_cast<size_t>(L) * sizeof(float));
         }
         exl3_forward(w1, xe.data(), n, h.data(), nullptr);
-        if (std::getenv("FLASHREF_PROBE_ROWS") != nullptr) {  // pre-activation range per expert
-            float mx = 0.0f;
-            for (float hv : h) mx = std::max(mx, std::fabs(hv));
-            if (mx > 60000.0f) std::printf("probe %s expert %d: |w1 x| max %.4g\n", f.c_str(), e, mx);
-        }
         for (float& hv : h) hv = clamped_relu_sqr(hv, c);
         exl3_forward(w2, h.data(), n, oe.data(), nullptr);
         for (int i = 0; i < n; ++i) {
@@ -1259,11 +1250,6 @@ bool Reference::moe_ffn(const std::string& pfx, const Rows& ffn_in, const Rows& 
             const float* src = &slot_out[(static_cast<size_t>(t) * topk + s) * L];
             for (int i = 0; i < L; ++i) dst[i] += wv * src[i];
         }
-        if (std::getenv("FLASHREF_LATENT_RMS") != nullptr) {  // debug: latent rms before the norm
-            double ss = 0.0;
-            for (int i = 0; i < L; ++i) ss += static_cast<double>(dst[i]) * dst[i];
-            std::printf("latent %s row %d rms %.3e\n", f.c_str(), t, std::sqrt(ss / L));
-        }
         rmsnorm_row(dst, rnorm.data(), dst, L, eps_);
     }
     Rows routed, shared;
@@ -1273,82 +1259,6 @@ bool Reference::moe_ffn(const std::string& pfx, const Rows& ffn_in, const Rows& 
     }
     out.resize(routed.size());
     for (size_t i = 0; i < out.size(); ++i) out[i] = routed[i] + shared[i];
-    // Debug probe (FLASHREF_PROBE_ROWS=t,t,...): for each listed row, the FFN output with one routed
-    // slot left out at a time ([top_k, D] in probe.<layer>.t<row>), to find a lost expert contribution.
-    if (const char* pr = std::getenv("FLASHREF_PROBE_ROWS"); pr != nullptr && pr[0] != '\0') {
-        std::vector<uint32_t> rows;
-        if (parse_tokens(pr, rows)) {
-            const std::string tag = "probe." + pfx.substr(pfx.rfind('.') + 1);
-            for (uint32_t tr : rows) {
-                const int t = static_cast<int>(tr);
-                if (t >= T_) continue;
-                std::printf("probe %s row %d:", f.c_str(), t);
-                for (int s2 = 0; s2 < topk; ++s2) {
-                    const float* src = &slot_out[(static_cast<size_t>(t) * topk + s2) * L];
-                    double mx = 0.0, nn = 0.0;
-                    for (int i = 0; i < L; ++i) {
-                        mx = std::max(mx, static_cast<double>(std::fabs(src[i])));
-                        nn += static_cast<double>(src[i]) * src[i];
-                    }
-                    std::printf(" [e%d w%.3f max %.3g norm %.3g]", ids[static_cast<size_t>(t) * topk + s2],
-                                wts[static_cast<size_t>(t) * topk + s2], mx, std::sqrt(nn));
-                }
-                std::printf("\n");
-                Rows lv(static_cast<size_t>(topk) * L, 0.0f), up;
-                for (int drop = 0; drop < topk; ++drop) {
-                    float* dst = &lv[static_cast<size_t>(drop) * L];
-                    for (int s2 = 0; s2 < topk; ++s2) {
-                        if (s2 == drop) continue;
-                        const float wv = wts[static_cast<size_t>(t) * topk + s2];
-                        const float* src = &slot_out[(static_cast<size_t>(t) * topk + s2) * L];
-                        for (int i = 0; i < L; ++i) dst[i] += wv * src[i];
-                    }
-                    rmsnorm_row(dst, rnorm.data(), dst, L, eps_);
-                }
-                const int saved_t = T_;
-                T_ = topk;
-                const bool ok = linear(f + ".routed_expert_up_proj", lv, L, up, D_, err);
-                T_ = saved_t;
-                if (!ok) return false;
-                for (int drop = 0; drop < topk; ++drop) {
-                    for (int i = 0; i < D_; ++i) up[static_cast<size_t>(drop) * D_ + i] += shared[static_cast<size_t>(t) * D_ + i];
-                }
-                (void)write_dump(opt_.out_dir, tag + ".t" + std::to_string(t), up.data(), topk, D_, 0, 0);
-                // Swap probe: slot k's expert evaluated on every token's latent input t2 ([top_k * T, D]).
-                Rows sw(static_cast<size_t>(topk) * T_ * L, 0.0f);
-                for (int k = 0; k < topk; ++k) {
-                    const int e = ids[static_cast<size_t>(t) * topk + k];
-                    const std::string ep = f + ".experts." + std::to_string(e);
-                    Exl3 w1, w2;
-                    if (!load_exl3(a_, ep + ".w1", w1, err) || !load_exl3(a_, ep + ".w2", w2, err)) return false;
-                    Rows h(static_cast<size_t>(T_) * Hx), oe(static_cast<size_t>(T_) * L);
-                    exl3_forward(w1, lat_in.data(), T_, h.data(), &pool_);
-                    for (float& hv : h) hv = clamped_relu_sqr(hv, c);
-                    exl3_forward(w2, h.data(), T_, oe.data(), &pool_);
-                    for (int t2 = 0; t2 < T_; ++t2) {
-                        float* dst = &sw[(static_cast<size_t>(k) * T_ + t2) * L];
-                        for (int s2 = 0; s2 < topk; ++s2) {
-                            const float wv = wts[static_cast<size_t>(t) * topk + s2];
-                            const float* src = s2 == k ? &oe[static_cast<size_t>(t2) * L]
-                                                       : &slot_out[(static_cast<size_t>(t) * topk + s2) * L];
-                            for (int i = 0; i < L; ++i) dst[i] += wv * src[i];
-                        }
-                        rmsnorm_row(dst, rnorm.data(), dst, L, eps_);
-                    }
-                }
-                Rows swu;
-                const int saved_t2 = T_;
-                T_ = topk * saved_t2;
-                const bool ok2 = linear(f + ".routed_expert_up_proj", sw, L, swu, D_, err);
-                T_ = saved_t2;
-                if (!ok2) return false;
-                for (size_t q = 0; q < static_cast<size_t>(topk) * T_; ++q) {
-                    for (int i = 0; i < D_; ++i) swu[q * D_ + i] += shared[static_cast<size_t>(t) * D_ + i];
-                }
-                (void)write_dump(opt_.out_dir, tag + ".swap.t" + std::to_string(t), swu.data(), topk * T_, D_, 0, 0);
-            }
-        }
-    }
     return true;
 }
 
@@ -1922,6 +1832,45 @@ int run_compare(const std::string& ref_dir, const std::string& eng_root, double 
             if (top1_bad > 0 || !(kl_mean <= kl_tol)) pass = false;
         }
         std::printf("\n");
+    }
+    // TP ranks run the router on replicated state: their expert picks must be identical.
+    if (eng.rank_dirs.size() > 1u) {
+        size_t checked = 0, bad_rows = 0, rows_total = 0, missing = 0;
+        std::string worst;
+        for (size_t k = 1; k < eng.rank_dirs.size(); ++k) {
+            for (size_t ci = 0; ci < eng.chunks[0].size() && ci < eng.chunks[k].size(); ++ci) {
+                const std::string d0 = eng.chunks[0][ci].dir, dk = eng.chunks[k][ci].dir;
+                for (const DumpEntry& e : read_index(d0)) {
+                    if (e.tag.size() < 4 || e.tag.compare(e.tag.size() - 4, 4, ".ids") != 0) continue;
+                    std::vector<float> v0, vk;
+                    if (!read_f32(d0 + "/" + e.tag + ".f32", static_cast<size_t>(e.rows) * e.cols, v0)) continue;
+                    if (!read_f32(dk + "/" + e.tag + ".f32", static_cast<size_t>(e.rows) * e.cols, vk)) {
+                        ++missing;  // rank k lacks a record rank 0 has: a partial dump must not pass
+                        if (worst.empty()) worst = e.tag + " missing on rank " + std::to_string(k);
+                        continue;
+                    }
+                    ++checked;
+                    for (int rr = 0; rr < e.rows; ++rr) {
+                        ++rows_total;
+                        bool same = true;
+                        for (int cc = 0; cc < e.cols && same; ++cc) {
+                            same = v0[static_cast<size_t>(rr) * e.cols + cc] == vk[static_cast<size_t>(rr) * e.cols + cc];
+                        }
+                        if (!same) {
+                            ++bad_rows;
+                            if (worst.empty()) worst = e.tag + " row " + std::to_string(e.row0 + rr) + " (rank " + std::to_string(k) + ")";
+                        }
+                    }
+                }
+            }
+        }
+        if (checked == 0 && missing > 0) {
+            std::printf("rank routing: no routing records on rank 1+ (older dump); not checked\n");
+        } else if (checked > 0 || missing > 0) {
+            std::printf("rank routing: %zu of %zu (block, token) rows differ between ranks, %zu record(s) missing%s%s\n",
+                        bad_rows, rows_total, missing, (bad_rows || missing) ? ", first: " : "", worst.c_str());
+            if (bad_rows > 0 || missing > 0) pass = false;
+        }
     }
     if (!have_logits) {
         std::printf("no logits in the reference (partial run): end-to-end verdict needs a full run; use replay\n");

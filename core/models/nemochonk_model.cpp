@@ -4349,6 +4349,10 @@ bool NemoChonkEngine::forward_trunk_chunk(
         return !dump_cur_.empty() && tp_rank_ == 0u &&
                (dump_blocks_ < 0 || il < static_cast<size_t>(dump_blocks_));
     };
+    // Routing goes out on every rank: the router runs replicated, and its picks must agree.
+    auto dumping_routing = [&](size_t il) -> bool {
+        return !dump_cur_.empty() && (dump_blocks_ < 0 || il < static_cast<size_t>(dump_blocks_));
+    };
     auto dump_block = [&](size_t il, const char* what, const float* d_src) -> bool {
         return !dumping(il) ||
                dump_rows("b" + std::to_string(il) + "." + what, d_src, n_tokens, D, pos0, 0, err);
@@ -4519,7 +4523,7 @@ bool NemoChonkEngine::forward_trunk_chunk(
             if (!all_reduce_pair_checked(d_upd_, static_cast<size_t>(n_tokens) * D,
                                          nullptr, 0u, "prefill_moe_out", err) ||
                 !dump_block(il, "ffn", d_upd_) ||
-                (dumping(il) && !dump_routing("b" + std::to_string(il), n_tokens, pos0, err))) {
+                (dumping_routing(il) && !dump_routing("b" + std::to_string(il), n_tokens, pos0, err))) {
                 return false;
             }
             if (!write_and_prep_next(L.ffn_mix, L.ffn_write_w, il + 1) ||
@@ -4595,7 +4599,7 @@ bool NemoChonkEngine::forward_trunk_chunk(
         }
 
         if (!dump_block(il, "ffn", d_upd_) ||
-            (L.spec.ffn == loader::FfnType::Moe && dumping(il) &&
+            (L.spec.ffn == loader::FfnType::Moe && dumping_routing(il) &&
              !dump_routing("b" + std::to_string(il), n_tokens, pos0, err))) {
             return false;
         }
