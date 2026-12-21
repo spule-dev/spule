@@ -18,6 +18,11 @@
 
 namespace {
 
+uint16_t host_f32_to_bf16_rne(float v);
+float host_bf16_to_f32(uint16_t b);
+// BF16 wire: every rank sums bf16(own) + bf16(peer), so the result is bit-identical on both ranks.
+inline float bfr(float v) { return host_bf16_to_f32(host_f32_to_bf16_rne(v)); }
+
 uint16_t host_f32_to_bf16_rne(float v) {
     uint32_t u = 0;
     std::memcpy(&u, &v, 4);
@@ -232,12 +237,12 @@ int main(int argc, char** argv) {
         const uint32_t peer = 1u - comm->rank();
         for (size_t i = 0; i < sh.n_a; ++i) {
             const float pv = gen_val(peer, 11, i);
-            const float exp_v = h_a[i] + (sh.wire_bf16 ? host_bf16_to_f32(host_f32_to_bf16_rne(pv)) : pv);
+            const float exp_v = sh.wire_bf16 ? bfr(h_a[i]) + bfr(pv) : h_a[i] + pv;
             max_err = std::max(max_err, std::fabs(static_cast<double>(got_a[i]) - static_cast<double>(exp_v)));
         }
         for (size_t i = 0; i < sh.n_b; ++i) {
             const float pv = gen_val(peer, 22, i);
-            const float exp_v = h_b[i] + (sh.wire_bf16 ? host_bf16_to_f32(host_f32_to_bf16_rne(pv)) : pv);
+            const float exp_v = sh.wire_bf16 ? bfr(h_b[i]) + bfr(pv) : h_b[i] + pv;
             max_err = std::max(max_err, std::fabs(static_cast<double>(got_b[i]) - static_cast<double>(exp_v)));
         }
         if (max_err != 0.0) {
@@ -298,10 +303,10 @@ int main(int argc, char** argv) {
             if (i < n_db_a) {
                 const float xw = host_bf16_to_f32(host_f32_to_bf16_rne(x));
                 const float yw = host_bf16_to_f32(host_f32_to_bf16_rne(y));
-                x += yw;
-                y += xw;
+                x = xw + yw;
+                y = yw + xw;
             }
-            const float exp_v = x + host_bf16_to_f32(host_f32_to_bf16_rne(y));
+            const float exp_v = bfr(x) + bfr(y);
             if (g_a[i] != exp_v) return fail("2-stream d_a mismatch");
         }
         for (size_t i = 0; i < n_lg_b; ++i) {
@@ -309,10 +314,10 @@ int main(int argc, char** argv) {
             if (i < n_db_b) {
                 const float xw = host_bf16_to_f32(host_f32_to_bf16_rne(x));
                 const float yw = host_bf16_to_f32(host_f32_to_bf16_rne(y));
-                x += yw;
-                y += xw;
+                x = xw + yw;
+                y = yw + xw;
             }
-            const float exp_v = x + host_bf16_to_f32(host_f32_to_bf16_rne(y));
+            const float exp_v = bfr(x) + bfr(y);
             if (g_b[i] != exp_v) return fail("2-stream d_b mismatch");
         }
         if (comm->rank() == 0u) {
@@ -365,7 +370,7 @@ int main(int argc, char** argv) {
             }
             for (size_t i = 0; i < ns[k]; ++i) {
                 const float y = gen_val(peer, 401 + k, i);
-                const float exp_v = hs[k][i] + host_bf16_to_f32(host_f32_to_bf16_rne(y));
+                const float exp_v = bfr(hs[k][i]) + bfr(y);
                 if (g[i] != exp_v) return fail("barrier-interleaved mismatch");
             }
         }
@@ -415,7 +420,7 @@ int main(int argc, char** argv) {
                     return fail("graph replay D2H");
                 }
                 // After 8 sequential AllReduces of (a0, a1):
-                // Each step does a_r <- a_r + bf16(a_{1-r}). Verify exact match!
+                // Each step does a_r <- w(a_r) + w(a_{1-r}), w = bf16 rounding on a BF16 wire. Exact.
                 const uint32_t peer = 1u - comm->rank();
                 auto sim8 = [&](float self_v, float peer_v) {
                     float x = self_v;
@@ -423,8 +428,10 @@ int main(int argc, char** argv) {
                     for (int k = 0; k < 8; ++k) {
                         const float x_w = bf16 ? host_bf16_to_f32(host_f32_to_bf16_rne(x)) : x;
                         const float y_w = bf16 ? host_bf16_to_f32(host_f32_to_bf16_rne(y)) : y;
-                        x += y_w;
-                        y += x_w;
+                        const float nx = x_w + y_w;
+                        const float ny = y_w + x_w;
+                        x = nx;
+                        y = ny;
                     }
                     return x;
                 };

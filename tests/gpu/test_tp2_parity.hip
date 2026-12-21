@@ -602,8 +602,22 @@ bool test_local_two_rank_comm() {
             return;
         }
         std::vector<float> ha(na), hb(nb);
+        // BF16-wire rounding of a value (round to nearest even), for the exact check below.
+        auto bfr = [](float v) {
+            uint32_t u = 0;
+            std::memcpy(&u, &v, 4);
+            u += 0x00007FFFu + ((u >> 16) & 1u);
+            u &= 0xFFFF0000u;
+            float f = 0.0f;
+            std::memcpy(&f, &u, 4);
+            return f;
+        };
+        // The last iteration (BF16 wire) uses values BF16 cannot hold: both ranks must get exactly
+        // bf16(x0) + bf16(x1), the same bits on each rank.
+        const float last0 = 1.2345678f, last1 = -0.33333334f;
         for (int it = 0; it < 200; ++it) {
-            const float val = (comm->rank() == 0u) ? 1.25f : -0.5f;
+            const float val = (it == 199) ? (comm->rank() == 0u ? last0 : last1)
+                                          : ((comm->rank() == 0u) ? 1.25f : -0.5f);
             std::fill(ha.begin(), ha.end(), val);
             std::fill(hb.begin(), hb.end(), val * 2.0f);
             (void)hipMemcpyAsync(da, ha.data(), na * sizeof(float), hipMemcpyHostToDevice, s);
@@ -615,9 +629,10 @@ bool test_local_two_rank_comm() {
             if (it == 199) {
                 (void)hipMemcpy(ha.data(), da, na * sizeof(float), hipMemcpyDeviceToHost);
                 (void)hipMemcpy(hb.data(), db, nb * sizeof(float), hipMemcpyDeviceToHost);
-                if (std::fabs(ha[0] - 0.75f) > 1e-6f || std::fabs(hb[0] - 1.5f) > 1e-6f) {
-                    ok_out = false;
-                }
+                const float want_a = bfr(last0) + bfr(last1);
+                const float want_b = bfr(2.0f * last0) + bfr(2.0f * last1);
+                for (size_t i = 0; i < na; ++i) ok_out = ok_out && ha[i] == want_a;
+                for (size_t i = 0; i < nb; ++i) ok_out = ok_out && hb[i] == want_b;
             }
             uint32_t mine = 100u + comm->rank() + static_cast<uint32_t>(it);
             uint32_t both[2] = {};
@@ -647,7 +662,7 @@ bool test_local_two_rank_comm() {
         std::fprintf(stderr, "FAIL LocalTwoRankComm stress test\n");
         return false;
     }
-    std::printf("PASS LocalTwoRankComm 2-thread rendezvous (200 iters x pair+gather+bcast)\n");
+    std::printf("PASS LocalTwoRankComm 2-thread rendezvous (200 iters x pair+gather+bcast, BF16 sum symmetric)\n");
     return true;
 }
 

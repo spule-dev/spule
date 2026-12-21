@@ -230,8 +230,9 @@ public:
                 if (peer_b.size() != wire_bytes) return SPULE_ERR_RDMA;
                 if (use_bf16_wire) {
                     const auto* src = reinterpret_cast<const uint16_t*>(peer_b.data());
-                    for (size_t i = 0; i < n_a; ++i) h_a[i] += bf16_to_f32(src[i]);
-                    for (size_t i = 0; i < n_b; ++i) h_b[i] += bf16_to_f32(src[n_a + i]);
+                    // Own partial rounded like the sent one: both ranks get bf16(x0) + bf16(x1).
+                    for (size_t i = 0; i < n_a; ++i) h_a[i] = bf16_to_f32(f32_to_bf16_rne(h_a[i])) + bf16_to_f32(src[i]);
+                    for (size_t i = 0; i < n_b; ++i) h_b[i] = bf16_to_f32(f32_to_bf16_rne(h_b[i])) + bf16_to_f32(src[n_a + i]);
                 } else {
                     const auto* src = reinterpret_cast<const float*>(peer_b.data());
                     for (size_t i = 0; i < n_a; ++i) h_a[i] += src[i];

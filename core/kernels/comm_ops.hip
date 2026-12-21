@@ -38,6 +38,12 @@ __device__ __forceinline__ float bf16_to_f32(uint16_t b) {
     return __uint_as_float(static_cast<uint32_t>(b) << 16);
 }
 
+// With a BF16 wire the own partial is rounded exactly like the one sent to the peer, so every rank
+// computes bf16(x0) + bf16(x1) and the replicated state stays bit-identical across ranks. Adding
+// the own partial in FP32 (x0 + bf16(x1) on rank 0, x1 + bf16(x0) on rank 1) lets the ranks drift
+// apart, and a near-tie in the MoE router then picks different experts on different ranks.
+__device__ __forceinline__ float bf16_round(float v) { return bf16_to_f32(f32_to_bf16_rne(v)); }
+
 template <bool WireBf16>
 __launch_bounds__(256, 1) __global__ void rdma_allreduce_doorbell_kernel(
     float* __restrict__ buf_a,
@@ -208,6 +214,10 @@ __launch_bounds__(256, 1) __global__ void rdma_allreduce_doorbell_kernel(
             for (uint32_t i = tid; i < na4; i += 256u) {
                 const uint2 p = src4[i];
                 float4 v = dst4[i];
+                v.x = bf16_round(v.x);
+                v.y = bf16_round(v.y);
+                v.z = bf16_round(v.z);
+                v.w = bf16_round(v.w);
                 v.x += bf16_to_f32(static_cast<uint16_t>(p.x & 0xFFFFu));
                 v.y += bf16_to_f32(static_cast<uint16_t>(p.x >> 16));
                 v.z += bf16_to_f32(static_cast<uint16_t>(p.y & 0xFFFFu));
@@ -216,7 +226,7 @@ __launch_bounds__(256, 1) __global__ void rdma_allreduce_doorbell_kernel(
             }
         } else {
             for (uint32_t i = tid; i < n_a; i += 256u) {
-                buf_a[i] += bf16_to_f32(src[i]);
+                buf_a[i] = bf16_round(buf_a[i]) + bf16_to_f32(src[i]);
             }
         }
         const bool vec_b =
@@ -229,6 +239,10 @@ __launch_bounds__(256, 1) __global__ void rdma_allreduce_doorbell_kernel(
             for (uint32_t i = tid; i < nb4; i += 256u) {
                 const uint2 p = src4[i];
                 float4 v = dst4[i];
+                v.x = bf16_round(v.x);
+                v.y = bf16_round(v.y);
+                v.z = bf16_round(v.z);
+                v.w = bf16_round(v.w);
                 v.x += bf16_to_f32(static_cast<uint16_t>(p.x & 0xFFFFu));
                 v.y += bf16_to_f32(static_cast<uint16_t>(p.x >> 16));
                 v.z += bf16_to_f32(static_cast<uint16_t>(p.y & 0xFFFFu));
@@ -237,7 +251,7 @@ __launch_bounds__(256, 1) __global__ void rdma_allreduce_doorbell_kernel(
             }
         } else {
             for (uint32_t i = tid; i < n_b; i += 256u) {
-                buf_b[i] += bf16_to_f32(src[n_a + i]);
+                buf_b[i] = bf16_round(buf_b[i]) + bf16_to_f32(src[n_a + i]);
             }
         }
     } else {
@@ -319,11 +333,8 @@ __launch_bounds__(256, 4) __global__ void rdma_unpack_add_pair_kernel(
     const float peer_v = WireBf16
         ? bf16_to_f32(reinterpret_cast<const uint16_t*>(src_raw)[idx])
         : reinterpret_cast<const float*>(src_raw)[idx];
-    if (idx < n_a) {
-        buf_a[idx] += peer_v;
-    } else {
-        buf_b[idx - n_a] += peer_v;
-    }
+    float* dst = (idx < n_a) ? buf_a + idx : buf_b + (idx - n_a);
+    *dst = (WireBf16 ? bf16_round(*dst) : *dst) + peer_v;
 }
 
 // ---- Streamed large-buffer AllReduce (see RdmaStreamCtl) -----------------------------------------
@@ -457,6 +468,12 @@ __device__ __forceinline__ void stream_unpack(const RdmaStreamArgs& a, const Str
                     const uint32_t g = k.off + u * 4u;
                     float* dst = (g < a.n_a) ? a.buf_a + g : a.buf_b + (g - a.n_a);
                     float4 v = own[j];
+                    if constexpr (WireBf16) {
+                        v.x = bf16_round(v.x);
+                        v.y = bf16_round(v.y);
+                        v.z = bf16_round(v.z);
+                        v.w = bf16_round(v.w);
+                    }
                     v.x += peer[j].x;
                     v.y += peer[j].y;
                     v.z += peer[j].z;
@@ -474,7 +491,7 @@ __device__ __forceinline__ void stream_unpack(const RdmaStreamArgs& a, const Str
                                         : *reinterpret_cast<const float*>(src);
             const uint32_t g = k.off + i;
             float* dst = (g < a.n_a) ? a.buf_a + g : a.buf_b + (g - a.n_a);
-            *dst += peer;
+            *dst = (WireBf16 ? bf16_round(*dst) : *dst) + peer;
         }
     }
 }
