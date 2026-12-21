@@ -235,6 +235,7 @@ if(SPULE_BUILD_TESTS)
   target_include_directories(spule_test_flash_dialect
     PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/core"
+      "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/include"
   )
   target_link_libraries(spule_test_flash_dialect PRIVATE spule_core)
   target_compile_options(spule_test_flash_dialect PRIVATE -Wall -Wextra -Wpedantic)

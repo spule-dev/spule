@@ -39,6 +39,7 @@ void set_ctrl_timeout_sec(int fd, uint32_t sec) noexcept {
 
 void mix_env_flag(uint64_t& h, const char* name, bool default_val) noexcept;
 void mix_env_str(uint64_t& h, const char* name) noexcept;
+void mix_env_present(uint64_t& h, const char* name) noexcept;
 
 enum class ControlOp : uint32_t {
     CreateSession = 1u,
@@ -161,6 +162,12 @@ void mix_env_str(uint64_t& h, const char* name) noexcept {
     if (n > 0u) fnv1a_mix(h, v, n);
 }
 
+// Only whether the variable is set (non-empty): its value may be a node-local path.
+void mix_env_present(uint64_t& h, const char* name) noexcept {
+    const char* v = std::getenv(name);
+    fnv1a_val(h, static_cast<uint8_t>((v && v[0]) ? 1u : 0u));
+}
+
 }  // namespace
 
 uint64_t compute_tp_model_fingerprint(
@@ -251,6 +258,12 @@ uint64_t compute_tp_model_fingerprint(
     mix_env_str(h, "SPULE_PREFILL_CHUNK");
     mix_env_str(h, "SPULE_KV_GRANULE");
     mix_env_str(h, "SPULE_MTP_GAMMA");
+    // Parity dumps turn the DMB prefill off on the rank that dumps, which changes its collective
+    // sequence; a dump on one node only would hang. The paths differ per node, so only presence.
+    mix_env_present(h, "SPULE_DUMP_DIR");
+    // The 64 KiB fused GEMV selects other kernels for the replicated EXL3 indexer: a per-node
+    // difference would make the ranks' top-k diverge.
+    mix_env_str(h, "SPULE_FUSED_BOTH_LDS64");
     return h;
 }
 

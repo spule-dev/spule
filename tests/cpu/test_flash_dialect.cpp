@@ -17,6 +17,7 @@
 
 #include <unistd.h>
 
+#include "dist/tp_control.hpp"
 #include "loader/hf_config.hpp"
 #include "loader/model_manifest.hpp"
 #include "loader/safetensors_mmap.hpp"
@@ -445,6 +446,33 @@ int test_archive() {
     return 0;
 }
 
+// The TP=2 handshake fingerprint must change when only one node sets a knob that changes the
+// collective sequence (SPULE_DUMP_DIR) or the replicated numerics (SPULE_FUSED_BOTH_LDS64), so
+// the ranks refuse to pair instead of hanging or diverging. The dump path itself is node-local.
+int test_tp_fingerprint_env() {
+    SpuleEngineConfig cfg{};
+    spule::loader::HfModelConfig mcfg;
+    unsetenv("SPULE_DUMP_DIR");
+    unsetenv("SPULE_FUSED_BOTH_LDS64");
+    const uint64_t base = spule::dist::compute_tp_model_fingerprint(cfg, mcfg);
+    SPULE_CHECK(base == spule::dist::compute_tp_model_fingerprint(cfg, mcfg));
+    setenv("SPULE_DUMP_DIR", "/nodeA/dumps", 1);
+    const uint64_t dump_a = spule::dist::compute_tp_model_fingerprint(cfg, mcfg);
+    setenv("SPULE_DUMP_DIR", "/nodeB/other", 1);
+    const uint64_t dump_b = spule::dist::compute_tp_model_fingerprint(cfg, mcfg);
+    SPULE_CHECK(dump_a != base);
+    SPULE_CHECK(dump_a == dump_b);
+    unsetenv("SPULE_DUMP_DIR");
+    setenv("SPULE_FUSED_BOTH_LDS64", "0", 1);
+    const uint64_t lds0 = spule::dist::compute_tp_model_fingerprint(cfg, mcfg);
+    setenv("SPULE_FUSED_BOTH_LDS64", "1", 1);
+    const uint64_t lds1 = spule::dist::compute_tp_model_fingerprint(cfg, mcfg);
+    SPULE_CHECK(lds0 != base && lds1 != base && lds0 != lds1);
+    unsetenv("SPULE_FUSED_BOTH_LDS64");
+    SPULE_CHECK(base == spule::dist::compute_tp_model_fingerprint(cfg, mcfg));
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -452,6 +480,7 @@ int main() {
     if (int rc = test_manifest(); rc != 0) return rc;
     if (int rc = test_name_map(); rc != 0) return rc;
     if (int rc = test_archive(); rc != 0) return rc;
+    if (int rc = test_tp_fingerprint_env(); rc != 0) return rc;
     std::printf("flash_dialect: all checks passed\n");
     return 0;
 }
