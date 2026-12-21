@@ -30,6 +30,13 @@ set -Eeuo pipefail
 
 SPULE_GIT_URL="https://github.com/spule-dev/spule.git"
 DONNERKEULE_GIT_URL="https://github.com/neuhaus/donnerkeule.git"
+# Tested donnerkeule commit: install-strix-halo.sh from it runs as root, so it is pinned.
+DONNERKEULE_PIN="0d38536259aba36563df7e8e831da7d35e6cb5b9"
+# SHA-256 of the rdma-core release tarballs the usb4_rdma provider is built from (the same
+# file as Ubuntu's rdma-core_<version>.orig.tar.gz).
+declare -A RDMA_CORE_SHA256=(
+  [61.0]="340be509137103677ea30798d6ffe64a991148dae333b79a5bc0744e219fde2f"
+)
 MODEL_REPO="turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3"
 MODEL_REV="sc_4.12bpw"
 MODEL_APPROX_GIB=49
@@ -81,7 +88,7 @@ RINGFIX=1
 H2H=0
 VERIFY_MODEL=0
 DONNERKEULE_DIR=""
-DONNERKEULE_REF="main"
+DONNERKEULE_REF="$DONNERKEULE_PIN"
 
 # ----------------------------------------------------------------------------------------
 # Output helpers
@@ -267,6 +274,14 @@ try_root() {
   if (( EUID == 0 )); then "$@"; else sudo "$@"; fi || { warn "failed: $*"; return 0; }
 }
 
+root_status() {
+  # like as_root, but returns the command's status instead of stopping the installer
+  show_cmd "sudo $(quote_cmd "$@")"
+  (( DRY_RUN )) && return 0
+  sudo_prepare
+  if (( EUID == 0 )); then "$@"; else sudo "$@"; fi
+}
+
 run_logged() {
   # run_logged [-C DIR] NAME cmd...: output goes to $LOG_DIR/NAME.log, the tail is shown on
   # failure (returns 1 then; callers add "|| die ...")
@@ -363,6 +378,19 @@ phase_enabled() {
   return 0
 }
 
+abs_path() {
+  # abs_path PATH: expands a leading ~ (answers typed at a prompt are not expanded by the
+  # shell) and makes the path absolute
+  local p=$1
+  # shellcheck disable=SC2088  # the literal "~" is what is matched here
+  case $p in
+    "~") p=$HOME ;;
+    "~/"*) p="$HOME/${p#"~/"}" ;;
+  esac
+  [[ -z $p || $p == /* ]] || p="$PWD/$p"
+  printf '%s' "$p"
+}
+
 gib() { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1073741824 }'; }
 
 # ----------------------------------------------------------------------------------------
@@ -440,10 +468,11 @@ TP=2 (USB4 RDMA, roles leader/worker):
   --no-ringfix            do not install donnerkeule's patched thunderbolt.ko
   --h2h                   also install the USB4 H2H SMU module (Sixunited AXB35-02 only, risky)
   --donnerkeule-dir DIR   donnerkeule checkout (default: ~/.local/src/donnerkeule)
-  --donnerkeule-ref REF   git ref to check out when cloning (default: main)
+  --donnerkeule-ref REF   git ref to check out when cloning (default: the tested commit)
 
 Other:
-  --allow-unsupported     continue on a distribution other than Ubuntu 24.04 / 26.04
+  --allow-unsupported     continue on a distribution other than Ubuntu 24.04 / 26.04, or build
+                          the RDMA provider from an rdma-core version without a known checksum
 
 Exit status: 0 = done, 1 = error, 2 = done, but manual steps are left (listed at the end).
 Re-running is safe: every step checks what is already in place.
@@ -501,8 +530,10 @@ validate_args() {
     [[ $p =~ ^(rocm|gpu-access|gtt|build|model|rdma|rdma-test|service)$ ]] ||
       die "unknown step '$p' in --only/--skip." "valid steps: rocm, gpu-access, gtt, build, model, rdma, rdma-test, service"
   done
-  [[ -z $MODEL_DIR || $MODEL_DIR == /* ]] || MODEL_DIR="$PWD/$MODEL_DIR"
-  [[ $PREFIX == /* ]] || PREFIX="$PWD/$PREFIX"
+  MODEL_DIR=$(abs_path "$MODEL_DIR")
+  PREFIX=$(abs_path "$PREFIX")
+  SRC_DIR=$(abs_path "$SRC_DIR")
+  DONNERKEULE_DIR=$(abs_path "$DONNERKEULE_DIR")
   return 0
 }
 
@@ -657,6 +688,10 @@ preflight() {
 
 choose_role() {
   step "How do you want to run spule?"
+  if [[ -z $ROLE ]] && (( ASSUME_YES && ! DRY_RUN )); then
+    die "--yes needs the setup as well: which machine is this?" \
+        "add --role single (one machine), --role leader (TP=2 node 1, with --peer) or --role worker (TP=2 node 2)."
+  fi
   if [[ -z $ROLE ]]; then
     local def=1 c
     (( PHYS_GIB < 120 )) && def=2
@@ -870,6 +905,7 @@ EOF
 # ----------------------------------------------------------------------------------------
 
 BIN=""
+BIN_CHANGED=0
 CARGO=""
 
 find_cargo() {
@@ -941,6 +977,7 @@ phase_build() {
     ok "$BIN is up to date"
   else
     run install -D -m 755 "$built" "$BIN"
+    BIN_CHANGED=1
     (( DRY_RUN )) || note_done "installed $BIN"
   fi
 
@@ -1006,7 +1043,7 @@ for e in json.load(sys.stdin):
 phase_model() {
   step "Model: NemoChonk-Nano-95B-A7B EXL3 ($MODEL_REV)"
   [[ -n $MODEL_DIR ]] || ask_value MODEL_DIR "Download directory for the model (about ${MODEL_APPROX_GIB} GiB)" "$(default_model_dir)" required
-  [[ $MODEL_DIR == /* ]] || MODEL_DIR="$PWD/$MODEL_DIR"
+  MODEL_DIR=$(abs_path "$MODEL_DIR")
   local marker="$MODEL_DIR/.spule-download-complete"
   if [[ -f $marker ]] && (( ! VERIFY_MODEL )) && grep -qx "$MODEL_REPO@$MODEL_REV" "$marker"; then
     ok "model complete in $MODEL_DIR (re-check with --verify-model)"
@@ -1050,27 +1087,45 @@ phase_model() {
     fi
   fi
 
-  local url dst
+  # Files whose SHA-256 was checked are listed in $verified, so a resumed run does not hash
+  # 49 GiB again, and a file that failed the check is never taken as complete.
+  local url dst verified="$MODEL_DIR/.spule-verified"
+  (( VERIFY_MODEL )) && rm -f "$verified"
+  touch "$verified"
   while IFS=$'\t' read -r size sha path; do
     dst="$MODEL_DIR/$path"
     have=$(stat -c %s "$dst" 2>/dev/null || echo -1)
-    if (( have == size )) && (( ! VERIFY_MODEL )); then continue; fi
-    if (( have != size )); then
-      url="https://huggingface.co/$MODEL_REPO/resolve/$MODEL_REV/$path"
-      mkdir -p "$(dirname "$dst")"
-      if [[ -f $dst.part ]] && (( $(stat -c %s "$dst.part") > size )); then rm -f "$dst.part"; fi
-      info "downloading $path ($(gib "$size") GiB)"
-      hf_curl -C - --progress-bar -o "$dst.part" "$url" ||
-        die "download of $path failed." "re-run ./install.sh --only model; it resumes where it stopped."
-      (( $(stat -c %s "$dst.part") == size )) ||
-        die "$path has the wrong size after the download." "delete $dst.part and re-run."
-      mv -f "$dst.part" "$dst"
+    if (( have == size )); then
+      [[ $sha == - ]] && continue
+      grep -qxF "$sha  $path" "$verified" && continue
+      info "checking SHA-256 of $path"
+      if [[ "$(sha256sum "$dst" | awk '{ print $1 }')" == "$sha" ]]; then
+        printf '%s  %s\n' "$sha" "$path" >>"$verified"
+        continue
+      fi
+      warn "$path is corrupted (SHA-256 mismatch); downloading it again"
+      rm -f "$dst"
     fi
+    url="https://huggingface.co/$MODEL_REPO/resolve/$MODEL_REV/$path"
+    mkdir -p "$(dirname "$dst")"
+    if [[ -f $dst.part ]] && (( $(stat -c %s "$dst.part") > size )); then rm -f "$dst.part"; fi
+    info "downloading $path ($(gib "$size") GiB)"
+    hf_curl -C - --progress-bar -o "$dst.part" "$url" ||
+      die "download of $path failed." "re-run ./install.sh --only model; it resumes where it stopped."
+    (( $(stat -c %s "$dst.part") == size )) || {
+      rm -f "$dst.part"
+      die "$path has the wrong size after the download." "re-run ./install.sh --only model."
+    }
     if [[ $sha != - ]]; then
       info "checking SHA-256 of $path"
-      [[ "$(sha256sum "$dst" | awk '{ print $1 }')" == "$sha" ]] ||
-        die "$path is corrupted (SHA-256 mismatch)." "delete $dst and re-run ./install.sh --only model."
+      [[ "$(sha256sum "$dst.part" | awk '{ print $1 }')" == "$sha" ]] || {
+        rm -f "$dst.part"
+        die "$path was corrupted during the download (SHA-256 mismatch); the broken file was deleted." \
+            "re-run ./install.sh --only model to download it again."
+      }
     fi
+    mv -f "$dst.part" "$dst"
+    [[ $sha == - ]] || printf '%s  %s\n' "$sha" "$path" >>"$verified"
   done <<<"$manifest"
   [[ -f $MODEL_DIR/config.json ]] || die "the download finished, but $MODEL_DIR/config.json is missing."
   printf '%s\n' "$MODEL_REPO@$MODEL_REV" >"$marker"
@@ -1112,17 +1167,23 @@ ringfix_present() {
 ensure_donnerkeule_src() {
   DONNERKEULE_DIR=${DONNERKEULE_DIR:-$HOME/.local/src/donnerkeule}
   if [[ -f $DONNERKEULE_DIR/dkms.conf && -d $DONNERKEULE_DIR/packaging/rdma-core-patches ]]; then
-    ok "donnerkeule source: $DONNERKEULE_DIR ($(git -C "$DONNERKEULE_DIR" rev-parse --short HEAD 2>/dev/null || echo 'no git'))"
+    local head
+    head=$(git -C "$DONNERKEULE_DIR" rev-parse HEAD 2>/dev/null || echo "no git")
+    ok "donnerkeule source: $DONNERKEULE_DIR (${head:0:12})"
+    if [[ $head != "$DONNERKEULE_PIN" ]]; then
+      info "(the installer is tested with donnerkeule ${DONNERKEULE_PIN:0:12}; this checkout is used as it is)"
+    fi
     return 0
   fi
   [[ -e $DONNERKEULE_DIR ]] && die "$DONNERKEULE_DIR exists but is no donnerkeule checkout." "move it away or pass --donnerkeule-dir."
   info "The USB4 RDMA driver comes from donnerkeule (GPL-2.0, $DONNERKEULE_GIT_URL)."
   confirm "Clone donnerkeule ($DONNERKEULE_REF) to $DONNERKEULE_DIR?" || { manual "clone $DONNERKEULE_GIT_URL"; return 1; }
-  run git clone "$DONNERKEULE_GIT_URL" "$DONNERKEULE_DIR"
-  [[ $DONNERKEULE_REF == main ]] || run git -C "$DONNERKEULE_DIR" checkout "$DONNERKEULE_REF"
+  run git clone --quiet "$DONNERKEULE_GIT_URL" "$DONNERKEULE_DIR"
+  run git -C "$DONNERKEULE_DIR" -c advice.detachedHead=false checkout --quiet "$DONNERKEULE_REF"
 }
 
 DRV_NEED=0
+DRV_INSTALLED=0
 DRV_ARGS=()
 
 driver_plan() {
@@ -1178,6 +1239,15 @@ install_driver_dkms() {
     fi
     note_done "installed thunderbolt_ibverbs (DKMS)"
   fi
+  # install-strix-halo.sh loads nothing: the patched thunderbolt.ko, the new module and the
+  # thunderbolt_net blacklist take effect at the next boot.
+  DRV_INSTALLED=1
+  NEED_REBOOT=1
+  if (( DRY_RUN )); then
+    info "(a reboot is needed afterwards to load the new driver)"
+  else
+    manual "reboot this node (and the other one after its setup) so the new USB4 RDMA driver is loaded"
+  fi
 }
 
 PROVIDER_PABI=""
@@ -1209,6 +1279,14 @@ install_provider() {
     die "cannot tell the installed libibverbs version ('$ver')." "install it: sudo apt install libibverbs1 ibverbs-providers"
   info "libibverbs needs a provider to see the usb4_rdma devices. The installer builds it from"
   info "rdma-core $up (the version Ubuntu ships) plus donnerkeule's provider patches."
+  local want_sha=${RDMA_CORE_SHA256[$up]:-}
+  if [[ -z $want_sha ]]; then
+    warn "no SHA-256 is known for rdma-core $up, so the download cannot be verified"
+    if (( ! ALLOW_UNSUPPORTED )); then
+      manual "build the usb4_rdma provider for rdma-core $up yourself (donnerkeule packaging/rdma-core-patches), or re-run with --allow-unsupported to build it from the unverified tarball"
+      return 1
+    fi
+  fi
   confirm "Download rdma-core $up from github.com and build the usb4_rdma provider?" ||
     { manual "build the usb4_rdma provider (donnerkeule packaging/rdma-core-patches)"; return 1; }
   local tarball="https://github.com/linux-rdma/rdma-core/releases/download/v$up/rdma-core-$up.tar.gz"
@@ -1218,8 +1296,15 @@ install_provider() {
   show_cmd "cmake -G Ninja -DNO_MAN_PAGES=1 -DNO_PYVERBS=1 && ninja lib/libusb4_rdma-rdmav$pabi.so"
   if (( ! DRY_RUN )); then
     mkdir -p "$bdir"
-    curl -fsSL --retry 3 "$tarball" | tar -xz -C "$bdir" --strip-components=1 ||
+    curl -fsSL --retry 3 -o "$TMP/rdma-core.tar.gz" "$tarball" ||
       die "could not download rdma-core $up." "check the internet connection, or that $tarball exists."
+    if [[ -n $want_sha ]]; then
+      [[ "$(sha256sum "$TMP/rdma-core.tar.gz" | awk '{ print $1 }')" == "$want_sha" ]] ||
+        die "the rdma-core $up tarball has the wrong SHA-256." "do not continue; report this at https://github.com/spule-dev/spule/issues"
+      ok "rdma-core $up tarball: SHA-256 verified"
+    fi
+    tar -xzf "$TMP/rdma-core.tar.gz" -C "$bdir" --strip-components=1 ||
+      die "could not unpack the rdma-core $up tarball."
     local p
     while IFS= read -r p; do
       [[ -n $p ]] || continue
@@ -1282,6 +1367,7 @@ loaded_value() {
   v=$(cat "$SYS/module/$MOD/parameters/dmabuf_verbs" 2>/dev/null || true)
   case $v in Y|1) echo 1 ;; N|0) echo 0 ;; *) echo "" ;; esac
 }
+loaded_netdev() { cat "$SYS/module/$MOD/parameters/roce_netdev" 2>/dev/null || true; }
 module_loaded() { [ -d "$SYS/module/$MOD" ]; }
 users() { cat "$SYS/module/$MOD/refcnt" 2>/dev/null || echo 0; }
 
@@ -1293,19 +1379,21 @@ up() {
   modprobe ib_uverbs
   if module_loaded; then
     cur=$(loaded_value)
-    if [ "$cur" != "$DMABUF_VERBS" ]; then
+    dev=$(loaded_netdev)
+    if [ "$cur" != "$DMABUF_VERBS" ] || [ "$dev" != tbv0 ]; then
       if [ "$(users)" != 0 ]; then
-        echo "spule-usb4-rdma: $MOD is loaded with dmabuf_verbs=$cur and in use; stop spule first" >&2
+        echo "spule-usb4-rdma: $MOD is loaded with dmabuf_verbs=$cur roce_netdev=$dev and in use; stop spule first" >&2
         exit 1
       fi
-      echo "spule-usb4-rdma: reloading $MOD (dmabuf_verbs=$cur -> $DMABUF_VERBS)"
+      echo "spule-usb4-rdma: reloading $MOD (dmabuf_verbs=$cur roce_netdev=$dev -> $DMABUF_VERBS tbv0)"
       rmmod "$MOD"   # modprobe -r fails on the configfs dependency
     fi
   fi
   module_loaded || modprobe "$MOD" roce_netdev=tbv0 dmabuf_verbs="$DMABUF_VERBS"
   cur=$(loaded_value)
-  if [ "$cur" != "$DMABUF_VERBS" ]; then
-    echo "spule-usb4-rdma: $MOD has dmabuf_verbs=$cur, expected $DMABUF_VERBS" >&2
+  dev=$(loaded_netdev)
+  if [ "$cur" != "$DMABUF_VERBS" ] || [ "$dev" != tbv0 ]; then
+    echo "spule-usb4-rdma: $MOD has dmabuf_verbs=$cur roce_netdev=$dev, expected $DMABUF_VERBS tbv0" >&2
     exit 1
   fi
   echo "spule-usb4-rdma: tbv0 $TBV0_ADDR, $MOD dmabuf_verbs=$DMABUF_VERBS"
@@ -1323,7 +1411,7 @@ down() {
 }
 
 status() {
-  if module_loaded; then echo "$MOD: loaded, dmabuf_verbs=$(loaded_value), refcnt=$(users)"; else echo "$MOD: not loaded"; fi
+  if module_loaded; then echo "$MOD: loaded, dmabuf_verbs=$(loaded_value), roce_netdev=$(loaded_netdev), refcnt=$(users)"; else echo "$MOD: not loaded"; fi
   ip -brief addr show tbv0 2>/dev/null || echo "tbv0: missing"
   found=""
   for d in "$SYS"/class/infiniband/usb4_rdma*; do [ -e "$d" ] && found="$found ${d##*/}"; done
@@ -1459,24 +1547,39 @@ EOF
     ok "spule-usb4-rdma.service is enabled (runs at every boot)"
   fi
 
-  local loaded="" refcnt=0
-  [[ -d "$ROOT/sys/module/thunderbolt_ibverbs" ]] && loaded=$(cat "$ROOT/sys/module/thunderbolt_ibverbs/parameters/dmabuf_verbs" 2>/dev/null || echo "?")
-  refcnt=$(cat "$ROOT/sys/module/thunderbolt_ibverbs/refcnt" 2>/dev/null || echo 0)
+  local loaded="" netdev="" refcnt=0 mdir="$ROOT/sys/module/thunderbolt_ibverbs"
+  if [[ -d $mdir ]]; then
+    loaded=$(cat "$mdir/parameters/dmabuf_verbs" 2>/dev/null || echo "?")
+    netdev=$(cat "$mdir/parameters/roce_netdev" 2>/dev/null || echo "?")
+  fi
+  refcnt=$(cat "$mdir/refcnt" 2>/dev/null || echo 0)
   case $loaded in Y) loaded=1 ;; N) loaded=0 ;; esac
-  if [[ -n $loaded && $loaded == "$DMABUF_VERBS" && $refcnt != 0 ]]; then
-    ok "thunderbolt_ibverbs is loaded (dmabuf_verbs=$loaded) and in use; not touched"
-  elif [[ -n $loaded && $loaded != "$DMABUF_VERBS" && $refcnt != 0 ]]; then
-    warn "thunderbolt_ibverbs is loaded with dmabuf_verbs=$loaded and in use (refcnt $refcnt)"
+  if [[ -n $loaded && $loaded == "$DMABUF_VERBS" && $netdev == tbv0 && $refcnt != 0 ]]; then
+    ok "thunderbolt_ibverbs is loaded (dmabuf_verbs=$loaded, roce_netdev=tbv0) and in use; not touched"
+  elif [[ -n $loaded && $refcnt != 0 ]]; then
+    warn "thunderbolt_ibverbs is loaded with dmabuf_verbs=$loaded roce_netdev=$netdev and in use (refcnt $refcnt)"
     manual "stop spule on both nodes, then: sudo systemctl restart spule-usb4-rdma.service"
+  elif (( DRV_INSTALLED )); then
+    info "spule-usb4-rdma.service starts at the next boot (after the reboot for the new driver)"
   elif confirm "Start spule-usb4-rdma.service now (creates tbv0, loads the driver)?"; then
-    as_root systemctl restart spule-usb4-rdma.service
+    if ! root_status systemctl restart spule-usb4-rdma.service; then
+      warn "spule-usb4-rdma.service did not start"
+      manual "$(cat <<'EOF'
+find out why spule-usb4-rdma.service failed:
+     sudo systemctl status spule-usb4-rdma.service; sudo journalctl -b -u spule-usb4-rdma.service
+     "Key was rejected by service" = Secure Boot: enroll the DKMS key (MOK) and reboot
+EOF
+)"
+      return 0
+    fi
   else
     manual "sudo systemctl start spule-usb4-rdma.service (or reboot)"
   fi
 
   # Rails appear once the other node is up as well.
-  local devs="" i
-  for (( i = 0; i < ${SPULE_INSTALL_RAIL_WAIT:-15}; i++ )); do
+  local devs="" i wait=${SPULE_INSTALL_RAIL_WAIT:-15}
+  (( DRV_INSTALLED )) && wait=0
+  for (( i = 0; i < wait; i++ )); do
     devs=$(rdma_devices)
     [[ -n $devs || $DRY_RUN == 1 ]] && break
     sleep 1
@@ -1493,7 +1596,7 @@ EOF
       [[ -r $s ]] || continue
       info "USB4 link $(basename "$(dirname "$s")"): $(cat "$s") x $(cat "$(dirname "$s")/rx_lanes" 2>/dev/null || echo '?') lanes"
     done
-  else
+  elif (( ! DRV_INSTALLED )); then
     info "no usb4_rdma devices yet. They appear once the other node runs the same setup"
     info "(USB4 cable connected, spule-usb4-rdma.service active there)."
     (( DRY_RUN )) || manual "set up the other node too, then check on both: ibv_devices (should list usb4_rdma*)"
@@ -1585,7 +1688,17 @@ phase_service() {
   else ctx=262144 slots=6 dcache=16
   fi
   [[ $ROLE != single ]] && (( PHYS_GIB >= 120 )) && dcache=64
-  [[ -n $MAX_CONTEXT ]] || MAX_CONTEXT=$ctx
+  local ctx_note=0
+  if [[ -z $MAX_CONTEXT && $ROLE == single ]]; then
+    MAX_CONTEXT=$ctx
+  elif [[ -z $MAX_CONTEXT ]]; then
+    # Both TP=2 nodes need the same value, and this node does not know the other one's RAM.
+    info "TP=2: both nodes must use the same context length. For ${PHYS_GIB} GiB RAM: $ctx."
+    info "With nodes of different size use the smaller one's: 262144 (64 GB), 524288 (96 GB), 1048576 (128 GB)."
+    ask_value MAX_CONTEXT "Context length (--max-context), the same on both nodes" "$ctx" required
+    [[ $MAX_CONTEXT =~ ^[1-9][0-9]*$ ]] || die "the context length must be a positive number (got '$MAX_CONTEXT')."
+    (( ASSUME_YES )) && ctx_note=1
+  fi
   local cache_dir="$HOME/.cache/spule/snapshots" avail_gib probe="$HOME"
   [[ -d $HOME/.cache ]] && probe="$HOME/.cache"
   avail_gib=$(( $(df -Pk "$probe" | awk 'NR == 2 { print $4 }') / 1048576 ))
@@ -1634,7 +1747,7 @@ TimeoutStopSec=90
 [Install]
 WantedBy=default.target
 EOF
-  local changed=$LAST_CHANGED
+  local changed=$(( LAST_CHANGED || BIN_CHANGED ))
   if ! systemctl --user show-environment >/dev/null 2>&1 && (( ! DRY_RUN )); then
     warn "no systemd user session here (e.g. under sudo or su)"
     manual "in a normal login session: systemctl --user daemon-reload && systemctl --user enable --now $name"
@@ -1652,8 +1765,16 @@ EOF
     info "TP=2: both nodes need the same --max-context ($MAX_CONTEXT), --mtp-drafts and model."
     info "Start the worker (node 2) first; the leader retries until the worker answers."
   fi
+  if (( ctx_note )); then
+    manual "TP=2: the other node needs the same context length: ./install.sh --role $( [[ $ROLE == leader ]] && echo worker || echo leader ) --max-context $MAX_CONTEXT"
+  fi
   if (( NEED_REBOOT || NEED_RELOGIN )); then
     info "Not starting it now: a reboot/re-login is pending. It starts at the next boot."
+    return 0
+  fi
+  if [[ $ROLE != single ]] && (( ! DRY_RUN )) && [[ -z $(rdma_devices) ]]; then
+    info "Not starting it now: there are no usb4_rdma devices yet (see the TP=2 RDMA step)."
+    manual "once ibv_devices lists usb4_rdma* on both nodes: systemctl --user start $name (start the worker first)"
     return 0
   fi
   local active
@@ -1668,8 +1789,13 @@ EOF
       local i
       for (( i = 0; i < 120; i++ )); do
         if curl -fsS "http://$HTTP_HOST:$HTTP_PORT/health" >/dev/null 2>&1; then ok "spule answers on http://$HTTP_HOST:$HTTP_PORT"; return 0; fi
-        [[ "$(systemctl --user is-active "$name" 2>/dev/null || true)" == failed ]] &&
+        # Restart=on-failure hides a crash as "activating (auto-restart)", so look at the
+        # restart counter as well (it starts at 0 with the restart above).
+        local st
+        st=$(systemctl --user show -p ActiveState -p SubState -p NRestarts "$name" 2>/dev/null || true)
+        if [[ $st == *ActiveState=failed* || $st == *SubState=auto-restart* || $st =~ NRestarts=[1-9] ]]; then
           die "$name failed to start." "see: journalctl --user -u $name -n 50"
+        fi
         sleep 5
       done
       info "still loading; follow it with: journalctl --user -u $name -f"

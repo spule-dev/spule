@@ -53,7 +53,7 @@ case $name in
   dpkg-query)
     pkg=${!#}
     if [[ $* == *Version* ]]; then
-      [[ $pkg == libibverbs1 ]] && { echo "61.0-2ubuntu3"; exit 0; }
+      [[ $pkg == libibverbs1 ]] && { cat "$STATE/ibv_version" 2>/dev/null || echo "61.0-2ubuntu3"; exit 0; }
       exit 1
     fi
     if grep -qx "$pkg" "$STATE/installed" 2>/dev/null; then echo "install ok installed"; exit 0; fi
@@ -99,6 +99,7 @@ case $name in
         [[ -f $STATE/fail_download ]] && exit 22
         cat "$STATE/files/$f" >"$out" ;;
       *health) [[ -f $STATE/healthy ]] || exit 7 ;;
+      *github.com/linux-rdma/rdma-core/releases/*) cp "$STATE/rdma-core.tar.gz" "$out" ;;
       *) echo "curl stub: unexpected url $url" >&2; exit 6 ;;
     esac ;;
   gpg)
@@ -130,8 +131,12 @@ SP
   systemctl)
     case "$*" in
       *show-environment*) exit 0 ;;
+      *" show "*)
+        if [[ -f $STATE/crashloop ]]; then printf 'ActiveState=activating\nSubState=auto-restart\nNRestarts=2\n'
+        else printf 'ActiveState=active\nSubState=running\nNRestarts=0\n'; fi ;;
       *is-enabled*) [[ -f $STATE/enabled_${!#} ]] && echo enabled || echo disabled ;;
-      *is-active*) echo inactive ;;
+      *is-active*) [[ -f $STATE/active ]] && echo active || echo inactive ;;
+      *"restart spule-usb4-rdma"*) [[ -f $STATE/start_fail ]] && exit 1 ;;
       *" enable "*) touch "$STATE/enabled_${!#}" ;;
     esac ;;
   loginctl) [[ ${1:-} == show-user ]] && echo no ;;
@@ -147,7 +152,8 @@ SP
     if [[ ${1:-} == clone ]]; then mkdir -p "${!#}"; cp -r "$STATE/donnerkeule/." "${!#}/"; fi
     [[ ${3:-} == rev-parse ]] && echo abc1234
     exit 0 ;;
-  modprobe|rmmod|ip|udevadm|update-grub|ninja|patch) : ;;
+  ninja) [[ ${1:-} == -C ]] && { mkdir -p "$(dirname "$2/$3")"; : >"$2/$3"; } ;;
+  modprobe|rmmod|ip|udevadm|update-grub|patch) : ;;
   install-strix-halo.sh) : ;;
   spule_test_rdma) [[ -f $STATE/rdmatest_fail ]] && exit 1; exit 0 ;;
   *) echo "stub: no behaviour for $name" >&2 ;;
@@ -206,6 +212,7 @@ new_case() {
   # fake donnerkeule checkout (copied by the git clone stub)
   mkdir -p "$S/donnerkeule/tools" "$S/donnerkeule/packaging/rdma-core-patches"
   : >"$S/donnerkeule/dkms.conf"
+  : >"$S/donnerkeule/packaging/rdma-core-patches/series"
   # shellcheck disable=SC2016  # expanded by the generated script
   printf '#!/bin/sh\necho "install-strix-halo.sh $*" >>"$CALLS"\ntouch "$STATE/dkms_done"\n' >"$S/donnerkeule/tools/install-strix-halo.sh"
   chmod +x "$S/donnerkeule/tools/install-strix-halo.sh"
@@ -317,6 +324,16 @@ if want no_tty_without_yes; then
   run_inst
   check "exit 1" rc_is 1
   check "explains --yes" out_has "answer everything up front with --yes"
+  end_case
+fi
+
+if want yes_needs_role; then
+  new_case yes_needs_role
+  run_inst --yes
+  check "exit 1" rc_is 1
+  check "asks for --role" out_has "--yes needs the setup as well"
+  run_inst --dry-run
+  check "dry run still guesses" rc_is 0
   end_case
 fi
 
@@ -509,6 +526,40 @@ if want model_bad_checksum; then
   end_case
 fi
 
+if want model_corrupt_rerun; then
+  new_case model_corrupt_rerun
+  hf_fixture badsha
+  run_inst --yes --role single --only model --model-dir "$T/model"
+  check "exit 1" rc_is 1
+  check "broken file deleted" test ! -e "$T/model/model.safetensors" -a ! -e "$T/model/model.safetensors.part"
+  run_inst --yes --role single --only model --model-dir "$T/model"
+  check "re-run: still refused" rc_is 1
+  check "re-run: no marker" test ! -e "$T/model/.spule-download-complete"
+  # a full-size file that never passed the check (no marker) is hashed and fetched again
+  hf_fixture
+  head -c 4096 /dev/urandom >"$T/model/model.safetensors"
+  : >"$S/calls"
+  run_inst --yes --role single --only model --model-dir "$T/model"
+  check "existing corrupt file: exit 0" rc_is 0
+  check "existing corrupt file: re-downloaded" called 'resolve/sc_4.12bpw/model.safetensors'
+  check "existing corrupt file: now good" cmp -s "$T/model/model.safetensors" "$S/files/model.safetensors"
+  # verified files are not hashed again when only the marker is missing
+  rm "$T/model/.spule-download-complete"
+  run_inst --yes --role single --only model --model-dir "$T/model"
+  check "verified: no re-hash" out_lacks "checking SHA-256 of model.safetensors"
+  check "verified: marker again" test -f "$T/model/.spule-download-complete"
+  end_case
+fi
+
+if want model_dir_tilde; then
+  new_case model_dir_tilde
+  # shellcheck disable=SC2088  # the installer has to expand it (typed at a prompt)
+  run_inst --dry-run --role single --only model --model-dir '~/models/nemo' --src src
+  check "tilde expanded" out_has "downloading to $H/models/nemo"
+  check "relative --src made absolute" out_has "source: $T/src"
+  end_case
+fi
+
 if want model_download_fails; then
   new_case model_download_fails
   hf_fixture
@@ -535,7 +586,7 @@ if want rdma_worker_setup; then
   mkdir -p "$R/lib/modules/$KV_NEW/build" "$R/etc/NetworkManager/conf.d"
   run_inst --yes --role worker --only rdma
   check "exit 2 (other node pending)" rc_is 2
-  check "clones donnerkeule" called '^git clone https://github.com/neuhaus/donnerkeule.git'
+  check "clones donnerkeule" called '^git clone --quiet https://github.com/neuhaus/donnerkeule.git'
   check "driver via DKMS, no H2H" called "^install-strix-halo.sh --kver $KV_NEW --no-h2h"
   check "modprobe.d blacklist" file_has "$R/etc/modprobe.d/thunderbolt-ibverbs.conf" "blacklist thunderbolt_ibverbs"
   check "modprobe.d options" file_has "$R/etc/modprobe.d/thunderbolt-ibverbs.conf" "options thunderbolt_ibverbs roce_netdev=tbv0 dmabuf_verbs=0"
@@ -545,15 +596,51 @@ if want rdma_worker_setup; then
   check "udev exclusion" file_has "$R/etc/udev/rules.d/60-rdma-persistent-naming.rules" 'KERNEL!="usb4_rdma*"'
   check "NM unmanaged" file_has "$R/etc/NetworkManager/conf.d/90-spule-tbv0.conf" "interface-name:tbv0"
   check "enable" called '^systemctl enable spule-usb4-rdma.service'
-  check "start" called '^systemctl restart spule-usb4-rdma.service'
-  check "explains missing peer" out_has "appear once the other node runs the same setup"
+  check "pinned donnerkeule" called '^git -C .* checkout --quiet 0d38536259aba36563df7e8e831da7d35e6cb5b9'
+  check "new driver: reboot step" out_has "reboot this node"
+  check "new driver: no start before the reboot" not_called 'restart spule-usb4-rdma'
   : >"$S/calls"
   touch "$S/have_module"
   run_inst --yes --role worker --only rdma
+  check "re-run: start" called '^systemctl restart spule-usb4-rdma.service'
+  check "re-run: explains missing peer" out_has "appear once the other node runs the same setup"
   check "re-run: files up to date" out_has "/etc/modprobe.d/thunderbolt-ibverbs.conf is up to date"
   check "re-run: no install -D" not_called '^install -D'
   check "re-run: no daemon-reload" not_called 'daemon-reload'
   check "re-run: no driver build" not_called 'install-strix-halo'
+  end_case
+fi
+
+if want rdma_provider_checksum; then
+  new_case rdma_provider_checksum
+  mkdir -p "$R/lib/modules/$KV_NEW/build" "$T/tarsrc/rdma-core-61.0"
+  touch "$S/have_module" "$S/dkms_done"
+  rm "$R/usr/lib/x86_64-linux-gnu/libibverbs/libusb4_rdma-rdmav59.so" "$R/etc/libibverbs.d/usb4_rdma.driver"
+  echo fake >"$T/tarsrc/rdma-core-61.0/README"
+  tar -czf "$S/rdma-core.tar.gz" -C "$T/tarsrc" rdma-core-61.0
+  run_inst --yes --role worker --only rdma
+  check "61.0: wrong tarball refused" out_has "the rdma-core 61.0 tarball has the wrong SHA-256"
+  check "61.0: exit 1" rc_is 1
+  check "61.0: nothing installed" test ! -e "$R/usr/lib/x86_64-linux-gnu/libibverbs/libusb4_rdma-rdmav59.so"
+  echo "50.0-2build2" >"$S/ibv_version"
+  : >"$S/calls"
+  run_inst --yes --role worker --only rdma
+  check "unknown version: manual step" out_has "no SHA-256 is known for rdma-core 50.0"
+  check "unknown version: no download" not_called 'rdma-core/releases'
+  check "unknown version: exit 2" rc_is 2
+  run_inst --yes --role worker --only rdma --allow-unsupported
+  check "--allow-unsupported: built" test -e "$R/usr/lib/x86_64-linux-gnu/libibverbs/libusb4_rdma-rdmav59.so"
+  check "--allow-unsupported: driver file" file_has "$R/etc/libibverbs.d/usb4_rdma.driver" "driver usb4_rdma"
+  end_case
+fi
+
+if want rdma_service_start_fails; then
+  new_case rdma_service_start_fails
+  mkdir -p "$R/lib/modules/$KV_NEW/build"
+  touch "$S/have_module" "$S/dkms_done" "$S/start_fail"
+  run_inst --yes --role worker --only rdma
+  check "exit 2, not 1" rc_is 2
+  check "explains" out_has "find out why spule-usb4-rdma.service failed"
   end_case
 fi
 
@@ -651,6 +738,53 @@ if want service_units; then
   end_case
 fi
 
+if want service_tp2_waits_for_rdma; then
+  new_case service_tp2_waits_for_rdma
+  mkdir -p "$H/.local/bin" "$T/model"
+  printf '#!/bin/sh\n' >"$H/.local/bin/spule"; chmod +x "$H/.local/bin/spule"
+  echo '{}' >"$T/model/config.json"
+  run_inst --yes --role leader --peer node2 --only service --model-dir "$T/model"
+  check "no devices: not started" not_called '^systemctl --user restart'
+  check "no devices: manual step" out_has "once ibv_devices lists usb4_rdma* on both nodes"
+  check "context note for the worker" out_has "./install.sh --role worker --max-context 1048576"
+  mkdir -p "$R/sys/class/infiniband/usb4_rdma0"
+  touch "$S/healthy"
+  : >"$S/calls"
+  run_inst --yes --role leader --peer node2 --only service --model-dir "$T/model"
+  check "devices: started" called '^systemctl --user restart spule.service'
+  check "saved context: no note" out_lacks "./install.sh --role worker --max-context"
+  end_case
+fi
+
+if want service_crash_loop; then
+  new_case service_crash_loop
+  mkdir -p "$H/.local/bin" "$T/model"
+  printf '#!/bin/sh\n' >"$H/.local/bin/spule"; chmod +x "$H/.local/bin/spule"
+  echo '{}' >"$T/model/config.json"
+  touch "$S/crashloop"
+  run_inst --yes --role single --only service --model-dir "$T/model"
+  check "exit 1" rc_is 1
+  check "reports the crash" out_has "spule.service failed to start"
+  end_case
+fi
+
+if want service_restart_after_rebuild; then
+  new_case service_restart_after_rebuild
+  mkdir -p "$H/.local/bin" "$T/model"
+  printf '#!/bin/sh\n' >"$H/.local/bin/spule"; chmod +x "$H/.local/bin/spule"
+  echo '{}' >"$T/model/config.json"
+  touch "$S/healthy" "$S/active"
+  run_inst --yes --role single --only service --model-dir "$T/model"
+  : >"$S/calls"
+  run_inst --yes --role single --only service --model-dir "$T/model"
+  check "unchanged: no restart" not_called '^systemctl --user restart'
+  check "unchanged: running" out_has "spule.service is running"
+  : >"$S/calls"
+  run_inst --yes --role single --only build,service --model-dir "$T/model"
+  check "new binary: restart" called '^systemctl --user restart spule.service'
+  end_case
+fi
+
 if want service_64gb_node; then
   new_case service_64gb_node
   echo "MemTotal:       63000000 kB" >"$R/proc/meminfo"
@@ -727,6 +861,8 @@ if [ "$1" = thunderbolt_ibverbs ]; then
   mkdir -p "$SPULE_SYSFS/module/thunderbolt_ibverbs/parameters"
   v=N; case "$*" in *dmabuf_verbs=1*) v=Y ;; esac
   echo $v >"$SPULE_SYSFS/module/thunderbolt_ibverbs/parameters/dmabuf_verbs"
+  n="(null)"; case "$*" in *roce_netdev=tbv0*) n=tbv0 ;; esac
+  echo "$n" >"$SPULE_SYSFS/module/thunderbolt_ibverbs/parameters/roce_netdev"
   echo 0 >"$SPULE_SYSFS/module/thunderbolt_ibverbs/refcnt"
 fi
 EOF
@@ -766,6 +902,14 @@ EOF
   check "match: no reload" not_called '^(rmmod|modprobe thunderbolt_ibverbs)'
   check "match: exit 0" rc_is 0
 
+  : >"$S/calls"
+  echo "(null)" >"$sys/module/thunderbolt_ibverbs/parameters/roce_netdev"
+  echo 0 >"$sys/module/thunderbolt_ibverbs/refcnt"
+  OUT=$(hrun up); RC=$?
+  check "no roce_netdev idle: reloaded" called '^rmmod thunderbolt_ibverbs'
+  check "no roce_netdev idle: tbv0 now" test "$(cat "$sys/module/thunderbolt_ibverbs/parameters/roce_netdev")" == tbv0
+
+  echo 2 >"$sys/module/thunderbolt_ibverbs/refcnt"
   OUT=$(hrun down); RC=$?
   check "down busy: refused" rc_is 1
   echo 0 >"$sys/module/thunderbolt_ibverbs/refcnt"

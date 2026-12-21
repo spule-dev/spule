@@ -69,9 +69,9 @@ What it does, skipping whatever is already in place:
 - installs ROCm if it is missing (10.1 on Ubuntu 26.04, 7.2.4 on 24.04; no kernel driver), adds you to the `render`/`video` groups, and offers the GTT kernel parameters so the GPU can use most of the RAM
 - builds `core/` and `app/`, installs `~/.local/bin/spule` (ROCm found through its `RUNPATH`) and runs `spule inspect --hip-selftest`
 - downloads NemoChonk-Nano-95B-A7B `sc_4.12bpw` (~49 GiB, after showing the size) and creates a systemd user service with settings for your RAM (`TP=1` needs 128 GB)
-- for `TP=2`, run it on both machines (`--role leader --peer <node2>` on node 1, `--role worker` on node 2): it installs the donnerkeule driver (DKMS), builds the `usb4_rdma` libibverbs provider, sets up the module options and the `tbv0` netdev as a boot service, and runs `spule_test_rdma` between the nodes. `TP=2` needs Linux 7.2 or newer; with an older kernel the installer explains how to get one.
+- for `TP=2`, run it on both machines (`--role leader --peer <node2>` on node 1, `--role worker` on node 2): it installs the donnerkeule driver (DKMS, from a tested commit; a reboot follows), builds the `usb4_rdma` libibverbs provider from a checksum-verified rdma-core release, sets up the module options and the `tbv0` netdev as a boot service, and runs `spule_test_rdma` between the nodes. Both nodes need the same context length (`--max-context`); the installer asks for it. `TP=2` needs Linux 7.2 or newer; with an older kernel the installer explains how to get one.
 
-Re-running is safe. `--yes` answers all questions for automation; `./install.sh --help` lists all options. Exit status 2 means the installer finished but left manual steps (a reboot, a re-login, the other node), listed at the end. The sections below describe the same steps for a manual installation.
+Re-running is safe. `--yes` answers all questions for automation (together with `--role`); `./install.sh --help` lists all options. Exit status 2 means the installer finished but left manual steps (a reboot, a re-login, the other node), listed at the end. The sections below describe the same steps for a manual installation.
 
 ### Requirements
 
