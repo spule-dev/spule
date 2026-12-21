@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -35,11 +36,48 @@ void print_usage(const char* prog) {
         "          [--run-model <dir>] [--prompt-tokens <csv>] [--prompt-file <path>] [--prefill-len <N>]\n"
         "          [--max-tokens <N>] [--max-context <N>] [--mtp <drafts>] [--prefix-cache-len <N>]\n"
         "          [--eos-token <id>] [--kv-fp16] [--verify-mtp] [--test-fork] [--test-reseed]\n"
-        "          [--test-stop]\n"
+        "          [--test-stop] [--temperature <T>] [--min-p <P>] [--top-k <K>] [--top-p <P>]\n"
+        "          [--seed <S>]\n"
         "          [--enable-vision] [--image-ppm <path>]\n"
         "          [--world-size <1|2>] [--rank <0|1>] [--rdma-peer <host:port|:port>]\n"
         "          [--rdma-rails <N>] [--worker] [--repeat <N>]\n",
         prog);
+}
+
+// Sampling flags must parse completely: no sign, no leading space, no trailing junk, in range.
+bool parse_flag_float(const char* name, const char* arg, float max_value, float& out) {
+    if (arg[0] == '\0' || std::isspace(static_cast<unsigned char>(arg[0])) || arg[0] == '-' ||
+        arg[0] == '+') {
+        std::fprintf(stderr, "Invalid %s: %s\n", name, arg);
+        return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const float val = std::strtof(arg, &end);
+    if (errno == ERANGE || end == arg || *end != '\0' || !std::isfinite(val) || val > max_value) {
+        std::fprintf(stderr, "Invalid %s: %s\n", name, arg);
+        return false;
+    }
+    out = val;
+    return true;
+}
+
+bool parse_flag_u64(const char* name, const char* arg, uint64_t max_value, uint64_t& out) {
+    if (arg[0] == '\0' || std::isspace(static_cast<unsigned char>(arg[0])) || arg[0] == '-' ||
+        arg[0] == '+') {
+        std::fprintf(stderr, "Invalid %s: %s\n", name, arg);
+        return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long val = std::strtoull(arg, &end, 10);
+    if (errno == ERANGE || end == arg || *end != '\0' ||
+        val > static_cast<unsigned long long>(max_value)) {
+        std::fprintf(stderr, "Invalid %s: %s\n", name, arg);
+        return false;
+    }
+    out = static_cast<uint64_t>(val);
+    return true;
 }
 
 int run_probe() {
@@ -329,6 +367,12 @@ struct RunModelOptions {
     bool test_stop = false;  // --verify-mtp: the MTP run stops at its most frequent token
     bool enable_vision = false;
     bool worker = false;
+    // Sampling of the measured decode (--temperature etc.); greedy by default.
+    float temperature = 0.0f;
+    float min_p = 0.0f;
+    float top_p = 1.0f;
+    uint32_t top_k = 0u;
+    uint64_t seed = 0u;
 };
 
 struct LoadedPpm {
@@ -536,6 +580,7 @@ int run_decode_once(
     bool test_fork,
     bool test_reseed,
     int64_t stop_token,
+    const SpuleSamplingParams& base_sparams,
     std::vector<uint32_t>& out_tokens,
     SpuleDecodeStats& total_stats,
     double& wall_decode_ms,
@@ -588,8 +633,7 @@ int run_decode_once(
         }
     }
 
-    SpuleSamplingParams sparams{};
-    spule_sampling_params_init(&sparams);
+    SpuleSamplingParams sparams = base_sparams;
     if (stop_token >= 0) {
         sparams.n_stop_tokens = 1u;
         sparams.stop_tokens[0] = static_cast<uint32_t>(stop_token);
@@ -802,6 +846,11 @@ int run_model(const RunModelOptions& opt) {
         images.push_back(im);
     }
 
+    if (opt.verify_mtp && opt.mtp_drafts > 0 && opt.temperature > 0.0f) {
+        std::fprintf(stderr, "--verify-mtp compares greedy outputs; drop --temperature\n");
+        return 2;
+    }
+
     if (opt.worker) {
         auto run_worker_once = [&](uint32_t drafts) -> int {
             SpuleEngineConfig cfg{};
@@ -828,6 +877,22 @@ int run_model(const RunModelOptions& opt) {
             return run_worker_once(opt.mtp_drafts);
         }
         return run_worker_once(opt.mtp_drafts);
+    }
+
+    SpuleSamplingParams sparams{};
+    spule_sampling_params_init(&sparams);
+    sparams.temperature = opt.temperature;
+    sparams.min_p = opt.min_p;
+    sparams.top_p = opt.top_p;
+    sparams.top_k = opt.top_k;
+    sparams.seed = opt.seed;
+    if (sparams.temperature > 0.0f) {
+        std::printf("run-model sampling: temperature=%g min_p=%g top_p=%g top_k=%u seed=%llu\n",
+                    static_cast<double>(sparams.temperature), static_cast<double>(sparams.min_p),
+                    static_cast<double>(sparams.top_p), sparams.top_k,
+                    static_cast<unsigned long long>(sparams.seed));
+    } else {
+        std::printf("run-model sampling: greedy\n");
     }
 
     auto exec_cfg = [&](uint32_t drafts, bool test_fork, bool test_reseed, int64_t stop_token,
@@ -874,8 +939,8 @@ int run_model(const RunModelOptions& opt) {
             uint32_t decode_steps = 0;
             rc = run_decode_once(
                 engine, prompt, images, opt.max_tokens, opt.prefix_cache_len, opt.eos_token,
-                test_fork && rep == 0, test_reseed && rep == 0, stop_token, out_toks, stats,
-                wall_dec_ms, decode_steps);
+                test_fork && rep == 0, test_reseed && rep == 0, stop_token, sparams, out_toks,
+                stats, wall_dec_ms, decode_steps);
             if (rc != 0) break;
             // Later repeats run on sessions made from recycled buffers: same tokens.
             if (rep == 0) {
@@ -1059,6 +1124,23 @@ int main(int argc, char** argv) {
             run_opt.worker = true;
             run_opt.world_size = 2u;
             run_opt.rank = 1u;
+        } else if (std::strcmp(argv[i], "--temperature") == 0 && i + 1 < argc) {
+            if (!parse_flag_float("--temperature", argv[++i], 1.0e4f, run_opt.temperature)) return 2;
+        } else if (std::strcmp(argv[i], "--min-p") == 0 && i + 1 < argc) {
+            if (!parse_flag_float("--min-p", argv[++i], 1.0f, run_opt.min_p)) return 2;
+        } else if (std::strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) {
+            if (!parse_flag_float("--top-p", argv[++i], 1.0f, run_opt.top_p)) return 2;
+        } else if (std::strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) {
+            uint64_t k = 0;
+            if (!parse_flag_u64("--top-k", argv[++i], std::numeric_limits<uint32_t>::max(), k)) {
+                return 2;
+            }
+            run_opt.top_k = static_cast<uint32_t>(k);
+        } else if (std::strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
+            if (!parse_flag_u64("--seed", argv[++i], std::numeric_limits<uint64_t>::max(),
+                                run_opt.seed)) {
+                return 2;
+            }
         } else if (std::strcmp(argv[i], "--repeat") == 0 && i + 1 < argc) {
             const unsigned long rep = std::strtoul(argv[++i], nullptr, 10);
             run_opt.repeat = rep > 0 ? static_cast<uint32_t>(rep) : 1u;

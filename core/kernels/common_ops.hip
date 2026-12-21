@@ -9,12 +9,14 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace spule::kernels {
 namespace {
@@ -1554,6 +1556,53 @@ __global__ void argmax_conf_stage2_kernel(const float* __restrict__ block_max,
     }
 }
 
+// ---------------- min_p Sampling Candidates ----------------
+// Grid (blocks, n_rows). Candidates are rare (min_p keeps the tokens within a few nats of the
+// maximum), so each one takes a slot with a plain atomic on its row count.
+__global__ __launch_bounds__(256) void min_p_candidates_kernel(const float* __restrict__ logits,
+                                                               int vocab,
+                                                               std::size_t row_stride,
+                                                               MinPRows rows,
+                                                               std::uint32_t id_base,
+                                                               std::uint32_t cap,
+                                                               MinPCand* __restrict__ out) {
+    const int row = static_cast<int>(blockIdx.y);
+    const float* lr = logits + static_cast<std::size_t>(row) * row_stride;
+    const float thresh = rows.thresh[row];
+    const int force = rows.force[row];
+    MinPCand* blk = out + static_cast<std::size_t>(row) * (static_cast<std::size_t>(cap) + 1u);
+    std::uint32_t* count = &blk[0].id;
+    MinPCand* cands = blk + 1;
+
+    // One atomic per wave: the kept lanes take consecutive slots in lane order. Every lane of a
+    // wave runs the same iterations, so the ballot always covers the whole wave.
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const std::uint32_t lanes_below = (1u << lane) - 1u;
+    const int stride = static_cast<int>(gridDim.x * blockDim.x);
+    for (int base = static_cast<int>(blockIdx.x * blockDim.x + (threadIdx.x & ~31u)); base < vocab;
+         base += stride) {
+        const int i = base + lane;
+        float v = 0.0f;
+        bool keep = false;
+        if (i < vocab) {
+            v = lr[i];
+            keep = (!isnan(v) && v >= thresh) || i == force;
+        }
+        const std::uint32_t mask = static_cast<std::uint32_t>(__ballot(keep));
+        if (mask == 0u) continue;
+        const int leader = __ffs(mask) - 1;
+        std::uint32_t first = 0u;
+        if (lane == leader) first = atomicAdd(count, static_cast<std::uint32_t>(__popc(mask)));
+        first = __shfl(first, leader, 32);
+        if (keep) {
+            const std::uint32_t slot = first + static_cast<std::uint32_t>(__popc(mask & lanes_below));
+            if (slot < cap) {
+                cands[slot] = MinPCand{id_base + static_cast<std::uint32_t>(i), v};
+            }
+        }
+    }
+}
+
 bool ptr_aligned_16(const void* p) {
     return p != nullptr && (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
 }
@@ -2692,6 +2741,29 @@ bool launch_moe_route_topk(const float* logits,
                        bias_on_logits,
                        norm_weights,
                        weights_scale);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool launch_min_p_candidates(const float* logits,
+                             int vocab,
+                             std::size_t row_stride,
+                             int n_rows,
+                             const MinPRows& rows,
+                             std::uint32_t id_base,
+                             std::uint32_t cap,
+                             MinPCand* out,
+                             hipStream_t stream) {
+    constexpr int kMaxBlocks = 64;
+    if (!logits || !out || vocab <= 0 || n_rows <= 0 || n_rows > kMinPMaxRows || cap == 0u ||
+        row_stride < static_cast<std::size_t>(vocab) ||
+        vocab > std::numeric_limits<int>::max() - kMaxBlocks * 256 ||
+        static_cast<std::uint64_t>(id_base) + static_cast<std::uint64_t>(vocab) >
+            (std::uint64_t{1} << 32)) {
+        return false;
+    }
+    const int blocks = std::min(kMaxBlocks, (vocab + 255) / 256);
+    hipLaunchKernelGGL(min_p_candidates_kernel, dim3(blocks, n_rows), dim3(256), 0, stream,
+                       logits, vocab, row_stride, rows, id_base, cap, out);
     return hipGetLastError() == hipSuccess;
 }
 

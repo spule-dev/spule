@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -271,6 +272,160 @@ int test_262k_speed() {
     return 0;
 }
 
+// The engine's min_p device filter: the per-shard arg-max (smallest ID among equal maxima) merged
+// across shards, the candidate threshold, then build_min_p_dist_from_cands on the candidates in
+// arbitrary order must reproduce build_filtered_dist on the full logits bit for bit.
+int min_p_cands_case(const char* name,
+                     const std::vector<float>& logits,
+                     const SpuleSamplingParams& params,
+                     size_t n0,
+                     std::mt19937& rng) {
+    const size_t n1 = logits.size() - n0;
+    SamplingScratch sc;
+    FilteredDist ref;
+    build_filtered_dist(logits.data(), n0, n1 > 0u ? logits.data() + n0 : nullptr, n1, params, sc, ref);
+
+    struct ShardMax {
+        uint32_t id;
+        float val;
+    };
+    auto shard_max = [&](size_t begin, size_t end) {
+        ShardMax m{static_cast<uint32_t>(begin), -std::numeric_limits<float>::infinity()};
+        bool found = false;
+        for (size_t i = begin; i < end; ++i) {
+            const float v = logits[i];
+            if (std::isnan(v)) continue;
+            if (!found || v > m.val) {
+                m = ShardMax{static_cast<uint32_t>(i), v};
+                found = true;
+            }
+        }
+        return m;
+    };
+    ShardMax g = shard_max(0u, n0);
+    if (n1 > 0u) {
+        const ShardMax o = shard_max(n0, logits.size());
+        if (o.val > g.val || (o.val == g.val && o.id < g.id)) g = o;
+    }
+    if (!min_p_max_usable(g.val, params)) {
+        std::printf("  min_p cands %-28s: fallback (max not usable)\n", name);
+        return 0;
+    }
+    const float thresh = min_p_candidate_threshold(g.val, params);
+    std::vector<LogitCand> cands;
+    for (size_t i = 0; i < logits.size(); ++i) {
+        const float v = logits[i];
+        if ((!std::isnan(v) && v >= thresh) || i == g.id) {
+            cands.push_back(LogitCand{static_cast<uint32_t>(i), v});
+        }
+    }
+    std::shuffle(cands.begin(), cands.end(), rng);
+    const size_t n_cands = cands.size();
+    FilteredDist got;
+    build_min_p_dist_from_cands(cands, g.id, g.val, params, got);
+
+    CHECK(got.ids == ref.ids);
+    CHECK(got.probs.size() == ref.probs.size());
+    for (size_t i = 0; i < got.probs.size(); ++i) {
+        CHECK(std::memcmp(&got.probs[i], &ref.probs[i], sizeof(double)) == 0);
+    }
+    std::printf("  min_p cands %-28s: PASS (candidates=%zu support=%zu)\n", name, n_cands,
+                got.ids.size());
+    return 0;
+}
+
+int test_min_p_candidates() {
+    std::mt19937 rng(4242u);
+    std::normal_distribution<float> normal(0.0f, 3.0f);
+    constexpr size_t V = 262144u;
+    std::vector<float> logits(V);
+    SpuleSamplingParams p{};
+    spule_sampling_params_init(&p);
+
+    const float temps[] = {1.0f, 0.7f, 1.6f};
+    const float min_ps[] = {0.005f, 0.05f, 0.4f};
+    int n = 0;
+    for (float t : temps) {
+        for (float mp : min_ps) {
+            for (float& x : logits) x = normal(rng);
+            p.temperature = t;
+            p.min_p = mp;
+            char name[64];
+            std::snprintf(name, sizeof(name), "normal T=%.1f min_p=%.3f", t, mp);
+            if (min_p_cands_case(name, logits, p, (n++ % 2 == 0) ? V / 2u : V, rng) != 0) return 1;
+        }
+    }
+
+    p.temperature = 1.0f;
+    p.min_p = 0.005f;
+    // Peaked: one dominant token, maximum in the second shard.
+    for (float& x : logits) x = normal(rng);
+    logits[200001] = 40.0f;
+    if (min_p_cands_case("peaked, max in shard 1", logits, p, V / 2u, rng) != 0) return 1;
+    // Ties at the maximum across both shards (the smaller ID wins), NaN and -inf entries.
+    for (float& x : logits) x = normal(rng);
+    logits[7] = 25.0f;
+    logits[150000] = 25.0f;
+    logits[150001] = 25.0f;
+    for (size_t i = 0; i < V; i += 97u) logits[i + 1u] = std::numeric_limits<float>::quiet_NaN();
+    for (size_t i = 0; i < V; i += 89u) logits[i + 2u] = -std::numeric_limits<float>::infinity();
+    if (min_p_cands_case("ties across shards + NaN/-inf", logits, p, V / 2u, rng) != 0) return 1;
+    // Entries exactly at the candidate threshold must be kept.
+    for (float& x : logits) x = normal(rng) - 10.0f;
+    logits[1000] = 12.0f;
+    const float th = min_p_candidate_threshold(12.0f, p);
+    logits[2000] = th;
+    logits[140000] = th;
+    logits[3000] = std::nextafter(th, -std::numeric_limits<float>::infinity());
+    if (min_p_cands_case("entries at the threshold", logits, p, V / 2u, rng) != 0) return 1;
+    // Shard 0 all NaN: the maximum comes from shard 1.
+    for (size_t i = 0; i < V / 2u; ++i) logits[i] = std::numeric_limits<float>::quiet_NaN();
+    for (size_t i = V / 2u; i < V; ++i) logits[i] = normal(rng);
+    if (min_p_cands_case("shard 0 all NaN", logits, p, V / 2u, rng) != 0) return 1;
+    // All -inf, or a +inf maximum: no usable maximum (the engine samples from the full logits).
+    const float inf = std::numeric_limits<float>::infinity();
+    std::fill(logits.begin(), logits.end(), -inf);
+    if (min_p_cands_case("all -inf", logits, p, V / 2u, rng) != 0) return 1;
+    for (float& x : logits) x = normal(rng);
+    logits[123] = inf;
+    if (min_p_cands_case("+inf maximum", logits, p, V / 2u, rng) != 0) return 1;
+    CHECK(!min_p_max_usable(inf, p));
+    CHECK(!min_p_max_usable(-inf, p));
+    CHECK(!min_p_max_usable(std::numeric_limits<float>::quiet_NaN(), p));
+    CHECK(min_p_max_usable(3.0f, p));
+    // min_p = 1 keeps only ties of the maximum; the candidate slack lets a near-tie through
+    // to the exact cut, which drops it.
+    p.min_p = 1.0f;
+    for (float& x : logits) x = normal(rng);
+    logits[10] = 30.0f;
+    logits[200000] = 30.0f;
+    logits[11] = std::nextafter(30.0f, -inf);
+    if (min_p_cands_case("min_p=1, ties and a near-tie", logits, p, V / 2u, rng) != 0) return 1;
+    // A small temperature narrows the cut to a sliver below the maximum.
+    p.min_p = 0.005f;
+    p.temperature = 0.05f;
+    for (float& x : logits) x = normal(rng);
+    logits[777] = 12.0f;
+    logits[150777] = 11.9f;
+    logits[778] = 11.85f;
+    if (min_p_cands_case("T=0.05", logits, p, V / 2u, rng) != 0) return 1;
+    p.temperature = 1.0f;
+
+    // The device filter applies to the min_p-only configuration alone.
+    p.top_k = 40u;
+    CHECK(!is_min_p_only(p, V));
+    p.top_k = 0u;
+    p.top_p = 0.9f;
+    CHECK(!is_min_p_only(p, V));
+    p.top_p = 1.0f;
+    p.min_p = 0.0f;
+    CHECK(!is_min_p_only(p, V));
+    p.min_p = 0.005f;
+    p.top_k = static_cast<uint32_t>(V);  // top_k >= vocab is no top_k
+    CHECK(is_min_p_only(p, V));
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -278,6 +433,7 @@ int main() {
     if (test_distribution_parity() != 0) return 1;
     if (test_speculative_sampling_exactness() != 0) return 1;
     if (test_262k_speed() != 0) return 1;
+    if (test_min_p_candidates() != 0) return 1;
     std::printf("test_sampling_speculative: ALL PASS\n");
     return 0;
 }

@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -650,6 +651,90 @@ bool test_local_two_rank_comm() {
     return true;
 }
 
+// Sampled decode for the parity check: min_p alone (the model card's defaults) and a flat
+// configuration whose candidates overflow the min_p device filter's cap, each for N=1 and MTP3.
+constexpr int kSampledRuns = 4;
+constexpr uint32_t kSampledTokens = 32;
+using SampledTokens = std::array<std::array<std::vector<uint32_t>, 2>, kSampledRuns>;
+
+struct SampledRun {
+    const char* name;
+    SpuleSamplingParams params;
+    uint32_t max_out;
+};
+
+std::array<SampledRun, kSampledRuns> sampled_runs() {
+    SpuleSamplingParams min_p{};
+    spule_sampling_params_init(&min_p);
+    min_p.temperature = 1.0f;
+    min_p.min_p = 0.005f;
+    min_p.seed = 1234u;
+    SpuleSamplingParams flat = min_p;
+    flat.temperature = 4.0f;
+    flat.min_p = 0.0001f;
+    flat.seed = 99u;
+    return {SampledRun{"min_p N=1", min_p, 1u}, SampledRun{"min_p MTP3", min_p, 4u},
+            SampledRun{"flat N=1", flat, 1u}, SampledRun{"flat MTP3", flat, 4u}};
+}
+
+// Each run samples kSampledTokens on a fresh fork of base, once through the min_p device filter
+// ([run][0]) and once from the full logits ([run][1]). Every rank of a TP group makes the same
+// calls in the same order.
+bool run_sampled(spule::models::NemoChonkEngine& eng,
+                 const spule::models::NemoChonkSession& base,
+                 SampledTokens& out,
+                 std::string& err) {
+    const auto runs = sampled_runs();
+    for (int run = 0; run < kSampledRuns; ++run) {
+        for (int mode = 0; mode < 2; ++mode) {
+            eng.set_sample_host(mode == 1);
+            std::unique_ptr<spule::models::NemoChonkSession> s;
+            if (eng.fork_session(base, s, err) != SPULE_OK) return false;
+            std::vector<uint32_t>& toks = out[run][mode];
+            while (toks.size() < kSampledTokens) {
+                uint32_t buf[8] = {};
+                uint32_t n_out = 0;
+                if (eng.decode_step(*s, runs[run].params, buf, runs[run].max_out, &n_out, nullptr,
+                                    nullptr, err) != SPULE_OK) {
+                    return false;
+                }
+                for (uint32_t i = 0; i < n_out && toks.size() < kSampledTokens; ++i) {
+                    toks.push_back(buf[i]);
+                }
+            }
+        }
+    }
+    eng.set_sample_host(false);
+    return true;
+}
+
+// The filter must sample what the full logits sample, and the flat runs must have exercised
+// the overflow fallback.
+bool check_sampled(const char* what,
+                   const SampledTokens& toks,
+                   const spule::models::NemoChonkEngine::MinPFilterCounts& counts) {
+    const auto runs = sampled_runs();
+    for (int run = 0; run < kSampledRuns; ++run) {
+        if (toks[run][0] != toks[run][1]) {
+            std::fprintf(stderr, "FAIL %s sampled %s: min_p device filter vs full logits differ\n",
+                         what, runs[run].name);
+            return false;
+        }
+    }
+    if (counts.filtered == 0u || counts.overflow == 0u) {
+        std::fprintf(stderr, "FAIL %s sampled: filter calls=%llu overflow=%llu (want both > 0)\n",
+                     what, static_cast<unsigned long long>(counts.filtered),
+                     static_cast<unsigned long long>(counts.overflow));
+        return false;
+    }
+    std::printf("%s sampled: filter == full logits on %d runs x %u tokens (filter calls=%llu "
+                "full=%llu overflow=%llu)\n",
+                what, kSampledRuns, kSampledTokens, static_cast<unsigned long long>(counts.filtered),
+                static_cast<unsigned long long>(counts.full),
+                static_cast<unsigned long long>(counts.overflow));
+    return true;
+}
+
 bool run_real_model_parity(const std::string& model_path, bool wire_bf16, uint32_t n_gen) {
     const std::vector<uint32_t> prompt = {
         1, 22478, 1278, 1084, 349, 1032, 3488, 1317, 1032, 13442, 1032, 4125, 1317, 6864, 1032, 1692
@@ -666,6 +751,7 @@ bool run_real_model_parity(const std::string& model_path, bool wire_bf16, uint32
 
     // 1. Run TP=1 baseline (both N=1 greedy and MTP3 greedy via forked session) and free GPU memory before TP=2.
     std::vector<uint32_t> tp1_n1, tp1_mtp;
+    SampledTokens tp1_sampled;
     {
         spule::models::NemoChonkEngine eng1;
         std::string err;
@@ -686,6 +772,11 @@ bool run_real_model_parity(const std::string& model_path, bool wire_bf16, uint32
             std::fprintf(stderr, "FAIL TP=1 fork: %s\n", err.c_str());
             return false;
         }
+        if (!run_sampled(eng1, *s1, tp1_sampled, err)) {
+            std::fprintf(stderr, "FAIL TP=1 sampled decode: %s\n", err.c_str());
+            return false;
+        }
+        if (!check_sampled("TP=1", tp1_sampled, eng1.min_p_filter_counts())) return false;
         SpuleSamplingParams greedy{};
         greedy.temperature = 0.0f;
         greedy.repeat_penalty = 1.0f;
@@ -714,6 +805,8 @@ bool run_real_model_parity(const std::string& model_path, bool wire_bf16, uint32
     // 2. Run 2-rank TP=2 in-process on M1 (2 threads, ~24 GiB each = ~48 GiB total).
     auto [c0, c1] = spule::dist::make_local_two_rank_comms(wire_bf16);
     std::vector<uint32_t> tp2_n1[2], tp2_mtp[2], tp2_stoch[2];
+    SampledTokens tp2_sampled[2];
+    spule::models::NemoChonkEngine::MinPFilterCounts tp2_counts[2];
     bool ok[2] = {false, false};
     std::string errs[2];
     uint64_t wb[2] = {0, 0};
@@ -722,11 +815,12 @@ bool run_real_model_parity(const std::string& model_path, bool wire_bf16, uint32
         spule::models::NemoChonkEngine eng;
         if (eng.load(cfg, errs[r], comm) != SPULE_OK) return;
         wb[r] = eng.weight_bytes();
-        std::unique_ptr<spule::models::NemoChonkSession> s, sf, ss;
+        std::unique_ptr<spule::models::NemoChonkSession> s, sf, ss, sb;
         if (eng.create_session(s, errs[r]) != SPULE_OK ||
             eng.prefill(*s, prompt.data(), prompt.size(), nullptr, nullptr, errs[r]) != SPULE_OK ||
             eng.fork_session(*s, sf, errs[r]) != SPULE_OK ||
-            eng.fork_session(*s, ss, errs[r]) != SPULE_OK) {
+            eng.fork_session(*s, ss, errs[r]) != SPULE_OK ||
+            eng.fork_session(*s, sb, errs[r]) != SPULE_OK) {
             return;
         }
         SpuleSamplingParams greedy{};
@@ -765,6 +859,8 @@ bool run_real_model_parity(const std::string& model_path, bool wire_bf16, uint32
             }
             tp2_stoch[r].push_back(out[0]);
         }
+        if (!run_sampled(eng, *sb, tp2_sampled[r], errs[r])) return;
+        tp2_counts[r] = eng.min_p_filter_counts();
         ok[r] = true;
     };
 
@@ -783,9 +879,28 @@ bool run_real_model_parity(const std::string& model_path, bool wire_bf16, uint32
                 static_cast<double>(wb[0]) / (1024.0 * 1024.0 * 1024.0),
                 static_cast<double>(wb[1]) / (1024.0 * 1024.0 * 1024.0));
 
-    if (tp2_n1[0] != tp2_n1[1] || tp2_mtp[0] != tp2_mtp[1] || tp2_stoch[0] != tp2_stoch[1]) {
+    if (tp2_n1[0] != tp2_n1[1] || tp2_mtp[0] != tp2_mtp[1] || tp2_stoch[0] != tp2_stoch[1] ||
+        tp2_sampled[0] != tp2_sampled[1]) {
         std::fprintf(stderr, "FAIL TP=2 rank 0 vs rank 1 token divergence!\n");
         return false;
+    }
+    if (tp2_counts[0].filtered != tp2_counts[1].filtered ||
+        tp2_counts[0].full != tp2_counts[1].full ||
+        tp2_counts[0].overflow != tp2_counts[1].overflow) {
+        std::fprintf(stderr, "FAIL TP=2 ranks took different min_p filter paths\n");
+        return false;
+    }
+    if (!check_sampled("TP=2", tp2_sampled[0], tp2_counts[0])) return false;
+    {
+        // Informational: TP=1 and TP=2 logits differ in rounding, so a sample may flip.
+        size_t same = 0, total = 0;
+        for (int run = 0; run < kSampledRuns; ++run) {
+            for (uint32_t i = 0; i < kSampledTokens; ++i) {
+                same += tp2_sampled[0][run][0][i] == tp1_sampled[run][0][i] ? 1u : 0u;
+                ++total;
+            }
+        }
+        std::printf("Sampled TP=1 vs TP=2: %zu/%zu tokens equal\n", same, total);
     }
     uint32_t match_n1 = 0, match_mtp = 0;
     for (uint32_t i = 0; i < n_gen; ++i) {

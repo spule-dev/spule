@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
+#include <limits>
 #include <vector>
 
 #include "kernels/comm_ops.hpp"
@@ -2423,6 +2425,187 @@ bool test_rdma_stream_launch_validation() {
     return ok;
 }
 
+// Runs launch_min_p_candidates on n_rows rows of h (row_stride floats apart) for each cap and
+// checks the counts, every written entry and, where the count fits the cap, the exact set.
+bool min_p_cands_case(const char* name,
+                      const std::vector<float>& h,
+                      int vocab,
+                      size_t row_stride,
+                      int n_rows,
+                      const MinPRows& rows,
+                      uint32_t id_base,
+                      std::initializer_list<uint32_t> caps) {
+    uint32_t max_cap = 0u;
+    for (uint32_t cap : caps) max_cap = std::max(max_cap, cap);
+    DevBuf<float> d_logits;
+    DevBuf<MinPCand> d_out;
+    CHECK(d_logits.upload(h) && d_out.alloc(static_cast<size_t>(n_rows) * (max_cap + 1u)));
+    for (uint32_t cap : caps) {
+        const size_t entries = static_cast<size_t>(n_rows) * (cap + 1u);
+        HIP_OK(hipMemset(d_out.ptr, 0, entries * sizeof(MinPCand)));
+        CHECK(launch_min_p_candidates(d_logits.ptr, vocab, row_stride, n_rows, rows, id_base, cap,
+                                      d_out.ptr, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        std::vector<MinPCand> out(entries);
+        HIP_OK(hipMemcpy(out.data(), d_out.ptr, entries * sizeof(MinPCand), hipMemcpyDeviceToHost));
+        for (int r = 0; r < n_rows; ++r) {
+            const float* hr = h.data() + static_cast<size_t>(r) * row_stride;
+            std::vector<uint32_t> want;
+            for (int i = 0; i < vocab; ++i) {
+                if ((!std::isnan(hr[i]) && hr[i] >= rows.thresh[r]) || i == rows.force[r]) {
+                    want.push_back(id_base + static_cast<uint32_t>(i));
+                }
+            }
+            const MinPCand* blk = out.data() + static_cast<size_t>(r) * (cap + 1u);
+            const uint32_t count = blk[0].id;
+            if (count != want.size()) {
+                std::fprintf(stderr, "FAIL min_p candidates %s: row %d count %u, want %zu (cap=%u)\n",
+                             name, r, count, want.size(), cap);
+                return false;
+            }
+            std::vector<uint32_t> got;
+            for (uint32_t k = 0; k < std::min(count, cap); ++k) {
+                const MinPCand& c = blk[1 + k];
+                // The ID range first: a counted slot that was never written holds ID 0.
+                if (c.id < id_base || c.id - id_base >= static_cast<uint32_t>(vocab)) {
+                    std::fprintf(stderr, "FAIL min_p candidates %s: row %d entry %u out of range\n",
+                                 name, r, c.id);
+                    return false;
+                }
+                const float v = hr[c.id - id_base];
+                if (std::memcmp(&v, &c.logit, sizeof(float)) != 0) {
+                    std::fprintf(stderr, "FAIL min_p candidates %s: row %d entry %u wrong logit\n",
+                                 name, r, c.id);
+                    return false;
+                }
+                got.push_back(c.id);
+            }
+            std::sort(got.begin(), got.end());
+            if (std::adjacent_find(got.begin(), got.end()) != got.end()) {
+                std::fprintf(stderr, "FAIL min_p candidates %s: row %d duplicate entries\n", name, r);
+                return false;
+            }
+            if (count <= cap ? got != want
+                             : !std::includes(want.begin(), want.end(), got.begin(), got.end())) {
+                std::fprintf(stderr, "FAIL min_p candidates %s: row %d wrong candidates (cap=%u)\n",
+                             name, r, cap);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// launch_min_p_candidates: exact candidate set per row (logit >= threshold, never NaN, plus the
+// forced index), counts beyond the cap, odd and small vocabularies with a wider row stride, and
+// argument checks.
+bool test_min_p_candidates() {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    MinPRows rows{};
+    auto reset_rows = [&]() {
+        for (int r = 0; r < kMinPMaxRows; ++r) {
+            rows.thresh[r] = 0.0f;
+            rows.force[r] = -1;
+        }
+    };
+
+    // 1. All eight rows of an odd-sized vocabulary with a wider stride; the padding between
+    // rows lies above every threshold and must never be read.
+    {
+        constexpr int kVocab = 100003;
+        constexpr size_t kStride = 100008u;
+        constexpr int kRows = kMinPMaxRows;
+        uint64_t seed = 0x31337ull;
+        std::vector<float> h(kStride * kRows, 50.0f);
+        auto at = [&](int r, int i) -> float& { return h[static_cast<size_t>(r) * kStride + i]; };
+        for (int r = 0; r < kRows; ++r) {
+            for (int i = 0; i < kVocab; ++i) at(r, i) = rand_f32(seed, -10.0f, 10.0f);
+        }
+        reset_rows();
+        // Row 0: few candidates, a NaN above the threshold, an entry exactly at it, the last
+        // entry, and a forced index.
+        rows.thresh[0] = 9.9f;
+        at(0, 17) = nan;
+        at(0, 18) = 9.9f;
+        at(0, kVocab - 1) = 9.95f;
+        rows.force[0] = 12345;
+        // Row 1: about 3500 candidates: the exact set fits cap 4096, cap 64 overflows.
+        rows.thresh[1] = 9.3f;
+        // Row 2: nothing but the forced index, which lies below the threshold.
+        rows.thresh[2] = 100.0f;
+        rows.force[2] = 0;
+        // Row 3: about 25000 candidates, more than either cap.
+        rows.thresh[3] = 5.0f;
+        // Row 4: the forced index also passes the threshold (kept once).
+        rows.thresh[4] = 9.9f;
+        at(4, 7) = 9.99f;
+        rows.force[4] = 7;
+        // Row 5: the forced index holds NaN and is kept all the same.
+        rows.thresh[5] = 9.9f;
+        at(5, 99) = nan;
+        rows.force[5] = 99;
+        // Row 6: threshold -inf keeps every entry but the NaN ones, -inf entries included.
+        rows.thresh[6] = -inf;
+        for (int i = 0; i < kVocab; i += 7) at(6, i) = nan;
+        for (int i = 3; i < kVocab; i += 11) at(6, i) = -inf;
+        // Row 7: all NaN but one entry; a force index past the row keeps nothing extra.
+        rows.thresh[7] = 2.0f;
+        for (int i = 0; i < kVocab; ++i) at(7, i) = nan;
+        at(7, 50000) = 3.0f;
+        rows.force[7] = kVocab + 5;
+        CHECK(min_p_cands_case("8 rows", h, kVocab, kStride, kRows, rows, 131072u, {4096u, 64u}));
+        // The same rows one at a time (n_rows = 1, another ID base).
+        for (int r = 0; r < kRows; ++r) {
+            MinPRows one{};
+            one.thresh[0] = rows.thresh[r];
+            one.force[0] = rows.force[r];
+            std::vector<float> row(h.begin() + static_cast<std::ptrdiff_t>(r * kStride),
+                                   h.begin() + static_cast<std::ptrdiff_t>((r + 1) * kStride));
+            CHECK(min_p_cands_case("single row", row, kVocab, kStride, 1, one, 7u, {4096u}));
+        }
+    }
+    // 2. Vocabularies smaller than a block and than a wave.
+    {
+        uint64_t seed = 0x5151ull;
+        std::vector<float> h(2u * 40u, 50.0f);
+        for (size_t r = 0; r < 2u; ++r) {
+            for (size_t i = 0; i < 37u; ++i) h[r * 40u + i] = rand_f32(seed, -1.0f, 1.0f);
+        }
+        reset_rows();
+        rows.thresh[0] = 0.0f;  // about half of the row: overflows cap 8
+        rows.thresh[1] = 100.0f;
+        rows.force[1] = 36;     // the last entry
+        CHECK(min_p_cands_case("vocab 37", h, 37, 40u, 2, rows, 0u, {8u, 64u}));
+        std::vector<float> tiny = {0.5f, -2.0f, nan, 0.25f, -0.5f};
+        reset_rows();
+        rows.thresh[0] = -1.0f;
+        CHECK(min_p_cands_case("vocab 5", tiny, 5, 5u, 1, rows, 1000u, {1u, 8u}));
+    }
+    // 3. Argument checks; IDs up to 2^32 - 1 are fine, one more is not.
+    {
+        DevBuf<float> d_logits;
+        DevBuf<MinPCand> d_out;
+        CHECK(d_logits.upload(std::vector<float>(64, 0.0f)) && d_out.alloc(64u));
+        reset_rows();
+        const float* lg = d_logits.ptr;
+        MinPCand* o = d_out.ptr;
+        CHECK(!launch_min_p_candidates(lg, 16, 16, kMinPMaxRows + 1, rows, 0u, 4u, o, nullptr));
+        CHECK(!launch_min_p_candidates(lg, 16, 16, 0, rows, 0u, 4u, o, nullptr));
+        CHECK(!launch_min_p_candidates(lg, 16, 15, 1, rows, 0u, 4u, o, nullptr));
+        CHECK(!launch_min_p_candidates(lg, 16, 16, 1, rows, 0u, 0u, o, nullptr));
+        CHECK(!launch_min_p_candidates(nullptr, 16, 16, 1, rows, 0u, 4u, o, nullptr));
+        CHECK(!launch_min_p_candidates(lg, 16, 16, 1, rows, 0u, 4u, nullptr, nullptr));
+        CHECK(!launch_min_p_candidates(lg, 0, 16, 1, rows, 0u, 4u, o, nullptr));
+        CHECK(!launch_min_p_candidates(lg, -1, 16, 1, rows, 0u, 4u, o, nullptr));
+        CHECK(!launch_min_p_candidates(lg, 16, 16, 1, rows, 0xFFFFFFF1u, 4u, o, nullptr));
+        HIP_OK(hipMemset(o, 0, 5u * sizeof(MinPCand)));
+        CHECK(launch_min_p_candidates(lg, 16, 16, 1, rows, 0xFFFFFFF0u, 4u, o, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+    }
+    std::printf("PASS min_p sampling candidates (8 rows, small vocabularies, cap overflow, args)\n");
+    return true;
+}
 }  // namespace
 
 int main() {
@@ -2434,6 +2617,7 @@ int main() {
     if (!test_mqa_and_indexer()) return 1;
     if (!test_review_regressions()) return 1;
     if (!test_rdma_stream_launch_validation()) return 1;
+    if (!test_min_p_candidates()) return 1;
     std::printf("ALL NEMOCHONK OPS TESTS PASSED\n");
     return 0;
 }

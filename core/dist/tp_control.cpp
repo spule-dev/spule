@@ -229,6 +229,9 @@ uint64_t compute_tp_model_fingerprint(
     mix_env_flag(h, "SPULE_RDMA_FP32", false);
     mix_env_flag(h, "SPULE_RDMA_STREAM", true);
     mix_env_flag(h, "SPULE_RDMA_HOST_SYNC", false);
+    // Sampling with or without the min_p device filter issues different collectives. The extra
+    // byte also keeps builds from before the filter (other collectives) from pairing with this one.
+    mix_env_flag(h, "SPULE_SAMPLE_HOST", false);
     mix_env_str(h, "SPULE_PREFILL_CHUNK");
     mix_env_str(h, "SPULE_KV_GRANULE");
     mix_env_str(h, "SPULE_MTP_GAMMA");

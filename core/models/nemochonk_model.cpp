@@ -410,6 +410,12 @@ void NemoChonkEngine::telem_record_verify(
 
     telem_.steps += 1u;
     telem_.toks += emitted;
+    if (step_sample_path_ == 1u) {
+        telem_.sampled_fast += 1u;
+    } else if (step_sample_path_ == 2u) {
+        telem_.sampled_full += 1u;
+    }
+    step_sample_path_ = 0u;
     telem_.draft_calls += draft_calls;
     telem_.proposed += proposed;
     telem_.accepted += accepted;
@@ -517,6 +523,11 @@ void NemoChonkEngine::telem_print_and_reset() {
             cs.host_collective_ms / steps);
     }
 
+    if (telem_.sampled_fast + telem_.sampled_full > 0u) {
+        std::printf("telemetry[sampling]: min_p_device_filter=%llu full_logits=%llu\n",
+                    static_cast<unsigned long long>(telem_.sampled_fast),
+                    static_cast<unsigned long long>(telem_.sampled_full));
+    }
     std::printf("telemetry[by_verify_n]:");
     for (int n = 1; n <= kMaxVerifyTokens; ++n) {
         if (telem_.n_steps[n] == 0) continue;
@@ -715,6 +726,7 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
                std::strcmp(v, "FALSE") != 0;
     };
     profile_enabled_ = env_flag_true("SPULE_PROFILE");
+    sample_host_ = env_flag_true("SPULE_SAMPLE_HOST");
     telemetry_level_ = 0;
     if (const char* env_tel = std::getenv("SPULE_TELEMETRY")) {
         errno = 0;
@@ -1613,7 +1625,8 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
         !alloc_dev(argmax_scratch_.out_id, static_cast<size_t>(kMaxVerifyTokens), false, err) ||
         !alloc_dev(argmax_scratch_.out_prob, static_cast<size_t>(kMaxVerifyTokens), false, err) ||
         !alloc_dev(argmax_scratch_.out_max, static_cast<size_t>(kMaxVerifyTokens), false, err) ||
-        !alloc_dev(argmax_scratch_.out_sum, static_cast<size_t>(kMaxVerifyTokens), false, err)) {
+        !alloc_dev(argmax_scratch_.out_sum, static_cast<size_t>(kMaxVerifyTokens), false, err) ||
+        !alloc_dev(d_min_p_buf_, static_cast<size_t>(kMaxVerifyTokens) * kMinPRowEntries, false, err)) {
         return false;
     }
 
@@ -5101,21 +5114,23 @@ bool NemoChonkEngine::read_argmax_conf_batch(
     float local_max[kMaxVerifyTokens] = {};
     float local_sum[kMaxVerifyTokens] = {};
     const bool need_merge = (tp_size_ > 1u);
-    if (hipMemcpyAsync(local_ids, argmax_scratch_.out_id,
+    const bool queued =
+        hipMemcpyAsync(local_ids, argmax_scratch_.out_id,
                        static_cast<size_t>(n_rows) * sizeof(int32_t),
-                       hipMemcpyDeviceToHost, stream_) != hipSuccess ||
-        ((!need_merge && out_probs != nullptr) &&
+                       hipMemcpyDeviceToHost, stream_) == hipSuccess &&
+        (!(!need_merge && out_probs != nullptr) ||
          hipMemcpyAsync(local_probs, argmax_scratch_.out_prob,
                         static_cast<size_t>(n_rows) * sizeof(float),
-                        hipMemcpyDeviceToHost, stream_) != hipSuccess) ||
-        (need_merge &&
+                        hipMemcpyDeviceToHost, stream_) == hipSuccess) &&
+        (!need_merge ||
          (hipMemcpyAsync(local_max, argmax_scratch_.out_max,
                          static_cast<size_t>(n_rows) * sizeof(float),
-                         hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+                         hipMemcpyDeviceToHost, stream_) == hipSuccess &&
           hipMemcpyAsync(local_sum, argmax_scratch_.out_sum,
                          static_cast<size_t>(n_rows) * sizeof(float),
-                         hipMemcpyDeviceToHost, stream_) != hipSuccess)) ||
-        hipStreamSynchronize(stream_) != hipSuccess) {
+                         hipMemcpyDeviceToHost, stream_) == hipSuccess));
+    // Synchronize even after a failed enqueue: a copy into these stack arrays may be in flight.
+    if (hipStreamSynchronize(stream_) != hipSuccess || !queued) {
         err = "argmax_conf D2H copy failed";
         return false;
     }
@@ -5188,6 +5203,154 @@ bool NemoChonkEngine::argmax_gpu(const float* d_logits, uint32_t* out_token, std
     return read_argmax_conf_batch(1, out_token, nullptr, err);
 }
 
+bool NemoChonkEngine::min_p_fast_eligible(const SpuleSamplingParams& params) const noexcept {
+    return !sample_host_ && params.repeat_penalty == 1.0f &&
+           sampling::is_min_p_only(params, cfg_.vocab_size);
+}
+
+bool NemoChonkEngine::gather_min_p_candidates(const float* d_logits,
+                                              uint32_t n_rows,
+                                              const SpuleSamplingParams& params,
+                                              bool* use_fast,
+                                              std::string& err) {
+    static_assert(kMaxVerifyTokens <= kernels::kMinPMaxRows,
+                  "the candidate kernel must take every verified row");
+    *use_fast = false;
+    if (n_rows == 0u || n_rows > static_cast<uint32_t>(kMaxVerifyTokens)) {
+        err = "min_p candidate filter: bad row count";
+        return false;
+    }
+    if (min_p_backoff_ > 0u) {
+        --min_p_backoff_;
+        min_p_counts_.full += 1u;
+        return true;
+    }
+    // 1. Maximum and canonical arg-max (smallest ID holding it) of this rank's shard per row.
+    for (uint32_t r = 0; r < n_rows; ++r) {
+        kernels::ArgmaxScratch sc = argmax_scratch_;
+        sc.out_id = argmax_scratch_.out_id + r;
+        sc.out_prob = argmax_scratch_.out_prob + r;
+        sc.out_max = argmax_scratch_.out_max + r;
+        sc.out_sum = argmax_scratch_.out_sum + r;
+        if (!kernels::launch_argmax_confidence(d_logits + static_cast<size_t>(r) * local_vocab_,
+                                               static_cast<int>(local_vocab_), sc, stream_)) {
+            err = "min_p candidate filter: launch_argmax_confidence failed";
+            return false;
+        }
+    }
+    int32_t local_ids[kMaxVerifyTokens] = {};
+    float local_max[kMaxVerifyTokens] = {};
+    const bool queued =
+        hipMemcpyAsync(local_ids, argmax_scratch_.out_id, n_rows * sizeof(int32_t),
+                       hipMemcpyDeviceToHost, stream_) == hipSuccess &&
+        hipMemcpyAsync(local_max, argmax_scratch_.out_max, n_rows * sizeof(float),
+                       hipMemcpyDeviceToHost, stream_) == hipSuccess;
+    // Synchronize even after a failed enqueue: a copy into these stack arrays may be in flight.
+    if (hipStreamSynchronize(stream_) != hipSuccess || !queued) {
+        err = "min_p candidate filter: arg-max D2H copy failed";
+        return false;
+    }
+    if (tp_size_ > 1u && comm_->check_device_error() != SPULE_OK) {
+        err = "RDMA doorbell device error detected during sampling";
+        return false;
+    }
+
+    // 2. Global maximum per row. An empty or all-NaN shard reports -inf; on equal maxima the
+    // smaller ID wins, as in a scan over the whole vocabulary.
+    struct ShardMax {
+        uint32_t id;
+        float val;
+    };
+    ShardMax mine[kMaxVerifyTokens];
+    ShardMax both[2 * kMaxVerifyTokens];
+    for (uint32_t r = 0; r < n_rows; ++r) {
+        mine[r] = ShardMax{vocab_offset_ + static_cast<uint32_t>(local_ids[r]), local_max[r]};
+    }
+    if (tp_size_ > 1u) {
+        if (comm_->all_gather_host(mine, both, n_rows * sizeof(ShardMax)) != SPULE_OK) {
+            err = "min_p candidate filter: max all_gather_host failed";
+            return false;
+        }
+    } else {
+        std::copy(mine, mine + n_rows, both);
+    }
+    kernels::MinPRows rows{};
+    for (uint32_t r = 0; r < n_rows; ++r) {
+        ShardMax g = both[r];
+        if (tp_size_ > 1u) {
+            const ShardMax& o = both[n_rows + r];
+            if (o.val > g.val || (o.val == g.val && o.id < g.id)) g = o;
+        }
+        if (!sampling::min_p_max_usable(g.val, params)) {
+            min_p_counts_.full += 1u;
+            return true;  // every rank sees the same maxima: all fall back together
+        }
+        min_p_rows_[r].max_raw = g.val;
+        min_p_rows_[r].best_id = g.id;
+        rows.thresh[r] = sampling::min_p_candidate_threshold(g.val, params);
+        rows.force[r] = (g.id >= vocab_offset_ && g.id - vocab_offset_ < local_vocab_)
+                            ? static_cast<int32_t>(g.id - vocab_offset_)
+                            : -1;
+    }
+
+    // 3. This shard's candidates.
+    const size_t row_bytes = kMinPRowEntries * sizeof(kernels::MinPCand);
+    const size_t bytes = n_rows * row_bytes;
+    const size_t entries = n_rows * kMinPRowEntries;
+    if (min_p_host_.size() < entries) min_p_host_.resize(entries);
+    if (hipMemsetAsync(d_min_p_buf_, 0, bytes, stream_) != hipSuccess ||
+        !kernels::launch_min_p_candidates(d_logits, static_cast<int>(local_vocab_), local_vocab_,
+                                          static_cast<int>(n_rows), rows, vocab_offset_,
+                                          kMinPCandCap, d_min_p_buf_, stream_) ||
+        hipMemcpyAsync(min_p_host_.data(), d_min_p_buf_, bytes, hipMemcpyDeviceToHost,
+                       stream_) != hipSuccess ||
+        hipStreamSynchronize(stream_) != hipSuccess) {
+        err = "min_p candidate filter: candidate kernel or D2H copy failed";
+        return false;
+    }
+
+    // 4. Both shards' candidates (TP=2), then the overflow check every rank agrees on.
+    const kernels::MinPCand* shards[2] = {min_p_host_.data(), nullptr};
+    uint32_t n_shards = 1u;
+    if (tp_size_ > 1u) {
+        if (min_p_gathered_.size() < 2u * entries) min_p_gathered_.resize(2u * entries);
+        if (comm_->all_gather_host(min_p_host_.data(), min_p_gathered_.data(), bytes) != SPULE_OK) {
+            err = "min_p candidate filter: candidate all_gather_host failed";
+            return false;
+        }
+        shards[0] = min_p_gathered_.data();
+        shards[1] = min_p_gathered_.data() + entries;
+        n_shards = 2u;
+    }
+    for (uint32_t sh = 0; sh < n_shards; ++sh) {
+        for (uint32_t r = 0; r < n_rows; ++r) {
+            if (shards[sh][r * kMinPRowEntries].id > kMinPCandCap) {
+                // Too flat for the cap: sample from the full logits, now and for a while.
+                min_p_counts_.full += 1u;
+                min_p_counts_.overflow += 1u;
+                min_p_backoff_ = kMinPBackoffCalls;
+                return true;
+            }
+        }
+    }
+    if (tp_size_ == 1u || tp_rank_ == 0u) {
+        for (uint32_t r = 0; r < n_rows; ++r) {
+            std::vector<sampling::LogitCand>& cands = min_p_rows_[r].cands;
+            cands.clear();
+            for (uint32_t sh = 0; sh < n_shards; ++sh) {
+                const kernels::MinPCand* blk = shards[sh] + r * kMinPRowEntries;
+                const uint32_t n = blk[0].id;
+                for (uint32_t i = 0; i < n; ++i) {
+                    cands.push_back(sampling::LogitCand{blk[1 + i].id, blk[1 + i].logit});
+                }
+            }
+        }
+    }
+    min_p_counts_.filtered += 1u;
+    *use_fast = true;
+    return true;
+}
+
 bool NemoChonkEngine::sample_logits(
     NemoChonkSession& session,
     const float* d_logits,
@@ -5200,18 +5363,28 @@ bool NemoChonkEngine::sample_logits(
 
     const size_t local_v = local_vocab_;
     const size_t full_v = cfg_.vocab_size;
-    if (host_local_logits_.size() < local_v) {
-        host_local_logits_.resize(local_v);
+    bool fast = false;
+    if (params.temperature > 0.0f) {
+        if (min_p_fast_eligible(params) &&
+            !gather_min_p_candidates(d_logits, 1u, params, &fast, err)) {
+            return false;
+        }
+        step_sample_path_ = fast ? 1u : 2u;
     }
-    if (hipMemcpyAsync(host_local_logits_.data(), d_logits, local_v * sizeof(float),
-                       hipMemcpyDeviceToHost, stream_) != hipSuccess ||
-        hipStreamSynchronize(stream_) != hipSuccess) {
-        err = "logits D2H copy failed";
-        return false;
-    }
-    if (tp_size_ > 1u && comm_->check_device_error() != SPULE_OK) {
-        err = "RDMA doorbell device error detected during sample_logits";
-        return false;
+    if (!fast) {
+        if (host_local_logits_.size() < local_v) {
+            host_local_logits_.resize(local_v);
+        }
+        if (hipMemcpyAsync(host_local_logits_.data(), d_logits, local_v * sizeof(float),
+                           hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+            hipStreamSynchronize(stream_) != hipSuccess) {
+            err = "logits D2H copy failed";
+            return false;
+        }
+        if (tp_size_ > 1u && comm_->check_device_error() != SPULE_OK) {
+            err = "RDMA doorbell device error detected during sample_logits";
+            return false;
+        }
     }
 
     if (params.temperature <= 0.0f) {
@@ -5266,7 +5439,7 @@ bool NemoChonkEngine::sample_logits(
     size_t n0 = local_v;
     float* shard1 = nullptr;
     size_t n1 = 0u;
-    if (tp_size_ > 1u) {
+    if (!fast && tp_size_ > 1u) {
         if (host_gathered_logits_.size() < full_v) {
             host_gathered_logits_.resize(full_v);
         }
@@ -5291,12 +5464,18 @@ bool NemoChonkEngine::sample_logits(
             session.rng_state = params.seed;
             session.rng_seeded = true;
         }
-        sampling::apply_repeat_penalty_shards(
-            shard0, n0, shard1, n1,
-            session.recent_tokens.data(), session.recent_tokens.size(),
-            params.repeat_last_n, params.repeat_penalty, sampling_scratch_.rp_uniq);
-        sampling::build_filtered_dist(
-            shard0, n0, shard1, n1, params, sampling_scratch_, sampling_dist_);
+        if (fast) {
+            MinPRow& mr = min_p_rows_[0];
+            sampling::build_min_p_dist_from_cands(mr.cands, mr.best_id, mr.max_raw, params,
+                                                  sampling_dist_);
+        } else {
+            sampling::apply_repeat_penalty_shards(
+                shard0, n0, shard1, n1,
+                session.recent_tokens.data(), session.recent_tokens.size(),
+                params.repeat_last_n, params.repeat_penalty, sampling_scratch_.rp_uniq);
+            sampling::build_filtered_dist(
+                shard0, n0, shard1, n1, params, sampling_scratch_, sampling_dist_);
+        }
         bcast.tok = sampling_dist_.sample(session.rng_state);
         bcast.rng_seeded = session.rng_seeded ? 1u : 0u;
         bcast.rng_state = session.rng_state;
@@ -5325,29 +5504,36 @@ bool NemoChonkEngine::verify_mtp_sampled(
     const size_t n_verify = static_cast<size_t>(k_drafted) + 1u;
     const size_t local_v = local_vocab_;
     const size_t local_total = n_verify * local_v;
-    if (host_local_logits_.size() < local_total) {
-        host_local_logits_.resize(local_total);
-    }
-    if (hipMemcpyAsync(host_local_logits_.data(), d_logits, local_total * sizeof(float),
-                       hipMemcpyDeviceToHost, stream_) != hipSuccess ||
-        hipStreamSynchronize(stream_) != hipSuccess) {
-        err = "MTP sampled verify logits D2H copy failed";
+    bool fast = false;
+    if (min_p_fast_eligible(params) &&
+        !gather_min_p_candidates(d_logits, static_cast<uint32_t>(n_verify), params, &fast, err)) {
         return false;
     }
-    if (tp_size_ > 1u && comm_->check_device_error() != SPULE_OK) {
-        err = "RDMA doorbell device error detected during MTP sampled verify";
-        return false;
-    }
-
-    if (tp_size_ > 1u) {
-        const size_t gathered_total = 2u * local_total;
-        if (host_gathered_logits_.size() < gathered_total) {
-            host_gathered_logits_.resize(gathered_total);
+    step_sample_path_ = fast ? 1u : 2u;
+    if (!fast) {
+        if (host_local_logits_.size() < local_total) {
+            host_local_logits_.resize(local_total);
         }
-        if (comm_->all_gather_host(host_local_logits_.data(), host_gathered_logits_.data(),
-                                   local_total * sizeof(float)) != SPULE_OK) {
-            err = "distributed MTP sampled verify all_gather_host failed";
+        if (hipMemcpyAsync(host_local_logits_.data(), d_logits, local_total * sizeof(float),
+                           hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+            hipStreamSynchronize(stream_) != hipSuccess) {
+            err = "MTP sampled verify logits D2H copy failed";
             return false;
+        }
+        if (tp_size_ > 1u && comm_->check_device_error() != SPULE_OK) {
+            err = "RDMA doorbell device error detected during MTP sampled verify";
+            return false;
+        }
+        if (tp_size_ > 1u) {
+            const size_t gathered_total = 2u * local_total;
+            if (host_gathered_logits_.size() < gathered_total) {
+                host_gathered_logits_.resize(gathered_total);
+            }
+            if (comm_->all_gather_host(host_local_logits_.data(), host_gathered_logits_.data(),
+                                       local_total * sizeof(float)) != SPULE_OK) {
+                err = "distributed MTP sampled verify all_gather_host failed";
+                return false;
+            }
         }
     }
 
@@ -5383,13 +5569,19 @@ bool NemoChonkEngine::verify_mtp_sampled(
             }
         };
 
-        uint32_t accepted = 0u;
-        bool rejected = false;
-        for (uint32_t i = 0u; i < k_drafted; ++i) {
+        // Row r's target distribution into sampling_dist_ (repeat penalty over the tokens
+        // accepted so far; the device-filter path is only taken without a penalty).
+        auto build_row = [&](size_t r) {
+            if (fast) {
+                MinPRow& mr = min_p_rows_[r];
+                sampling::build_min_p_dist_from_cands(mr.cands, mr.best_id, mr.max_raw, params,
+                                                      sampling_dist_);
+                return;
+            }
             float* s0 = nullptr;
             float* s1 = nullptr;
             size_t n0 = 0u, n1 = 0u;
-            row_shards(i, s0, n0, s1, n1);
+            row_shards(r, s0, n0, s1, n1);
             if (use_rp) {
                 sampling::apply_repeat_penalty_shards(
                     s0, n0, s1, n1,
@@ -5398,6 +5590,12 @@ bool NemoChonkEngine::verify_mtp_sampled(
             }
             sampling::build_filtered_dist(
                 s0, n0, s1, n1, params, sampling_scratch_, sampling_dist_);
+        };
+
+        uint32_t accepted = 0u;
+        bool rejected = false;
+        for (uint32_t i = 0u; i < k_drafted; ++i) {
+            build_row(i);
             uint32_t tok = 0u;
             if (sampling_dist_.accept_or_resample_draft(
                     verify_tokens[i + 1u], session.rng_state, tok)) {
@@ -5423,18 +5621,7 @@ bool NemoChonkEngine::verify_mtp_sampled(
             }
         }
         if (!rejected) {
-            float* s0 = nullptr;
-            float* s1 = nullptr;
-            size_t n0 = 0u, n1 = 0u;
-            row_shards(k_drafted, s0, n0, s1, n1);
-            if (use_rp) {
-                sampling::apply_repeat_penalty_shards(
-                    s0, n0, s1, n1,
-                    local_recent.data(), local_recent.size(),
-                    params.repeat_last_n, params.repeat_penalty, sampling_scratch_.rp_uniq);
-            }
-            sampling::build_filtered_dist(
-                s0, n0, s1, n1, params, sampling_scratch_, sampling_dist_);
+            build_row(k_drafted);
             bcast.tokens[accepted] = sampling_dist_.sample(session.rng_state);
         }
         bcast.accepted = accepted;
@@ -6354,6 +6541,9 @@ SpuleStatus NemoChonkEngine::decode_step(
     SpuleDecodeStats* stats,
     std::string& err) {
     *n_out = 0;
+    // Telemetry counts a step's sampling path only for this step (the first token after a
+    // prefill samples without recording a step).
+    step_sample_path_ = 0u;
     if (stats) std::memset(stats, 0, sizeof(*stats));
     // For TP=2, spule_decode_step checks cancel before dispatching the RPC to Rank 1;
     // do not bail asymmetrically after the RPC has already entered lockstep execution.

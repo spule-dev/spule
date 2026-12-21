@@ -112,6 +112,102 @@ struct FilteredDist {
     }
 };
 
+// Candidate order of FilteredDist: descending logit (NaN ranks as -inf), ties broken by
+// ascending ID.
+inline bool cand_better(const LogitCand& a, const LogitCand& b) noexcept {
+    const float va = std::isnan(a.logit) ? -std::numeric_limits<float>::infinity() : a.logit;
+    const float vb = std::isnan(b.logit) ? -std::numeric_limits<float>::infinity() : b.logit;
+    if (va != vb) return va > vb;
+    return a.id < b.id;
+}
+
+// Turns the first `count` candidates (sorted by cand_better) into the filtered distribution:
+// weights exp(l / T - max_l), cut at min_p (relative to the first) and at top_p (cumulative mass
+// against z_denom), then renormalized over the kept tokens. Falls back to best_id alone.
+inline void finalize_sorted_cands(const std::vector<LogitCand>& cands,
+                                  size_t count,
+                                  double z_denom,
+                                  double inv_t,
+                                  double max_l,
+                                  bool has_min_p,
+                                  double min_p_d,
+                                  bool has_top_p,
+                                  double top_p_d,
+                                  uint32_t best_id,
+                                  FilteredDist& out) {
+    out.ids.clear();
+    out.probs.clear();
+    out.ids.reserve(std::min<size_t>(count, 256u));
+    out.probs.reserve(std::min<size_t>(count, 256u));
+    double cum_norm = 0.0;
+    double keep_sum = 0.0;
+    const double inv_z = (z_denom > 0.0) ? (1.0 / z_denom) : 0.0;
+    for (size_t i = 0; i < count; ++i) {
+        const float lv = cands[i].logit;
+        const double w = std::isnan(lv) ? 0.0 : std::exp(static_cast<double>(lv) * inv_t - max_l);
+        if (has_min_p && i > 0u && w < min_p_d) {
+            break;
+        }
+        out.ids.push_back(cands[i].id);
+        out.probs.push_back(w);
+        keep_sum += w;
+        cum_norm += w * inv_z;
+        if (has_top_p && cum_norm >= top_p_d) {
+            break;
+        }
+    }
+    if (out.ids.empty() || keep_sum <= 0.0 || !std::isfinite(keep_sum)) {
+        out.ids.assign(1u, best_id);
+        out.probs.assign(1u, 1.0);
+        return;
+    }
+    const double inv_keep = 1.0 / keep_sum;
+    for (double& p : out.probs) {
+        p *= inv_keep;
+    }
+}
+
+// True when params select the min_p-only distribution (temperature > 0, min_p > 0, no top_k,
+// no top_p). It depends only on the tokens near the maximum logit, which is what lets the
+// sampler filter the candidates on the device instead of copying every logit to the host.
+inline bool is_min_p_only(const SpuleSamplingParams& params, size_t vocab) noexcept {
+    const bool has_top_k = (params.top_k > 0u && params.top_k < vocab);
+    const bool has_top_p = (params.top_p > 0.0f && params.top_p < 1.0f);
+    return params.temperature > 0.0f && params.min_p > 0.0f && !has_top_k && !has_top_p;
+}
+
+// Lowest logit that can survive the min_p cut, given the maximum logit max_raw. The 1e-3 slack
+// keeps every token the exact (double precision) cut in finalize_sorted_cands might keep.
+inline float min_p_candidate_threshold(float max_raw, const SpuleSamplingParams& params) noexcept {
+    const double margin =
+        (std::log(static_cast<double>(params.min_p)) - 1e-3) * static_cast<double>(params.temperature);
+    return std::isfinite(margin) ? static_cast<float>(static_cast<double>(max_raw) + margin)
+                                 : -std::numeric_limits<float>::infinity();
+}
+
+// True when the min_p-only distribution has candidates to weigh, i.e. the maximum logit stays
+// finite after scaling by 1 / temperature. Otherwise build_filtered_dist returns the arg-max alone.
+inline bool min_p_max_usable(float max_raw, const SpuleSamplingParams& params) noexcept {
+    const double inv_t = 1.0 / static_cast<double>(params.temperature);
+    return std::isfinite(static_cast<double>(max_raw) * inv_t);
+}
+
+// Builds the min_p-only distribution from its candidates, in any order: every token whose logit
+// is at least min_p_candidate_threshold(max_raw, params), plus best_id (the smallest ID holding
+// the maximum). Requires min_p_max_usable(max_raw, params). The result equals build_filtered_dist
+// over the full logits; sorts cands in place.
+inline void build_min_p_dist_from_cands(std::vector<LogitCand>& cands,
+                                        uint32_t best_id,
+                                        float max_raw,
+                                        const SpuleSamplingParams& params,
+                                        FilteredDist& out) {
+    const double inv_t = 1.0 / static_cast<double>(params.temperature);
+    const double max_l = static_cast<double>(max_raw) * inv_t;
+    std::sort(cands.begin(), cands.end(), cand_better);
+    finalize_sorted_cands(cands, cands.size(), 1.0, inv_t, max_l, true,
+                          static_cast<double>(params.min_p), false, 0.0, best_id, out);
+}
+
 // Applies repeat_penalty in-place across two contiguous vocabulary shards:
 // shard0 covers [0, n0) and shard1 covers [n0, n0 + n1).
 inline void apply_repeat_penalty_shards(float* shard0,
@@ -161,13 +257,6 @@ inline void build_filtered_dist(const float* shard0,
         out.probs.push_back(1.0);
         return;
     }
-
-    auto cand_better = [](const LogitCand& a, const LogitCand& b) noexcept {
-        const float va = std::isnan(a.logit) ? -std::numeric_limits<float>::infinity() : a.logit;
-        const float vb = std::isnan(b.logit) ? -std::numeric_limits<float>::infinity() : b.logit;
-        if (va != vb) return va > vb;
-        return a.id < b.id;
-    };
 
     // Pass 1: find global max logit and its canonical smallest token ID.
     uint32_t best_id = 0u;
@@ -236,50 +325,16 @@ inline void build_filtered_dist(const float* shard0,
     };
 
     auto finalize_from_sorted = [&](size_t count, double z_denom) {
-        out.ids.clear();
-        out.probs.clear();
-        out.ids.reserve(std::min<size_t>(count, 256u));
-        out.probs.reserve(std::min<size_t>(count, 256u));
-        double cum_norm = 0.0;
-        double keep_sum = 0.0;
-        const double inv_z = (z_denom > 0.0) ? (1.0 / z_denom) : 0.0;
-        for (size_t i = 0; i < count; ++i) {
-            const float lv = scratch.cands[i].logit;
-            const double w =
-                std::isnan(lv) ? 0.0 : std::exp(static_cast<double>(lv) * inv_t - max_l);
-            if (has_min_p && i > 0u && w < min_p_d) {
-                break;
-            }
-            out.ids.push_back(scratch.cands[i].id);
-            out.probs.push_back(w);
-            keep_sum += w;
-            cum_norm += w * inv_z;
-            if (has_top_p && cum_norm >= top_p_d) {
-                break;
-            }
-        }
-        if (out.ids.empty() || keep_sum <= 0.0 || !std::isfinite(keep_sum)) {
-            out.ids.assign(1u, best_id);
-            out.probs.assign(1u, 1.0);
-            return;
-        }
-        const double inv_keep = 1.0 / keep_sum;
-        for (double& p : out.probs) {
-            p *= inv_keep;
-        }
+        finalize_sorted_cands(scratch.cands, count, z_denom, inv_t, max_l, has_min_p, min_p_d,
+                              has_top_p, top_p_d, best_id, out);
     };
 
     // Fast Path 1: min_p only (no top_k, no top_p) — exact official NemoChonk path
     // (temperature=1.0, top_p=1.0, min_p=0.005). Because pn < min_p * p0 <=> exp(l/T - max_l) < min_p,
     // the full partition function cancels out completely and only min_p survivors are sorted.
     if (!has_top_k && has_min_p && !has_top_p) {
-        const double margin = (std::log(min_p_d) - 1e-3) * temp_d;
-        const float coarse = std::isfinite(margin)
-            ? static_cast<float>(static_cast<double>(max_raw) + margin)
-            : -std::numeric_limits<float>::infinity();
-        collect_above(coarse, true);
-        std::sort(scratch.cands.begin(), scratch.cands.end(), cand_better);
-        finalize_from_sorted(scratch.cands.size(), 1.0);
+        collect_above(min_p_candidate_threshold(max_raw, params), true);
+        build_min_p_dist_from_cands(scratch.cands, best_id, max_raw, params, out);
         return;
     }
 

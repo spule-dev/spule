@@ -296,6 +296,37 @@ bool launch_argmax_confidence(const float* logits,
                               const ArgmaxScratch& scratch,
                               hipStream_t stream);
 
+// One min_p sampling candidate: global token ID and raw logit. In the output of
+// launch_min_p_candidates, entry 0 of each row block holds the row's candidate count in `id`.
+struct MinPCand {
+    std::uint32_t id;
+    float logit;
+};
+
+constexpr int kMinPMaxRows = 8;
+
+// Per-row filter of launch_min_p_candidates.
+struct MinPRows {
+    float thresh[kMinPMaxRows];        // keep entries with logit >= thresh (never NaN)
+    std::int32_t force[kMinPMaxRows];  // local index that is always kept (the arg-max), or -1
+};
+
+// For each of n_rows rows of logits (row_stride floats apart, vocab entries each), writes every
+// entry with logit >= rows.thresh[r], or index == rows.force[r], as {id_base + index, logit}
+// into out[r * (cap + 1) + 1 ...], in no particular order, and the number of such entries into
+// out[r * (cap + 1)].id. The count may exceed cap; only the first cap entries are written.
+// The count entries must be zero on entry. A force index outside [0, vocab) keeps nothing extra;
+// id_base + vocab must not exceed 2^32.
+bool launch_min_p_candidates(const float* logits,
+                             int vocab,
+                             std::size_t row_stride,
+                             int n_rows,
+                             const MinPRows& rows,
+                             std::uint32_t id_base,
+                             std::uint32_t cap,
+                             MinPCand* out,
+                             hipStream_t stream);
+
 }  // namespace spule::kernels
 
 #endif  // SPULE_KERNELS_COMMON_OPS_HPP

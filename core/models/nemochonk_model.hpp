@@ -258,6 +258,19 @@ public:
                             SpuleDecodeStats* stats,
                             std::string& err);
 
+    // min_p device filter since load, per sampling call: calls served from the filtered
+    // candidates, eligible calls that sampled from the full logits instead, and how many of
+    // those found more candidates than the cap.
+    struct MinPFilterCounts {
+        uint64_t filtered = 0;
+        uint64_t full = 0;
+        uint64_t overflow = 0;
+    };
+    [[nodiscard]] MinPFilterCounts min_p_filter_counts() const noexcept { return min_p_counts_; }
+    // As SPULE_SAMPLE_HOST=1 (true): sample every step from the full logits. For tests; every
+    // rank of a TP group must switch at the same point of its call sequence.
+    void set_sample_host(bool on) noexcept { sample_host_ = on; }
+
 private:
     bool alloc_scratch(std::string& err);
     bool ensure_strix_ws(size_t need_bytes, std::string& err);
@@ -617,6 +630,20 @@ private:
                             uint32_t* out_accepted,
                             std::string& err);
 
+    // min_p-only sampling without copying every logit to the host: per-row arg-max on the
+    // device, a max exchange between TP ranks, then a device filter that keeps only the tokens
+    // that can survive the min_p cut. Fills max_raw and best_id of min_p_rows_ on every rank and
+    // their candidates on rank 0 (or TP=1). Sets *use_fast = false when this call must sample
+    // from the full logits instead (a row whose maximum is not usable, more candidates than
+    // kMinPCandCap on any rank, or the back-off after such an overflow); every rank of a TP
+    // group reaches the same decision. Returns false on a HIP or collective failure.
+    bool gather_min_p_candidates(const float* d_logits,
+                                 uint32_t n_rows,
+                                 const SpuleSamplingParams& params,
+                                 bool* use_fast,
+                                 std::string& err);
+    bool min_p_fast_eligible(const SpuleSamplingParams& params) const noexcept;
+
     bool argmax_gpu(const float* d_logits, uint32_t* out_token, std::string& err);
     bool read_argmax_conf(uint32_t* out_token, float* out_prob, std::string& err);
     bool read_argmax_conf_batch(int n_rows,
@@ -678,6 +705,8 @@ private:
         uint64_t n_steps[kMaxVerifyTokens + 1]{};
         double n_verify_ms[kMaxVerifyTokens + 1]{};
         uint64_t n_uniq_exp_sum[kMaxVerifyTokens + 1]{};
+        uint64_t sampled_fast = 0;  // sampled steps that took the min_p device filter
+        uint64_t sampled_full = 0;  // sampled steps that copied every logit
     };
 
     void telem_record_verify(const NemoChonkSession* session,
@@ -846,6 +875,28 @@ private:
     std::vector<float> host_gathered_logits_;
     sampling::SamplingScratch sampling_scratch_;
     sampling::FilteredDist sampling_dist_;
+
+    // min_p device filter (gather_min_p_candidates). A row block holds the count, then up to
+    // kMinPCandCap candidates; 1024 covers min_p = 0.005 unless the distribution is very flat.
+    static constexpr uint32_t kMinPCandCap = 1024u;
+    static constexpr size_t kMinPRowEntries = static_cast<size_t>(kMinPCandCap) + 1u;
+    bool sample_host_ = false;  // SPULE_SAMPLE_HOST=1: always sample from the full logits
+    kernels::MinPCand* d_min_p_buf_ = nullptr;   // [kMaxVerifyTokens * kMinPRowEntries]
+    std::vector<kernels::MinPCand> min_p_host_;  // this rank's rows
+    std::vector<kernels::MinPCand> min_p_gathered_;  // both ranks' rows (TP=2)
+    struct MinPRow {
+        float max_raw = 0.0f;
+        uint32_t best_id = 0u;
+        std::vector<sampling::LogitCand> cands;
+    };
+    MinPRow min_p_rows_[kMaxVerifyTokens];
+    // After an overflow the next kMinPBackoffCalls eligible calls skip the filter: a flat
+    // distribution tends to stay flat for a while, and an overflow pays for the filter and the
+    // full copy. Every rank sees the same overflow and counts the same calls.
+    static constexpr uint32_t kMinPBackoffCalls = 16u;
+    uint32_t min_p_backoff_ = 0;
+    MinPFilterCounts min_p_counts_;
+    uint8_t step_sample_path_ = 0;  // telemetry, this step: 0 greedy, 1 device filter, 2 full logits
 
     // Shared engine-owned decode & MTP HIP graphs + session indirection
     SessionGraphSet trunk_graphs_[8];
