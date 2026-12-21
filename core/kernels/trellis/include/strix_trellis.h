@@ -1,3 +1,4 @@
+/* Modified by spule-dev (2026): added STRIX_CONTEXT_FLAG_WIDE_FUSED_LDS. */
 #ifndef STRIX_TRELLIS_H
 #define STRIX_TRELLIS_H
 
@@ -124,11 +125,16 @@ typedef struct strix_stream {
     uint64_t reserved[2];
 } strix_stream;
 
+/* strix_context_desc.flags: let the one-launch fused GEMV use up to 64 KiB of LDS per workgroup
+ * (instead of 48 KiB), so wide inputs keep it for more rows (e.g. 4 rows at 5632). Taken only when
+ * the device and every fused kernel image pass the 64 KiB resource probe; otherwise ignored. */
+#define STRIX_CONTEXT_FLAG_WIDE_FUSED_LDS UINT32_C(1)
+
 typedef struct strix_context_desc {
     uint32_t struct_size;
     uint32_t abi_version;
     int32_t device_ordinal;
-    uint32_t flags; /* Must be zero. */
+    uint32_t flags; /* Zero or STRIX_CONTEXT_FLAG_WIDE_FUSED_LDS. */
     uint64_t reserved[4];
 } strix_context_desc;
 

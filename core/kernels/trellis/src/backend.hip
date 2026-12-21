@@ -1,5 +1,5 @@
 // Modified by spule-dev (2026): widened fused_both and fused_input completion eligibility to rows=1..4,
-// added the fused-input completion prologue entry point.
+// added the fused-input completion prologue entry point and the per-context fused_both LDS budget.
 #include "backend.hpp"
 #include "gemv_fused_both.hpp"
 #include "fused_both_policy.hpp"
@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <limits>
 
+static_assert(strix_trellis::DeviceWeights{}.fused_both_lds_budget == strix_trellis::kFusedBothLdsBase,
+              "DeviceWeights default LDS budget must match the fused_both policy");
 namespace strix_trellis {
 static_assert(sizeof(size_t)==8,"The HIP backend requires a 64-bit host");
 // Split policy uses measured cold vector shapes and enough WMMA workgroups for
@@ -66,7 +68,7 @@ size_t linear_workspace_bytes(const DeviceWeights& w,int rows) {
 static bool fused_both_eligible(const DeviceWeights& w,int rows) {
     if(rows<1 || rows>4 || !fused_both_shape_ok(w.input,w.output,w.bits,w.codebook,w.fused_both_capable))
         return false;
-    return fused_both_lds_fits(w.input,rows);
+    return fused_both_lds_fits(w.input,rows,w.fused_both_lds_budget);
 }
 static bool measured_fusion_rows(const DeviceWeights& w,int rows) {
     if(rows<1 || rows>4) return false;
@@ -82,7 +84,8 @@ static bool measured_fusion_rows(const DeviceWeights& w,int rows) {
 static bool fused_input_eligible(const DeviceWeights& w,int rows,bool prefer_wmma,const float* input,float* output) {
     FusedBothLayout direct{};
     if(fused_both_layout(w.input,w.output,w.bits,w.codebook,rows,prefer_wmma,
-            w.fused_both_capable,w.trellis,input,w.suh,w.svh,w.bias,output,direct)) return false;
+            w.fused_both_capable,w.trellis,input,w.suh,w.svh,w.bias,output,direct,
+            w.fused_both_lds_budget)) return false;
     return !prefer_wmma && measured_fusion_rows(w,rows) && w.svh;
 }
 #endif
@@ -142,7 +145,8 @@ hipError_t launch_linear(const DeviceWeights& w,const float* input,float* output
     if(bytes==SIZE_MAX || !workspace || w.bits<1 || w.bits>8 || w.codebook<0 || w.codebook>2) return hipErrorInvalidValue;
     FusedBothLayout direct{};
     if(fused_both_layout(w.input,w.output,w.bits,w.codebook,rows,prefer_wmma,
-            w.fused_both_capable,w.trellis,input,w.suh,w.svh,w.bias,output,direct))
+            w.fused_both_capable,w.trellis,input,w.suh,w.svh,w.bias,output,direct,
+            w.fused_both_lds_budget))
         return launch_fused_both_trusted(w,input,output,rows,prefer_wmma,stream,alpha,beta);
     auto* transformed=reinterpret_cast<_Float16*>(workspace);
     auto* partial=reinterpret_cast<float*>(reinterpret_cast<char*>(workspace)+align256(size_t(rows)*w.input*2));

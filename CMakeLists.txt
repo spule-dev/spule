@@ -251,6 +251,15 @@ if(SPULE_BUILD_TESTS)
   add_test(NAME fp8_scale COMMAND spule_test_fp8_scale)
   set_tests_properties(fp8_scale PROPERTIES LABELS cpu)
 
+  add_executable(spule_test_fused_both_policy tests/cpu/test_fused_both_policy.cpp)
+  target_include_directories(spule_test_fused_both_policy
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/src"
+  )
+  target_compile_options(spule_test_fused_both_policy PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME fused_both_policy COMMAND spule_test_fused_both_policy)
+  set_tests_properties(fused_both_policy PROPERTIES LABELS cpu)
+
   add_executable(spule_test_sampling_speculative tests/cpu/test_sampling_speculative.cpp)
   target_include_directories(spule_test_sampling_speculative
     PRIVATE

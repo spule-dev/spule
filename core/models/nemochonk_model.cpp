@@ -1052,6 +1052,21 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
     sctx_desc.struct_size = sizeof(sctx_desc);
     sctx_desc.abi_version = STRIX_TRELLIS_ABI_VERSION;
     sctx_desc.device_ordinal = 0;
+    // 64 KiB fused GEMV LDS keeps the one-launch path for 4 rows (MTP depth 3) at Flash's D=5632;
+    // default on for Flash only (NemoChonk shapes stay as validated), SPULE_FUSED_BOTH_LDS64=0/1
+    // overrides for A/B runs.
+    bool wide_fused_lds = cfg_.dialect == loader::ConfigDialect::MistralLarge5;
+    if (const char* v = std::getenv("SPULE_FUSED_BOTH_LDS64"); v != nullptr && v[0] != '\0') {
+        if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0) {
+            wide_fused_lds = true;
+        } else if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0) {
+            wide_fused_lds = false;
+        } else {
+            err = std::string("SPULE_FUSED_BOTH_LDS64 must be 0, 1, true or false (got \"") + v + "\")";
+            return SPULE_ERR_INVALID_ARG;
+        }
+    }
+    if (wide_fused_lds) sctx_desc.flags |= STRIX_CONTEXT_FLAG_WIDE_FUSED_LDS;
     const strix_status s_rc = strix_context_create(&sctx_desc, &strix_ctx_);
     if (s_rc != STRIX_SUCCESS) {
         err = std::string("strix_context_create failed: ") + strix_status_string(s_rc);
@@ -1751,6 +1766,15 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
                 return SPULE_ERR_HIP;
             }
         }
+    }
+    if (wide_fused_lds) {
+        // The 64 KiB budget is taken only when the device probe passes; say which one is live so an
+        // A/B run cannot silently compare identical configurations.
+        strix_trellis::DeviceWeights dw{};
+        const bool known = lm_head_ != nullptr && strix_trellis::get_device_weights(lm_head_, dw);
+        std::fprintf(stderr, "spule[rank=%u]: fused GEMV LDS budget %s\n", tp_rank_,
+                     !known ? "unknown"
+                     : dw.fused_both_lds_budget >= 65536u ? "64 KiB" : "48 KiB (64 KiB probe failed)");
     }
     return SPULE_OK;
 }

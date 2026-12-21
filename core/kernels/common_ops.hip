@@ -21,6 +21,9 @@
 namespace spule::kernels {
 namespace {
 
+// Largest hidden size the float4 norm kernels serve: 4 float4 per thread up to 4096, 6 up to 6144.
+constexpr int kVecNormMaxHidden = 6 * 1024;
+
 __device__ __forceinline__ float wave32_sum(float v) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -547,6 +550,8 @@ __global__ void hc_init_streams_kernel(const float* __restrict__ x,
     st[2 * d + i] = v;
 }
 
+// kVec float4 per thread: 4 up to D=4096, 6 up to D=6144 (NemoChonk-Flash D=5632).
+template <int kVec = 4>
 __global__ void hc_read_rmsnorm_kernel(const float* __restrict__ streams,
                                        const float* __restrict__ hc_w,
                                        const float* __restrict__ norm_w,
@@ -567,7 +572,7 @@ __global__ void hc_read_rmsnorm_kernel(const float* __restrict__ streams,
         (reinterpret_cast<std::uintptr_t>(st) & 15) == 0 &&
         (reinterpret_cast<std::uintptr_t>(norm_w) & 15) == 0 &&
         (reinterpret_cast<std::uintptr_t>(dst) & 15) == 0;
-    if (aligned && (d & 3) == 0 && d <= 4096) {
+    if (aligned && (d & 3) == 0 && d <= kVec * 1024) {
         const int d4 = d >> 2;
         const auto* s0 = reinterpret_cast<const float4*>(st);
         const auto* s1 = reinterpret_cast<const float4*>(st + d);
@@ -575,10 +580,10 @@ __global__ void hc_read_rmsnorm_kernel(const float* __restrict__ streams,
         const auto* nw = reinterpret_cast<const float4*>(norm_w);
         auto* dst4 = reinterpret_cast<float4*>(dst);
 
-        float4 vals[4];
+        float4 vals[kVec];
         float ss = 0.0f;
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < kVec; ++k) {
             const int i = static_cast<int>(threadIdx.x) + k * 256;
             if (i < d4) {
                 const float4 a = s0[i];
@@ -597,7 +602,7 @@ __global__ void hc_read_rmsnorm_kernel(const float* __restrict__ streams,
         const float total = block_sum_256(ss, s_wave);
         const float inv_rms = rsqrtf(total / static_cast<float>(d) + eps);
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < kVec; ++k) {
             const int i = static_cast<int>(threadIdx.x) + k * 256;
             if (i < d4) {
                 const float4 v = vals[k];
@@ -1060,6 +1065,8 @@ __global__ void hc_write_read_rmsnorm_pair_kernel(
     }
 }
 
+// kVec float4 per thread: 4 up to D=4096, 6 up to D=6144 (NemoChonk-Flash D=5632).
+template <int kVec = 4>
 __global__ void rmsnorm_vec4_kernel(const float* x,
                                     const float* __restrict__ w,
                                     float* out,
@@ -1073,10 +1080,10 @@ __global__ void rmsnorm_vec4_kernel(const float* x,
     const auto* w4 = reinterpret_cast<const float4*>(w);
     auto* dst4 = reinterpret_cast<float4*>(out + static_cast<std::size_t>(t) * d);
 
-    float4 vals[4];
+    float4 vals[kVec];
     float ss = 0.0f;
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < kVec; ++k) {
         const int i = static_cast<int>(threadIdx.x) + k * 256;
         if (i < d4) {
             const float4 v = src4[i];
@@ -1087,7 +1094,7 @@ __global__ void rmsnorm_vec4_kernel(const float* x,
     __shared__ float s_wave[8];
     const float inv_rms = rsqrtf(block_sum_256(ss, s_wave) / static_cast<float>(d) + eps);
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < kVec; ++k) {
         const int i = static_cast<int>(threadIdx.x) + k * 256;
         if (i < d4) {
             const float4 v = vals[k];
@@ -1614,6 +1621,8 @@ bool ranges_overlap(const void* p1, std::size_t n1, const void* p2, std::size_t 
     return a1 <= a2 ? (a2 - a1) < n1 : (a1 - a2) < n2;
 }
 
+// kVec float4 per thread: 4 up to D=4096, 6 up to D=6144 (NemoChonk-Flash D=5632).
+template <int kVec = 4>
 __global__ void add_rmsnorm_vec4_kernel(const float* a,
                                         const float* b,
                                         const float* __restrict__ w,
@@ -1631,10 +1640,10 @@ __global__ void add_rmsnorm_vec4_kernel(const float* a,
     auto* os4 = out_sum ? reinterpret_cast<float4*>(out_sum + static_cast<std::size_t>(tok) * d) : nullptr;
     auto* on4 = reinterpret_cast<float4*>(out_norm + static_cast<std::size_t>(tok) * d);
 
-    float4 cache[4];
+    float4 cache[kVec];
     float ss = 0.0f;
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < kVec; ++k) {
         const int i4 = tid + k * 256;
         if (i4 < d4) {
             const float4 av = a4[i4];
@@ -1651,7 +1660,7 @@ __global__ void add_rmsnorm_vec4_kernel(const float* a,
     const float total_ss = block_sum_256(ss, s_wave);
     const float inv = rsqrtf(total_ss / static_cast<float>(d) + eps);
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < kVec; ++k) {
         const int i4 = tid + k * 256;
         if (i4 < d4) {
             const float4 s = cache[k];
@@ -1691,6 +1700,8 @@ __global__ void add_rmsnorm_kernel(const float* a,
     }
 }
 
+// kVec float4 per thread: 4 up to D=4096, 6 up to D=6144 (NemoChonk-Flash D=5632).
+template <int kVec = 4>
 __global__ void mtp_post_attn_norms_vec4_kernel(const float* x,
                                                 const float* upd,
                                                 const float* __restrict__ ffn_w,
@@ -1712,12 +1723,12 @@ __global__ void mtp_post_attn_norms_vec4_kernel(const float* x,
     auto* of4 = reinterpret_cast<float4*>(out_ffn);
     auto* os4 = reinterpret_cast<float4*>(out_sh);
 
-    float4 cx[4];
-    float4 cr[4];
+    float4 cx[kVec];
+    float4 cr[kVec];
     float ss_r = 0.0f;
     float ss_x = 0.0f;
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < kVec; ++k) {
         const int i4 = tid + k * 256;
         if (i4 < d4) {
             const float4 xv = x4[i4];
@@ -1739,7 +1750,7 @@ __global__ void mtp_post_attn_norms_vec4_kernel(const float* x,
     const float inv_r = rsqrtf(block_sum_256(ss_r, s_wave_r) / static_cast<float>(d) + eps);
     const float inv_x = rsqrtf(block_sum_256(ss_x, s_wave_x) / static_cast<float>(d) + eps);
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < kVec; ++k) {
         const int i4 = tid + k * 256;
         if (i4 < d4) {
             const float4 rv = cr[k];
@@ -2060,7 +2071,9 @@ bool launch_hc_read_rmsnorm(const float* streams,
                             hipStream_t stream) {
     if (n_tokens <= 0) return true;
     if (d <= 0) return false;
-    hipLaunchKernelGGL(hc_read_rmsnorm_kernel,
+    // The 6-vector instance serves 4096 < d <= 6144 with the float4 path (NemoChonk-Flash D=5632).
+    const auto kern = (d <= 4096) ? hc_read_rmsnorm_kernel<4> : hc_read_rmsnorm_kernel<6>;
+    hipLaunchKernelGGL(kern,
                        dim3(n_tokens),
                        dim3(256),
                        0,
@@ -2092,8 +2105,9 @@ bool launch_hc_read_rmsnorm_pair(const float* streams,
         ptr_aligned_16(streams) && ptr_aligned_16(norm_w_a) &&
         ptr_aligned_16(norm_w_b) && ptr_aligned_16(out_a) &&
         ptr_aligned_16(out_b);
-    if (aligned && (d & 3) == 0 && d <= 4096) {
-        hipLaunchKernelGGL((hc_read_rmsnorm_pair_kernel<false>),
+    if (aligned && (d & 3) == 0 && d <= kVecNormMaxHidden) {
+        const auto kern = (d <= 4096) ? hc_read_rmsnorm_pair_kernel<false> : hc_read_rmsnorm_pair_kernel<false, 6>;
+        hipLaunchKernelGGL(kern,
                            dim3(n_tokens),
                            dim3(256),
                            0,
@@ -2168,8 +2182,9 @@ bool launch_hc_write_read_rmsnorm(float* streams,
     const bool aligned =
         ptr_aligned_16(streams) && ptr_aligned_16(update) &&
         ptr_aligned_16(norm_w) && ptr_aligned_16(out);
-    if (aligned && (d & 3) == 0 && d <= 4096) {
-        hipLaunchKernelGGL((hc_write_read_rmsnorm_kernel<false>),
+    if (aligned && (d & 3) == 0 && d <= kVecNormMaxHidden) {
+        const auto kern = (d <= 4096) ? hc_write_read_rmsnorm_kernel<false> : hc_write_read_rmsnorm_kernel<false, 6>;
+        hipLaunchKernelGGL(kern,
                            dim3(n_tokens),
                            dim3(256),
                            0,
@@ -2210,8 +2225,9 @@ bool launch_hc_write_read_rmsnorm_pair(float* streams,
         ptr_aligned_16(streams) && ptr_aligned_16(update) &&
         ptr_aligned_16(norm_w_a) && ptr_aligned_16(norm_w_b) &&
         ptr_aligned_16(out_a) && ptr_aligned_16(out_b);
-    if (aligned && (d & 3) == 0 && d <= 4096) {
-        hipLaunchKernelGGL((hc_write_read_rmsnorm_pair_kernel<false>),
+    if (aligned && (d & 3) == 0 && d <= kVecNormMaxHidden) {
+        const auto kern = (d <= 4096) ? hc_write_read_rmsnorm_pair_kernel<false> : hc_write_read_rmsnorm_pair_kernel<false, 6>;
+        hipLaunchKernelGGL(kern,
                            dim3(n_tokens),
                            dim3(256),
                            0,
@@ -2416,9 +2432,10 @@ bool launch_rmsnorm(const float* x,
                     hipStream_t stream) {
     if (n_tokens <= 0) return true;
     if (d <= 0 || !x || !w || !out) return false;
-    if ((d & 3) == 0 && d <= 4096 &&
+    if ((d & 3) == 0 && d <= kVecNormMaxHidden &&
         ptr_aligned_16(x) && ptr_aligned_16(w) && ptr_aligned_16(out)) {
-        hipLaunchKernelGGL(rmsnorm_vec4_kernel,
+        const auto kern = (d <= 4096) ? rmsnorm_vec4_kernel<4> : rmsnorm_vec4_kernel<6>;
+        hipLaunchKernelGGL(kern,
                            dim3(n_tokens),
                            dim3(256),
                            0,
@@ -2630,8 +2647,9 @@ bool launch_add_rmsnorm(const float* a,
     }
     const bool aligned = ptr_aligned_16(a) && ptr_aligned_16(b) && ptr_aligned_16(w) &&
                          ptr_aligned_16(out_norm) && (!out_sum || ptr_aligned_16(out_sum));
-    if (aligned && (d & 3) == 0 && d <= 4096) {
-        hipLaunchKernelGGL(add_rmsnorm_vec4_kernel,
+    if (aligned && (d & 3) == 0 && d <= kVecNormMaxHidden) {
+        const auto kern = (d <= 4096) ? add_rmsnorm_vec4_kernel<4> : add_rmsnorm_vec4_kernel<6>;
+        hipLaunchKernelGGL(kern,
                            dim3(n_tokens), dim3(256), 0, stream,
                            a, b, w, out_sum, out_norm, d, eps);
     } else {
@@ -2678,8 +2696,10 @@ bool launch_mtp_post_attn_norms(const float* x,
                          ptr_aligned_16(ffn_norm_w) && ptr_aligned_16(shortcut_norm_w) &&
                          ptr_aligned_16(out_res) && ptr_aligned_16(out_ffn) &&
                          ptr_aligned_16(out_shortcut);
-    if (aligned && (d & 3) == 0 && d <= 4096) {
-        hipLaunchKernelGGL(mtp_post_attn_norms_vec4_kernel,
+    if (aligned && (d & 3) == 0 && d <= kVecNormMaxHidden) {
+        const auto kern =
+            (d <= 4096) ? mtp_post_attn_norms_vec4_kernel<4> : mtp_post_attn_norms_vec4_kernel<6>;
+        hipLaunchKernelGGL(kern,
                            dim3(1), dim3(256), 0, stream,
                            x, upd, ffn_norm_w, shortcut_norm_w,
                            out_res, out_ffn, out_shortcut, d, eps);

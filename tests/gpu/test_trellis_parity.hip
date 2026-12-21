@@ -1762,6 +1762,49 @@ int main() {
     // M5.2 prefill fusions: BK=64 tile 8, input_transform_multi, bf16 output, fused w1->relu2->w2, gate pretransform
     all_ok &= run_m52_prefill_fusions(ctx);
 
+    // M7.3: opt-in 64 KiB fused_both LDS (STRIX_CONTEXT_FLAG_WIDE_FUSED_LDS) for NemoChonk-Flash
+    // D=5632: 4 rows need 53 248 B (> 48 KiB). Single matrix (GDP k_proj per rank) and the grouped
+    // GDP projection launch (q/k/v/gate per rank), rows 1..4, against the reference path.
+    {
+        strix_context_desc wdesc = cdesc;
+        wdesc.flags = STRIX_CONTEXT_FLAG_WIDE_FUSED_LDS;
+        strix_context wctx = nullptr;
+        if (strix_context_create(&wdesc, &wctx) != STRIX_SUCCESS) {
+            std::fprintf(stderr, "FAIL strix_context_create with WIDE_FUSED_LDS\n");
+            all_ok = false;
+        } else {
+            SynthWeights probe{};
+            bool wide_ok = make_synth_weights(wctx, 5632, 7680, 5, 0x7733u, false, probe) &&
+                           probe.dw.fused_both_capable && probe.dw.fused_both_lds_budget == 65536u;
+            if (wide_ok) {  // the rows=4 cases below then really take the one-launch fused_both kernel
+                strix_trellis::FusedBothLayout lay{};
+                float* dummy = reinterpret_cast<float*>(const_cast<uint32_t*>(probe.dw.trellis));
+                wide_ok = strix_trellis::fused_both_layout(
+                    probe.dw.input, probe.dw.output, probe.dw.bits, probe.dw.codebook, 4, false,
+                    probe.dw.fused_both_capable, probe.dw.trellis, dummy, probe.dw.suh, probe.dw.svh,
+                    probe.dw.bias, dummy, lay, probe.dw.fused_both_lds_budget) &&
+                    lay.dynamic_bytes == 45056u;
+            }
+            destroy_synth(probe);
+            std::printf("%s wide fused_both LDS budget active on this device\n", wide_ok ? "PASS" : "FAIL");
+            all_ok &= wide_ok;
+            for (int rows = 1; rows <= 4; ++rows) {
+                all_ok &= run_case(wctx, 5632, 7680, 5, rows, false);
+                all_ok &= run_plan_case(wctx, 5632, 7680, 5, rows, false, 1.0f, 0.0f, true);
+                all_ok &= run_group_case(wctx, 5632, {2560, 7680, 3840, 2560}, 5, rows);
+            }
+            all_ok &= run_case(wctx, 5632, 7680, 6, 4, false, true, 0.75f, 0.25f);
+            all_ok &= run_case(wctx, 3072, 4608, 5, 4, false, true, 0.75f, 0.25f);  // narrow input unchanged
+            (void)strix_context_destroy(wctx);
+        }
+        strix_context_desc bad = cdesc;
+        bad.flags = 0x2u;
+        strix_context bctx = nullptr;
+        const bool rejected = strix_context_create(&bad, &bctx) == STRIX_ERROR_INVALID_ARGUMENT;
+        if (bctx) (void)strix_context_destroy(bctx);
+        std::printf("%s unknown context flag rejected\n", rejected ? "PASS" : "FAIL");
+        all_ok &= rejected;
+    }
     (void)strix_context_destroy(ctx);
     std::printf("test_trellis_parity: %s\n", all_ok ? "PASS" : "FAIL");
     return all_ok ? 0 : 1;

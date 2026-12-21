@@ -1,4 +1,5 @@
-// Modified by spule-dev (2026): added get_device_weights() internal accessor.
+// Modified by spule-dev (2026): added get_device_weights() internal accessor and the opt-in
+// STRIX_CONTEXT_FLAG_WIDE_FUSED_LDS context flag.
 #include "strix_trellis.h"
 #include "backend.hpp"
 #include "gemv_fused_both.hpp"
@@ -17,6 +18,7 @@ struct strix_context_impl {
     size_t weights_count = 0;
     bool fused_output_capable = false;
     bool fused_both_capable = false;
+    size_t fused_both_lds_budget = strix_trellis::kFusedBothLdsBase;
 };
 struct strix_weights_impl {
     strix_context owner;
@@ -215,6 +217,7 @@ strix_status prepare_regions(strix_context c, const strix_exl3_metadata_v1& m,
     w->device.codebook = static_cast<int>(enum_bits(m.codebook));
     w->device.fused_output_capable = c->fused_output_capable;
     w->device.fused_both_capable = c->fused_both_capable;
+    w->device.fused_both_lds_budget = c->fused_both_lds_budget;
     size_t offsets[4]{};
     uint64_t total = 0;
     for (size_t i = 0; i < 4; ++i) {
@@ -392,7 +395,9 @@ strix_status strix_context_create(const strix_context_desc* d, strix_context* ou
     *out = nullptr;
     auto s = header(d);
     if (s != STRIX_SUCCESS) return s;
-    if (d->flags || d->device_ordinal < 0) return STRIX_ERROR_INVALID_ARGUMENT;
+    if ((d->flags & ~STRIX_CONTEXT_FLAG_WIDE_FUSED_LDS) || d->device_ordinal < 0)
+        return STRIX_ERROR_INVALID_ARGUMENT;
+    const bool want_wide_lds = (d->flags & STRIX_CONTEXT_FLAG_WIDE_FUSED_LDS) != 0u;
     hipDeviceProp_t props{};
     auto e = hipGetDeviceProperties(&props, d->device_ordinal);
     if (e == hipErrorInvalidDevice) return STRIX_ERROR_UNSUPPORTED_DEVICE;
@@ -411,9 +416,11 @@ strix_status strix_context_create(const strix_context_desc* d, strix_context* ou
         if(e!=hipSuccess) return hip_status(e);
     }
     bool fused_both_capable=false;
+    bool fused_both_wide=false;
     if(active_device==d->device_ordinal && strix_trellis::fused_both_device_limits(
             props.maxThreadsPerBlock,props.maxThreadsDim[0],props.sharedMemPerBlock)) {
-        e=strix_trellis::query_fused_both_resources(props.sharedMemPerBlock,&fused_both_capable);
+        e=strix_trellis::query_fused_both_resources(props.sharedMemPerBlock,&fused_both_capable,
+            want_wide_lds ? &fused_both_wide : nullptr);
         if(e!=hipSuccess) return hip_status(e);
     }
     auto c = new (std::nothrow) strix_context_impl;
@@ -421,6 +428,8 @@ strix_status strix_context_create(const strix_context_desc* d, strix_context* ou
     c->device = d->device_ordinal;
     c->fused_output_capable=fused_output_capable;
     c->fused_both_capable=fused_both_capable;
+    c->fused_both_lds_budget=fused_both_wide ? strix_trellis::kFusedBothLdsWide
+                                             : strix_trellis::kFusedBothLdsBase;
     *out = c;
     return STRIX_SUCCESS;
 }

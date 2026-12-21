@@ -2659,7 +2659,8 @@ bool test_flash_shapes() {
         std::printf("  flash_bf16_embed (V=64, D=5632, out-of-range id): exact\n");
     }
 
-    // (b) BF16 HC streams at D=5632 against the FP32 streams (generic path above 4096).
+    // (b) BF16 HC streams at D=5632 against the FP32 streams (both kVec=6 since M7.3; the FP32 path
+    //     is checked against a CPU reference in (d)).
     {
         const int N = 33;
         const int D = 5632;
@@ -2750,7 +2751,7 @@ bool test_flash_shapes() {
         std::vector<float> k16(raw16.size());
         for (size_t i = 0; i < raw16.size(); ++i) k16[i] = f16_bits_to_f32(raw16[i]);
         const std::vector<float> k8 = cpu_dequant_idx_fp8(raw8, kv_len);
-        for (int nt : {1, 3, 8}) {
+        for (int nt : {1, 2, 3, 8, 37}) {  // tile Queries 1/2/4, WMMA, grid.y > 1
             const int pos0 = kv_len - nt;
             std::vector<float> h_q(static_cast<size_t>(nt) * heads * dim), h_w(static_cast<size_t>(nt) * heads);
             for (auto& x : h_q) x = rand_f32(rng, -0.8f, 0.8f);
@@ -2760,7 +2761,7 @@ bool test_flash_shapes() {
             const double scale = 1.0 / std::sqrt(static_cast<double>(heads * dim));
             for (int fp8 = 0; fp8 < 2; ++fp8) {
                 const std::vector<float>& keys = fp8 ? k8 : k16;
-                // heads=8 takes the generic kernel either way (tiled/WMMA paths are heads==4 only, M7.3).
+                // tiled=false: generic kernel; tiled=true: the 8-head tile (N<5) / WMMA (N>=5) kernels.
                 for (bool tiled : {false, true}) {
                     const bool ok = fp8
                         ? launch_indexer_scores_fp8(d_q.ptr, d_w.ptr, d_ikc8.ptr, d_sc.ptr, pos0, nt, heads, dim,
@@ -2791,11 +2792,142 @@ bool test_flash_shapes() {
                             CHECK(got[static_cast<size_t>(t) * kv_len + j] == -FLT_MAX);  // causal mask
                         }
                     }
-                    CHECK(max_diff < 1e-3);
+                    CHECK(max_diff < ((tiled && nt >= 5) ? 2e-3 : 1e-4));  // WMMA rounds q to FP16
                 }
             }
         }
-        std::printf("  flash_indexer_8_heads (F16 + FP8, N=1/3/8, generic kernel, causal mask): ok\n");
+        std::printf("  flash_indexer_8_heads (F16 + FP8, N=1/3/8, generic + tile/WMMA, causal mask): ok\n");
+    }
+    // (d) FP32 norm kernels at D=5632 (6 float4 per thread, M7.3) against a double-precision CPU
+    // reference: rmsnorm, add_rmsnorm, hc_read_rmsnorm and the MTP post-attention norms.
+    {
+        const int N = 5;
+        const int D = 5632;
+        const float eps = 1e-6f;
+        std::vector<float> h_a(static_cast<size_t>(N) * D), h_b(h_a.size()), h_st(static_cast<size_t>(N) * 3 * D);
+        std::vector<float> h_w(D), h_w2(D), h_hc(3);
+        for (auto& v : h_a) v = rand_f32(rng, -1.5f, 1.5f);
+        for (auto& v : h_b) v = rand_f32(rng, -1.0f, 1.0f);
+        for (auto& v : h_st) v = rand_f32(rng, -1.0f, 1.0f);
+        for (auto& v : h_w) v = rand_f32(rng, 0.5f, 1.5f);
+        for (auto& v : h_w2) v = rand_f32(rng, 0.5f, 1.5f);
+        for (auto& v : h_hc) v = rand_f32(rng, 0.1f, 0.9f);
+        auto ref_norm = [&](const std::vector<double>& x, const std::vector<float>& w) {
+            double ss = 0.0;
+            for (double v : x) ss += v * v;
+            const double inv = 1.0 / std::sqrt(ss / static_cast<double>(x.size()) + eps);
+            std::vector<float> o(x.size());
+            for (size_t i = 0; i < x.size(); ++i) o[i] = static_cast<float>(x[i] * inv * w[i]);
+            return o;
+        };
+        DevBuf<float> d_a, d_b, d_st, d_w, d_w2, d_hc, d_o1, d_o2, d_o3;
+        CHECK(d_a.upload(h_a) && d_b.upload(h_b) && d_st.upload(h_st) && d_w.upload(h_w) && d_w2.upload(h_w2) &&
+              d_hc.upload(h_hc) && d_o1.alloc(h_a.size()) && d_o2.alloc(h_a.size()) && d_o3.alloc(h_a.size()));
+        std::vector<float> want_rms, want_sum, want_addn, want_hc, want_res, want_ffn, want_sh;
+        for (int t = 0; t < N; ++t) {
+            std::vector<double> x(D), sum(D), hc(D);
+            for (int i = 0; i < D; ++i) {
+                const size_t o = static_cast<size_t>(t) * D + i;
+                x[i] = h_a[o];
+                sum[i] = static_cast<double>(h_a[o]) + h_b[o];
+                const size_t so = static_cast<size_t>(t) * 3 * D + i;
+                hc[i] = h_hc[0] * static_cast<double>(h_st[so]) + h_hc[1] * static_cast<double>(h_st[so + D]) +
+                        h_hc[2] * static_cast<double>(h_st[so + 2 * D]);
+            }
+            auto r = ref_norm(x, h_w);
+            want_rms.insert(want_rms.end(), r.begin(), r.end());
+            for (double v : sum) want_sum.push_back(static_cast<float>(v));
+            auto an = ref_norm(sum, h_w);
+            want_addn.insert(want_addn.end(), an.begin(), an.end());
+            auto hn = ref_norm(hc, h_w);
+            want_hc.insert(want_hc.end(), hn.begin(), hn.end());
+            if (t == 0) {  // MTP post-attn: res = x + upd, ffn = norm(res; w), shortcut = norm(x; w2)
+                for (double v : sum) want_res.push_back(static_cast<float>(v));
+                want_ffn = an;
+                want_sh = ref_norm(x, h_w2);
+            }
+        }
+        auto close = [](const std::vector<float>& got, const std::vector<float>& want, size_t n) {
+            for (size_t i = 0; i < n; ++i) {
+                if (!std::isfinite(got[i]) || std::fabs(got[i] - want[i]) > 2e-5f * (1.0f + std::fabs(want[i]))) return false;
+            }
+            return true;
+        };
+        std::vector<float> g1, g2, g3;
+        CHECK(launch_rmsnorm(d_a.ptr, d_w.ptr, d_o1.ptr, N, D, eps, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        CHECK(d_o1.download(g1) && close(g1, want_rms, want_rms.size()));
+        CHECK(launch_add_rmsnorm(d_a.ptr, d_b.ptr, d_w.ptr, d_o1.ptr, d_o2.ptr, N, D, eps, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        CHECK(d_o1.download(g1) && d_o2.download(g2));
+        CHECK(close(g1, want_sum, want_sum.size()) && close(g2, want_addn, want_addn.size()));
+        CHECK(launch_hc_read_rmsnorm(d_st.ptr, d_hc.ptr, d_w.ptr, d_o1.ptr, N, D, eps, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        CHECK(d_o1.download(g1) && close(g1, want_hc, want_hc.size()));
+        CHECK(launch_mtp_post_attn_norms(d_a.ptr, d_b.ptr, d_w.ptr, d_w2.ptr, d_o1.ptr, d_o2.ptr, d_o3.ptr,
+                                         D, eps, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        CHECK(d_o1.download(g1) && d_o2.download(g2) && d_o3.download(g3));
+        CHECK(close(g1, want_res, D) && close(g2, want_ffn, D) && close(g3, want_sh, D));
+        // FP32 HC write+read ops (kVec=6): outputs and written-back streams against the CPU.
+        std::vector<float> h_mix(9), h_ww(3), h_hc2(3);
+        for (auto& v : h_mix) v = rand_f32(rng, -0.3f, 0.6f);
+        for (auto& v : h_ww) v = rand_f32(rng, 0.1f, 0.8f);
+        for (auto& v : h_hc2) v = rand_f32(rng, 0.1f, 0.9f);
+        std::vector<double> st_new(h_st.size());
+        for (int t = 0; t < N; ++t) {
+            for (int i = 0; i < D; ++i) {
+                const size_t so = static_cast<size_t>(t) * 3 * D + i;
+                const double s0 = h_st[so], s1 = h_st[so + D], s2 = h_st[so + 2 * D];
+                const double u = h_b[static_cast<size_t>(t) * D + i];
+                for (int r = 0; r < 3; ++r) {
+                    st_new[so + static_cast<size_t>(r) * D] =
+                        h_mix[r * 3] * s0 + h_mix[r * 3 + 1] * s1 + h_mix[r * 3 + 2] * s2 + h_ww[r] * u;
+                }
+            }
+        }
+        auto read_ref = [&](const std::vector<double>& st, const std::vector<float>& hcw,
+                            const std::vector<float>& nw) {
+            std::vector<float> all;
+            for (int t = 0; t < N; ++t) {
+                std::vector<double> v(D);
+                for (int i = 0; i < D; ++i) {
+                    const size_t so = static_cast<size_t>(t) * 3 * D + i;
+                    v[i] = hcw[0] * st[so] + hcw[1] * st[so + D] + hcw[2] * st[so + 2 * D];
+                }
+                auto o = ref_norm(v, nw);
+                all.insert(all.end(), o.begin(), o.end());
+            }
+            return all;
+        };
+        const std::vector<double> st_old(h_st.begin(), h_st.end());
+        const auto want_p0 = read_ref(st_old, h_hc, h_w);
+        const auto want_p1 = read_ref(st_old, h_hc2, h_w2);
+        const auto want_w0 = read_ref(st_new, h_hc, h_w);
+        const auto want_w1 = read_ref(st_new, h_hc2, h_w2);
+        std::vector<float> want_st(st_new.begin(), st_new.end());
+        DevBuf<float> d_mix, d_ww, d_hc2, d_st2;
+        CHECK(d_mix.upload(h_mix) && d_ww.upload(h_ww) && d_hc2.upload(h_hc2));
+        CHECK(launch_hc_read_rmsnorm_pair(d_st.ptr, d_hc.ptr, d_w.ptr, d_o1.ptr, d_hc2.ptr, d_w2.ptr, d_o2.ptr,
+                                          N, D, eps, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        CHECK(d_o1.download(g1) && d_o2.download(g2));
+        CHECK(close(g1, want_p0, want_p0.size()) && close(g2, want_p1, want_p1.size()));
+        CHECK(d_st2.upload(h_st));
+        CHECK(launch_hc_write_read_rmsnorm(d_st2.ptr, d_mix.ptr, d_ww.ptr, d_b.ptr, d_hc.ptr, d_w.ptr, d_o1.ptr,
+                                           N, D, eps, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        CHECK(d_o1.download(g1) && d_st2.download(g3));
+        CHECK(close(g1, want_w0, want_w0.size()) && close(g3, want_st, want_st.size()));
+        CHECK(d_st2.upload(h_st));
+        CHECK(launch_hc_write_read_rmsnorm_pair(d_st2.ptr, d_mix.ptr, d_ww.ptr, d_b.ptr, d_hc.ptr, d_w.ptr,
+                                                d_o1.ptr, d_hc2.ptr, d_w2.ptr, d_o2.ptr, N, D, eps, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        CHECK(d_o1.download(g1) && d_o2.download(g2) && d_st2.download(g3));
+        CHECK(close(g1, want_w0, want_w0.size()) && close(g2, want_w1, want_w1.size()) &&
+              close(g3, want_st, want_st.size()));
+        std::printf("  flash_fp32_norms (N=5, D=5632: rmsnorm, add_rmsnorm, hc_read/pair, hc_write_read/pair, "
+                    "mtp_post_attn): ok\n");
     }
     std::printf("PASS flash shapes (BF16 embed, BF16 HC at D=5632, 8-head indexer)\n");
     return true;
