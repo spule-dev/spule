@@ -145,6 +145,10 @@ add_library(spule_core STATIC
   core/loader/json_lite.cpp
   core/loader/safetensors_mmap.cpp
   core/loader/hf_config.cpp
+  core/loader/hf_config_mistral_large5.cpp
+  core/loader/model_archive.cpp
+  core/loader/model_manifest.cpp
+  core/loader/tensor_name_map.cpp
   core/loader/exl3_loader.cpp
   core/loader/expert_bank_packer.cpp
   core/models/nemochonk_model.cpp
@@ -224,6 +228,19 @@ if(SPULE_BUILD_TESTS)
   )
   add_test(NAME loader_synthetic COMMAND spule_test_loader_synthetic)
   set_tests_properties(loader_synthetic PROPERTIES LABELS cpu)
+
+  add_executable(spule_test_flash_dialect tests/cpu/test_flash_dialect.cpp)
+  target_include_directories(spule_test_flash_dialect
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/core"
+  )
+  target_link_libraries(spule_test_flash_dialect PRIVATE spule_core)
+  target_compile_options(spule_test_flash_dialect PRIVATE -Wall -Wextra -Wpedantic)
+  set_target_properties(spule_test_flash_dialect PROPERTIES
+    BUILD_RPATH "${_spule_rpath}"
+  )
+  add_test(NAME flash_dialect COMMAND spule_test_flash_dialect)
+  set_tests_properties(flash_dialect PROPERTIES LABELS cpu)
 
   add_executable(spule_test_sampling_speculative tests/cpu/test_sampling_speculative.cpp)
   target_include_directories(spule_test_sampling_speculative

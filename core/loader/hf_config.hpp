@@ -5,6 +5,7 @@
 #define SPULE_LOADER_HF_CONFIG_HPP
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -22,7 +23,17 @@ struct QuantizationConfig {
     int mtp_bits = 0;
 };
 
+// Which config.json/params.json schema a checkpoint uses. NemoChonk is the HF transformers layout
+// (turboderp EXL3 Nano); MistralLarge5 is the Mistral-native layout (NemoChonk-Flash EXL3),
+// parsed strictly: a missing key, a wrong type or an unsupported value is an error, never a silent
+// default. Keys the engine does not use (training-only knobs) are ignored.
+enum class ConfigDialect : uint8_t {
+    NemoChonk = 0,
+    MistralLarge5 = 1,
+};
+
 struct HfModelConfig {
+    ConfigDialect dialect = ConfigDialect::NemoChonk;
     std::string model_type;
     std::vector<std::string> architectures;
     uint32_t vocab_size = 0;
@@ -58,6 +69,12 @@ struct HfModelConfig {
     uint32_t dsa_head_dim = 0;
     uint32_t dsa_topk = 0;
     double dsa_norm_eps = 1e-6;
+    // Mistral-native only: FP8 formats requested by the checkpoint, and one mode per pattern position
+    // ('F' = own indexer + sparse attention, 'O' = off). "shared" is rejected at parse time.
+    bool dsa_fp8_specified = false;
+    bool dsa_fp8_indexer = false;
+    bool dsa_fp8_kv_cache = false;
+    std::string dsa_sharing_modes;
 
     // MoE parameters
     uint32_t num_routed_experts = 0;
@@ -68,6 +85,8 @@ struct HfModelConfig {
     double moe_routed_scale = 1.0;
     std::string moe_router_bias_space;
     bool moe_shortcut_pos1 = false;
+    uint32_t moe_num_shared_experts = 1;
+    std::string moe_renorm_strategy;
 
     // Wide residual / Hyper-Connections
     uint32_t wide_residual_num_streams = 1;
@@ -80,6 +99,9 @@ struct HfModelConfig {
     bool mtp_shortcut_moe = false;
     std::string mtp_norm_strategy;
     uint32_t mtp_dsa_topk = 0;
+    uint32_t mtp_dsa_n_heads = 0;
+    uint32_t mtp_dsa_head_dim = 0;
+    bool mtp_fp8_kv_cache = false;
 
     // Vision tower parameters
     bool has_vision = false;
@@ -126,7 +148,22 @@ bool parse_hybrid_layer_pattern(
     std::vector<LayerSpec>& out,
     std::string& err);
 
+// Reads config.json (and, for the Mistral-native dialect, params.json named by spule-model.json or
+// next to config.json). Unknown model types keep the NemoChonk parse for backward compatibility.
 bool load_hf_config(const std::string& model_dir, HfModelConfig& out, std::string& err);
+
+class JsonValue;
+
+namespace detail {
+// Mistral-native dialect (hf_config_mistral_large5.cpp); params_file "" means params.json.
+bool parse_mistral_large5(const std::filesystem::path& root,
+                          const JsonValue& cfg_json,
+                          const std::string& params_file,
+                          HfModelConfig& out,
+                          std::string& err);
+// Optional preprocessor_config.json: image mean/std and longest_edge override.
+bool apply_preprocessor_config(const std::filesystem::path& root, HfModelConfig& out, std::string& err);
+}  // namespace detail
 
 }  // namespace spule::loader
 

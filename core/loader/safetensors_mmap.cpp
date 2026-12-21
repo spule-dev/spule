@@ -16,6 +16,7 @@
 #include <set>
 
 #include "loader/json_lite.hpp"
+#include "loader/tensor_name_map.hpp"
 
 namespace spule::loader {
 
@@ -138,6 +139,7 @@ SafetensorsArchive::SafetensorsArchive(SafetensorsArchive&& other) noexcept
       shards_(std::move(other.shards_)),
       tensors_(std::move(other.tensors_)),
       index_(std::move(other.index_)),
+      owned_(std::move(other.owned_)),
       total_mapped_bytes_(other.total_mapped_bytes_) {
     other.total_mapped_bytes_ = 0;
 }
@@ -149,6 +151,7 @@ SafetensorsArchive& SafetensorsArchive::operator=(SafetensorsArchive&& other) no
         shards_ = std::move(other.shards_);
         tensors_ = std::move(other.tensors_);
         index_ = std::move(other.index_);
+        owned_ = std::move(other.owned_);
         total_mapped_bytes_ = other.total_mapped_bytes_;
         other.total_mapped_bytes_ = 0;
     }
@@ -158,6 +161,7 @@ SafetensorsArchive& SafetensorsArchive::operator=(SafetensorsArchive&& other) no
 void SafetensorsArchive::close() noexcept {
     index_.clear();
     tensors_.clear();
+    owned_.clear();
     for (auto& shard : shards_) {
         if (shard.base != nullptr && shard.file_size > 0) {
             ::munmap(const_cast<uint8_t*>(shard.base), shard.file_size);
@@ -174,7 +178,11 @@ void SafetensorsArchive::close() noexcept {
     total_mapped_bytes_ = 0;
 }
 
-bool SafetensorsArchive::map_shard(const std::string& path, uint32_t shard_index, std::string& err) {
+bool SafetensorsArchive::map_shard(const std::string& path,
+                                   uint32_t shard_index,
+                                   const TensorNameMap* names,
+                                   const std::vector<std::string>* include_prefixes,
+                                   std::string& err) {
     struct ShardGuard {
         int fd = -1;
         void* mapped = MAP_FAILED;
@@ -185,7 +193,7 @@ bool SafetensorsArchive::map_shard(const std::string& path, uint32_t shard_index
         }
     } guard;
 
-    guard.fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK);
+    guard.fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (guard.fd < 0) {
         err = "failed to open shard " + path + ": " + std::strerror(errno);
         return false;
@@ -212,12 +220,12 @@ bool SafetensorsArchive::map_shard(const std::string& path, uint32_t shard_index
         return false;
     }
     guard.len = file_size;
-    ::close(guard.fd);
-    guard.fd = -1;
 
+    // The descriptor stays open for posix_fadvise(DONTNEED) in release_pages().
     MappedShard shard;
     shard.path = path;
-    shard.fd = -1;
+    shard.fd = guard.fd;
+    guard.fd = -1;
     shard.base = static_cast<const uint8_t*>(guard.mapped);
     shard.file_size = file_size;
     shards_.push_back(std::move(shard));
@@ -243,7 +251,18 @@ bool SafetensorsArchive::map_shard(const std::string& path, uint32_t shard_index
     }
 
     tensors_.reserve(tensors_.size() + entries.size());
+    std::string logical;
     for (auto& e : entries) {
+        if (include_prefixes != nullptr) {
+            bool keep = false;
+            for (const std::string& pre : *include_prefixes) {
+                if (e.name.compare(0, pre.size(), pre) == 0) {
+                    keep = true;
+                    break;
+                }
+            }
+            if (!keep) continue;
+        }
         const DType dt = parse_dtype(e.dtype);
         if (dt == DType::Unknown) {
             err = path + ": unsupported dtype '" + e.dtype + "' for tensor '" + e.name + "'";
@@ -285,7 +304,16 @@ bool SafetensorsArchive::map_shard(const std::string& path, uint32_t shard_index
         }
 
         TensorView view;
-        view.name = std::move(e.name);
+        if (names != nullptr && names->active()) {
+            if (!names->map(e.name, logical, err)) {
+                err = path + ": " + err;
+                return false;
+            }
+            view.name = std::move(logical);
+            logical.clear();
+        } else {
+            view.name = std::move(e.name);
+        }
         view.dtype = dt;
         view.shape = std::move(e.shape);
         view.data = base + data_base_offset + e.offset_begin;
@@ -298,6 +326,10 @@ bool SafetensorsArchive::map_shard(const std::string& path, uint32_t shard_index
 }
 
 bool SafetensorsArchive::open(const std::string& model_dir, std::string& err) {
+    return open(model_dir, ArchiveOpenOptions{}, err);
+}
+
+bool SafetensorsArchive::open(const std::string& model_dir, const ArchiveOpenOptions& opts, std::string& err) {
     close();
     namespace fs = std::filesystem;
 
@@ -359,12 +391,33 @@ bool SafetensorsArchive::open(const std::string& model_dir, std::string& err) {
     }
 
     model_dir_ = model_dir;
-    shards_.reserve(shard_paths.size());
+    shards_.reserve(shard_paths.size() + opts.extra_sources.size());
     for (size_t i = 0; i < shard_paths.size(); ++i) {
-        if (!map_shard(shard_paths[i], static_cast<uint32_t>(i), err)) {
+        if (!map_shard(shard_paths[i], static_cast<uint32_t>(i), opts.names, nullptr, err)) {
             close();
             return false;
         }
+    }
+    for (const ArchiveExtraSource& src : opts.extra_sources) {
+        if (src.include_prefixes.empty()) {
+            err = "extra source without include_prefixes: " + src.path;
+            close();
+            return false;
+        }
+        const size_t before = tensors_.size();
+        if (!map_shard(src.path, static_cast<uint32_t>(shards_.size()), opts.names, &src.include_prefixes, err)) {
+            close();
+            return false;
+        }
+        if (tensors_.size() == before) {
+            err = "extra source contributes no tensor (check include_prefixes): " + src.path;
+            close();
+            return false;
+        }
+    }
+    if (opts.names != nullptr && opts.names->active() && !concat_gdp_convs(err)) {
+        close();
+        return false;
     }
 
     // Build lookup map only after tensors_ stops growing so string_views stay valid.
@@ -372,7 +425,8 @@ bool SafetensorsArchive::open(const std::string& model_dir, std::string& err) {
     for (size_t i = 0; i < tensors_.size(); ++i) {
         auto [it, inserted] = index_.emplace(tensors_[i].name, i);
         if (!inserted) {
-            err = "duplicate tensor name across shards: " + tensors_[i].name;
+            err = "duplicate tensor name across shards (or a name collision between sources): " +
+                  tensors_[i].name;
             close();
             return false;
         }
@@ -387,6 +441,120 @@ const TensorView* SafetensorsArchive::find(std::string_view name) const noexcept
         return nullptr;
     }
     return &tensors_[it->second];
+}
+
+bool SafetensorsArchive::concat_gdp_convs(std::string& err) {
+    constexpr std::string_view kQ = ".mixer.q_conv1d.weight";
+    std::vector<size_t> drop;
+    std::vector<TensorView> made;
+    for (size_t i = 0; i < tensors_.size(); ++i) {
+        const std::string& qn = tensors_[i].name;
+        if (qn.size() <= kQ.size() || qn.compare(qn.size() - kQ.size(), kQ.size(), kQ) != 0) continue;
+        const std::string stem = qn.substr(0, qn.size() - kQ.size());
+        const std::string kn = stem + ".mixer.k_conv1d.weight";
+        const std::string vn = stem + ".mixer.v_conv1d.weight";
+        size_t ik = tensors_.size(), iv = tensors_.size();
+        for (size_t j = 0; j < tensors_.size(); ++j) {
+            if (tensors_[j].name == kn) ik = j;
+            else if (tensors_[j].name == vn) iv = j;
+        }
+        if (ik == tensors_.size() || iv == tensors_.size()) {
+            err = "GDP conv parts incomplete for " + stem + " (need q, k and v conv1d)";
+            return false;
+        }
+        const TensorView* parts[3] = {&tensors_[i], &tensors_[ik], &tensors_[iv]};
+        int64_t channels = 0;
+        const int64_t kernel = parts[0]->shape.size() == 2 ? parts[0]->shape[1] : -1;
+        for (const TensorView* t : parts) {
+            if (t->dtype != parts[0]->dtype || t->shape.size() != 2 || t->shape[1] != kernel || kernel <= 0 ||
+                t->shape[0] <= 0) {
+                err = "GDP conv parts must share dtype and be [C, K]: " + t->name;
+                return false;
+            }
+            channels += t->shape[0];
+        }
+        const size_t bytes = parts[0]->nbytes + parts[1]->nbytes + parts[2]->nbytes;
+        auto buf = std::make_unique<uint8_t[]>(bytes);
+        size_t off = 0;
+        for (const TensorView* t : parts) {
+            std::memcpy(buf.get() + off, t->data, t->nbytes);
+            off += t->nbytes;
+        }
+        TensorView v;
+        v.name = stem + ".mixer.conv1d.weight";
+        v.dtype = parts[0]->dtype;
+        v.shape = {channels, 1, kernel};
+        v.data = buf.get();
+        v.nbytes = bytes;
+        v.shard_index = TensorView::kSynthesizedShard;
+        owned_.push_back(std::move(buf));
+        made.push_back(std::move(v));
+        drop.push_back(i);
+        drop.push_back(ik);
+        drop.push_back(iv);
+    }
+    // Every conv part must have been consumed: a k/v part without its q part is a mapping gap.
+    for (size_t i = 0; i < tensors_.size(); ++i) {
+        if (std::find(drop.begin(), drop.end(), i) != drop.end()) continue;
+        const std::string& n = tensors_[i].name;
+        for (const char* part : {".mixer.k_conv1d.weight", ".mixer.v_conv1d.weight"}) {
+            const size_t len = std::strlen(part);
+            if (n.size() > len && n.compare(n.size() - len, len, part) == 0) {
+                err = "GDP conv part without its q part: " + n;
+                return false;
+            }
+        }
+    }
+    if (drop.empty()) return true;
+    std::sort(drop.begin(), drop.end());
+    if (std::adjacent_find(drop.begin(), drop.end()) != drop.end()) {
+        err = "GDP conv part used twice";
+        return false;
+    }
+    std::vector<TensorView> kept;
+    kept.reserve(tensors_.size() - drop.size() + made.size());
+    size_t d = 0;
+    for (size_t i = 0; i < tensors_.size(); ++i) {
+        if (d < drop.size() && drop[d] == i) {
+            ++d;
+            continue;
+        }
+        kept.push_back(std::move(tensors_[i]));
+    }
+    for (auto& v : made) kept.push_back(std::move(v));
+    tensors_ = std::move(kept);
+    return true;
+}
+
+void SafetensorsArchive::release_pages(const TensorView& tv) const noexcept {
+    if (tv.shard_index >= shards_.size() || tv.nbytes == 0) return;
+    const MappedShard& sh = shards_[tv.shard_index];
+    if (sh.base == nullptr || tv.data < sh.base) return;
+    const uintptr_t page = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(tv.data);
+    const uintptr_t end = begin + tv.nbytes;
+    const uintptr_t a = begin & ~(page - 1u);
+    const uintptr_t b = (end + page - 1u) & ~(page - 1u);
+    const uintptr_t lim = reinterpret_cast<uintptr_t>(sh.base) + ((sh.file_size + page - 1u) & ~(page - 1u));
+    // MADV_DONTNEED unmaps our view of the pages (a read-only private file mapping re-faults them
+    // from the file); FADV_DONTNEED then lets the kernel drop the now unmapped clean cache pages.
+    (void)::madvise(reinterpret_cast<void*>(a), static_cast<size_t>(std::min(b, lim) - a), MADV_DONTNEED);
+    if (sh.fd >= 0) {
+        const off_t off = static_cast<off_t>(begin - reinterpret_cast<uintptr_t>(sh.base));
+        (void)::posix_fadvise(sh.fd, off, static_cast<off_t>(tv.nbytes), POSIX_FADV_DONTNEED);
+    }
+}
+
+uint64_t SafetensorsArchive::release_pages_with_prefix(std::string_view prefix) const noexcept {
+    uint64_t bytes = 0;
+    for (const TensorView& tv : tensors_) {
+        if (tv.shard_index == TensorView::kSynthesizedShard) continue;
+        if (tv.name.size() >= prefix.size() && tv.name.compare(0, prefix.size(), prefix) == 0) {
+            release_pages(tv);
+            bytes += tv.nbytes;
+        }
+    }
+    return bytes;
 }
 
 }  // namespace spule::loader

@@ -25,6 +25,7 @@
 #include "kernels/vision_ops.hpp"
 #include "backend.hpp"
 #include "loader/exl3_loader.hpp"
+#include "loader/model_archive.hpp"
 #include "loader/safetensors_mmap.hpp"
 
 namespace spule::models {
@@ -49,7 +50,10 @@ uint64_t model_files_identity(const std::string& dir) {
     for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
         std::string name = e.path().filename().string();
         const bool shard = name.size() > 12u && name.compare(name.size() - 12u, 12u, ".safetensors") == 0;
-        if (shard || name == "config.json" || name == "quantization_config.json") names.push_back(std::move(name));
+        if (shard || name == "config.json" || name == "quantization_config.json" || name == "params.json" ||
+            name == "spule-model.json") {
+            names.push_back(std::move(name));
+        }
     }
     std::sort(names.begin(), names.end());
     engine::Fnv1a64 f;
@@ -63,6 +67,23 @@ uint64_t model_files_identity(const std::string& dir) {
         }
     }
     return f.h;
+}
+
+// MemAvailable from /proc/meminfo in bytes, 0 when unavailable.
+uint64_t read_mem_available_bytes() {
+    std::FILE* f = std::fopen("/proc/meminfo", "r");
+    if (f == nullptr) return 0;
+    char line[256];
+    uint64_t kib = 0;
+    while (std::fgets(line, sizeof(line), f) != nullptr) {
+        unsigned long long v = 0;
+        if (std::sscanf(line, "MemAvailable: %llu kB", &v) == 1) {
+            kib = v;
+            break;
+        }
+    }
+    std::fclose(f);
+    return kib * 1024u;
 }
 
 // Identity of the running program: device, inode, size and modification time of its file.
@@ -737,7 +758,11 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
     if (!loader::load_hf_config(cfg.model_path, cfg_, err)) {
         return SPULE_ERR_IO;
     }
-    if (cfg_.model_type != "nemochonk" && cfg_.model_type != "nemochonk_text") {
+    // mistral_large5 = NemoChonk-Flash in the Mistral-native layout (renamed to the NemoChonk names at
+    // archive open). Its config parses here; the weight formats it adds (BF16 embedding, EXL3 indexer
+    // wq_b, MXFP4/BF16 MTP, F16 vision) are rejected below with a clear error until they are wired.
+    if (cfg_.model_type != "nemochonk" && cfg_.model_type != "nemochonk_text" &&
+        cfg_.model_type != "mistral_large5") {
         err = "unsupported model_type for NemoChonkEngine: " + cfg_.model_type;
         return SPULE_ERR_UNSUPPORTED_MODEL;
     }
@@ -949,8 +974,15 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
                     local_gdp_heads_ * cfg_.num_householder * cfg_.v_head_dim;
 
     loader::SafetensorsArchive archive;
-    if (!archive.open(cfg.model_path, err)) {
+    if (!loader::open_model_archive(cfg.model_path, cfg_, archive, err)) {
         return SPULE_ERR_IO;
+    }
+    // Drop the page cache behind each trunk layer once its device copies are done, so a checkpoint
+    // larger than half of RAM does not keep the file pages next to the GPU copy on a UMA machine.
+    // Default on for the Mistral-native (Flash) checkpoint, off otherwise; SPULE_LOAD_DROP_PAGECACHE=0/1.
+    bool drop_pagecache = cfg_.dialect == loader::ConfigDialect::MistralLarge5;
+    if (const char* env_drop = std::getenv("SPULE_LOAD_DROP_PAGECACHE"); env_drop && env_drop[0]) {
+        drop_pagecache = env_flag_true("SPULE_LOAD_DROP_PAGECACHE");
     }
     loader::Exl3ModelInventory inv;
     if (!loader::build_exl3_inventory(archive, inv, err)) {
@@ -964,6 +996,34 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         hipEventCreateWithFlags(&ev_join_, hipEventDisableTiming) != hipSuccess) {
         err = "failed to initialize HIP device 0 streams/events";
         return SPULE_ERR_HIP;
+    }
+    // Early budget check: fail before the first upload when the weights alone cannot fit, instead of
+    // after minutes of loading with a generic allocation error. The estimate is a lower bound
+    // (tensor bytes only); SPULE_LOAD_SKIP_BUDGET_CHECK=1 disables the check. Enforced only for the
+    // Flash checkpoint for now: what hipMemGetInfo reports on this UMA part is confirmed at its first
+    // load, and the established NemoChonk path must not change behaviour on that unverified number.
+    if (cfg_.dialect == loader::ConfigDialect::MistralLarge5) {
+        const bool skip_budget = env_flag_true("SPULE_LOAD_SKIP_BUDGET_CHECK");
+        const bool with_vision = cfg_.has_vision && cfg.enable_vision != 0u;
+        // MTP is loaded only from an EXL3 mtp.fc (see stage 3 below); count it only then.
+        const bool with_mtp = expect_mtp && archive.find("mtp.fc.trellis") != nullptr;
+        const auto budget = loader::estimate_weight_budget(archive, tp_size_, with_mtp, with_vision);
+        // On this UMA part hipMemGetInfo may report only the VRAM carve-out while allocations can come
+        // from GTT; until that is confirmed, fail only when both it and MemAvailable are too small.
+        const uint64_t avail_b = read_mem_available_bytes();
+        size_t free_b = 0, total_b = 0;
+        if (!skip_budget && hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b > 0 &&
+            budget.per_rank_bytes > std::max<uint64_t>(free_b, avail_b)) {
+            constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+            char msg[320];
+            std::snprintf(msg, sizeof(msg),
+                          "not enough memory for the weights: need >= %.2f GiB per rank, device reports %.2f GiB "
+                          "free of %.2f GiB, MemAvailable %.2f GiB (SPULE_LOAD_SKIP_BUDGET_CHECK=1 tries anyway)",
+                          static_cast<double>(budget.per_rank_bytes) / kGiB, static_cast<double>(free_b) / kGiB,
+                          static_cast<double>(total_b) / kGiB, static_cast<double>(avail_b) / kGiB);
+            err = msg;
+            return SPULE_ERR_OUT_OF_MEMORY;
+        }
     }
     // Ensure async H2D copies from archive's mmap drain before archive destructs on any exit path.
     struct StreamSyncGuard {
@@ -1430,7 +1490,9 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         }
     }
     if (!emb_spec) {
-        err = "missing quantized embedding model.language_model.embed_tokens";
+        err = cfg_.dialect == loader::ConfigDialect::MistralLarge5
+                  ? "mistral_large5: BF16 token embedding is not supported yet (M7.2)"
+                  : "missing quantized embedding model.language_model.embed_tokens";
         return SPULE_ERR_UNSUPPORTED_MODEL;
     }
     if (!kernels::upload_exl3_embed(*emb_spec, stream_, embed_, err)) {
@@ -1537,6 +1599,13 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
                 L.moe.w1_bank.layout.num_experts > 0
                     ? (bank_bytes / L.moe.w1_bank.layout.num_experts)
                     : 0u);
+        }
+        if (drop_pagecache) {
+            if (hipStreamSynchronize(stream_) != hipSuccess) {
+                err = "hipStreamSynchronize failed after loading layer " + std::to_string(il);
+                return SPULE_ERR_HIP;
+            }
+            (void)archive.release_pages_with_prefix(pfx + ".");
         }
     }
     trunk_dense_bytes_ = (weight_bytes_ - wb_before_trunk) - trunk_moe_bank_bytes;

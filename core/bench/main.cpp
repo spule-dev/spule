@@ -25,6 +25,7 @@
 #include "loader/exl3_loader.hpp"
 #include "loader/expert_bank_packer.hpp"
 #include "loader/hf_config.hpp"
+#include "loader/model_archive.hpp"
 #include "loader/safetensors_mmap.hpp"
 #include "spule_api.h"
 
@@ -177,7 +178,7 @@ int run_hip_selftest() {
     return 0;
 }
 
-int run_inspect_model(const std::string& model_dir, bool pack_one_moe) {
+int run_inspect_model(const std::string& model_dir, bool pack_one_moe, uint32_t world_size) {
     using Clock = std::chrono::steady_clock;
     auto ms_since = [](Clock::time_point t0, Clock::time_point t1) {
         return std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -194,7 +195,7 @@ int run_inspect_model(const std::string& model_dir, bool pack_one_moe) {
     const auto t1 = Clock::now();
 
     spule::loader::SafetensorsArchive archive;
-    if (!archive.open(model_dir, err)) {
+    if (!spule::loader::open_model_archive(model_dir, cfg, archive, err)) {
         std::fprintf(stderr, "SafetensorsArchive::open failed: %s\n", err.c_str());
         return 1;
     }
@@ -297,6 +298,55 @@ int run_inspect_model(const std::string& model_dir, bool pack_one_moe) {
         inv.expert_groups.size(),
         shared_suh_count);
     std::printf("companion_tensors: %zu\n", inv.companions.size());
+
+    if (cfg.dialect == spule::loader::ConfigDialect::MistralLarge5) {
+        std::printf(
+            "dialect: mistral_large5 blocks=%u dsa_sharing=\"%s\" fp8_indexer=%d fp8_kv=%d mtp_fp8_kv=%d "
+            "renorm=\"%s\" routed_scale=%.4f latent_norm=%d shortcut_pos1=%d mtp_shortcut=%d unemb_fp32=%d\n",
+            cfg.num_hidden_layers,
+            cfg.dsa_sharing_modes.c_str(),
+            static_cast<int>(cfg.dsa_fp8_indexer),
+            static_cast<int>(cfg.dsa_fp8_kv_cache),
+            static_cast<int>(cfg.mtp_fp8_kv_cache),
+            cfg.moe_renorm_strategy.c_str(),
+            cfg.moe_routed_scale,
+            static_cast<int>(cfg.moe_expert_latent_rms_norm),
+            static_cast<int>(cfg.moe_shortcut_pos1),
+            static_cast<int>(cfg.mtp_shortcut_moe),
+            static_cast<int>(cfg.unemb_logits_in_fp32));
+        std::printf(
+            "vision: present=%d layers=%u hidden=%u heads=%u patch=%u image=%u merge=%u\n",
+            static_cast<int>(cfg.has_vision),
+            cfg.vision_num_layers,
+            cfg.vision_hidden_size,
+            cfg.vision_num_heads,
+            cfg.vision_patch_size,
+            cfg.vision_image_size,
+            cfg.spatial_merge_size);
+        std::vector<std::string> problems;
+        const bool roles_ok = spule::loader::check_flash_roles(archive, cfg, problems);
+        std::printf("roles: %s (%zu problems)\n", roles_ok ? "ok" : "FAILED", problems.size());
+        for (size_t i = 0; i < problems.size() && i < 40; ++i) {
+            std::printf("  %s\n", problems[i].c_str());
+        }
+        if (!roles_ok) return 1;
+    }
+    {
+        const uint32_t tp = world_size == 0 ? 1u : world_size;
+        const auto b = spule::loader::estimate_weight_budget(archive, tp, cfg.mtp_num_hidden_layers > 0, cfg.has_vision);
+        std::printf(
+            "budget: tp=%u trunk=%.2f GiB experts=%.2f GiB embed=%.2f GiB mtp=%.2f GiB vision=%.2f GiB "
+            "replicated=%.2f GiB sharded=%.2f GiB per_rank>=%.2f GiB (weights only, before runtime buffers)\n",
+            tp,
+            static_cast<double>(b.trunk_bytes) / kBytesPerGiB,
+            static_cast<double>(b.experts_bytes) / kBytesPerGiB,
+            static_cast<double>(b.embed_bytes) / kBytesPerGiB,
+            static_cast<double>(b.mtp_bytes) / kBytesPerGiB,
+            static_cast<double>(b.vision_bytes) / kBytesPerGiB,
+            static_cast<double>(b.replicated_bytes) / kBytesPerGiB,
+            static_cast<double>(b.sharded_bytes) / kBytesPerGiB,
+            static_cast<double>(b.per_rank_bytes) / kBytesPerGiB);
+    }
 
     if (pack_one_moe && !inv.expert_groups.empty()) {
         // Pack first layer's expert groups sharing the same layer_prefix (e.g. w1 + w2).
@@ -1433,7 +1483,7 @@ int main(int argc, char** argv) {
     if (do_selftest && run_hip_selftest() != 0) {
         return 1;
     }
-    if (!inspect_model_dir.empty() && run_inspect_model(inspect_model_dir, pack_one_moe) != 0) {
+    if (!inspect_model_dir.empty() && run_inspect_model(inspect_model_dir, pack_one_moe, run_opt.world_size) != 0) {
         return 1;
     }
     if (!run_opt.model_dir.empty() && run_model(run_opt) != 0) {

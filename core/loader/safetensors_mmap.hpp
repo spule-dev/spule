@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -42,9 +43,28 @@ struct TensorView {
     std::vector<int64_t> shape;
     const uint8_t* data = nullptr;
     size_t nbytes = 0;
-    uint32_t shard_index = 0;
+    uint32_t shard_index = 0;  // kSynthesizedShard for archive-owned (synthesized) tensors
+
+    static constexpr uint32_t kSynthesizedShard = 0xFFFFFFFFu;
 
     int64_t numel() const noexcept;
+};
+
+class TensorNameMap;
+
+// An extra safetensors file whose tensors join the archive when their checkpoint-native name starts
+// with one of include_prefixes (all other tensors of the file are ignored and never read).
+struct ArchiveExtraSource {
+    std::string path;
+    std::vector<std::string> include_prefixes;
+};
+
+struct ArchiveOpenOptions {
+    // Renames checkpoint-native names to logical ones; nullptr or inactive = identity. With an active
+    // map, separate GDP conv tensors (mixer.{q,k,v}_conv1d.weight, [C, K] each) are concatenated
+    // into one logical mixer.conv1d.weight [Cq + Ck + Cv, 1, K] held in archive-owned memory.
+    const TensorNameMap* names = nullptr;
+    std::vector<ArchiveExtraSource> extra_sources;
 };
 
 class SafetensorsArchive {
@@ -58,7 +78,15 @@ public:
     SafetensorsArchive& operator=(SafetensorsArchive&& other) noexcept;
 
     bool open(const std::string& model_dir, std::string& err);
+    bool open(const std::string& model_dir, const ArchiveOpenOptions& opts, std::string& err);
     void close() noexcept;
+
+    // Drops the page-cache pages behind a file-backed tensor (madvise + posix_fadvise DONTNEED).
+    // Safe at any time: a later read faults the bytes back in from the file. Call it only after the
+    // device copies that read the tensor have completed, or the drop is wasted work.
+    void release_pages(const TensorView& tv) const noexcept;
+    // release_pages for every tensor whose logical name starts with prefix; returns bytes released.
+    uint64_t release_pages_with_prefix(std::string_view prefix) const noexcept;
 
     const TensorView* find(std::string_view name) const noexcept;
     const std::vector<TensorView>& tensors() const noexcept { return tensors_; }
@@ -74,12 +102,18 @@ private:
         size_t file_size = 0;
     };
 
-    bool map_shard(const std::string& path, uint32_t shard_index, std::string& err);
+    bool map_shard(const std::string& path,
+                   uint32_t shard_index,
+                   const TensorNameMap* names,
+                   const std::vector<std::string>* include_prefixes,
+                   std::string& err);
+    bool concat_gdp_convs(std::string& err);
 
     std::string model_dir_;
     std::vector<MappedShard> shards_;
     std::vector<TensorView> tensors_;
     std::unordered_map<std::string_view, size_t> index_;
+    std::vector<std::unique_ptr<uint8_t[]>> owned_;  // backing store of synthesized tensors
     uint64_t total_mapped_bytes_ = 0;
 };
 
