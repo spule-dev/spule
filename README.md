@@ -47,9 +47,9 @@ All workloads, greedy numbers and memory details are under [Benchmarks](#benchma
 
 ## Installation
 
-### Quick install
+### Quick install (recommended)
 
-On a Strix Halo machine with Ubuntu 26.04 (or 24.04), the interactive installer checks the system, explains every step, and asks before it uses `sudo` or downloads anything:
+On an AMD Strix Halo machine running Ubuntu 26.04 (or 24.04), the interactive installer checks the hardware, explains every step, and asks before using `sudo` or downloading anything (run it as your normal user, not with `sudo`):
 
 ```bash
 git clone https://github.com/spule-dev/spule.git
@@ -58,7 +58,7 @@ cd spule
 ./install.sh
 ```
 
-Or without cloning first (the installer clones to `~/.local/src/spule` and continues from there):
+Or without cloning first (clones to `~/.local/src/spule` and continues from there):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/spule-dev/spule/main/install.sh | bash
@@ -66,12 +66,15 @@ curl -fsSL https://raw.githubusercontent.com/spule-dev/spule/main/install.sh | b
 
 What it does, skipping whatever is already in place:
 
-- installs ROCm if it is missing (10.1 on Ubuntu 26.04, 7.2.4 on 24.04; no kernel driver), adds you to the `render`/`video` groups, and offers the GTT kernel parameters so the GPU can use most of the RAM
-- builds `core/` and `app/`, installs `~/.local/bin/spule` (ROCm found through its `RUNPATH`) and runs `spule inspect --hip-selftest`
-- downloads NemoChonk-Nano-95B-A7B `sc_4.12bpw` (~49 GiB, after showing the size) and creates a systemd user service with settings for your RAM (`TP=1` needs 128 GB)
-- for `TP=2`, run it on both machines (`--role leader --peer <node2>` on node 1, `--role worker` on node 2): it installs the donnerkeule driver (DKMS, from a tested commit; a reboot follows), builds the `usb4_rdma` libibverbs provider from a checksum-verified rdma-core release, sets up the module options and the `tbv0` netdev as a boot service, and runs `spule_test_rdma` between the nodes. Both nodes need the same context length (`--max-context`); the installer asks for it. `TP=2` needs Linux 7.2 or newer; with an older kernel the installer explains how to get one.
+- **ROCm & GPU setup:** installs ROCm if missing (10.1 on Ubuntu 26.04, 7.2.4 on 24.04; single-key GPG fingerprint check, no kernel driver), adds you to `render`/`video`, and configures the GTT kernel parameters (`amdgpu.gttsize`, `ttm.pages_limit`, `ttm.page_pool_size`, plus `kho=off` on Linux 7.x) via a GRUB drop-in.
+- **Build & self-test:** builds `core/` and `app/`, installs `~/.local/bin/spule` (ROCm found via `RUNPATH`, no `LD_LIBRARY_PATH`), and runs `spule inspect --hip-selftest`.
+- **Model & service:** downloads `NemoChonk-Nano-95B-A7B` `sc_4.12bpw` (~49 GiB, resumable, SHA-256 verified) and installs a `systemd --user` service sized for your RAM (`TP=1` needs 128 GB).
+- **2-node USB4 RDMA (`TP=2`):** run `./install.sh --role leader --peer <node2>` on node 1 and `./install.sh --role worker` on node 2. It builds the pinned [`donnerkeule`](https://github.com/neuhaus/donnerkeule) driver (DKMS; reboot required), builds the `usb4_rdma` libibverbs provider from a checksum-verified `rdma-core` release (`61.0` on 26.04, `50.0` on 24.04), sets up `tbv0` (`10.77.0.1/24` / `.2/24` by default) and `spule-usb4-rdma.service` with matching `dmabuf_verbs=0`, and runs `spule_test_rdma`. Both nodes must use the same `--max-context`. `TP=2` requires Linux `>= 7.2` (on older kernels the installer prints a mainline upgrade guide).
 
-Re-running is safe. `--yes` answers all questions for automation (together with `--role`); `./install.sh --help` lists all options. Exit status 2 means the installer finished but left manual steps (a reboot, a re-login, the other node), listed at the end. The sections below describe the same steps for a manual installation.
+Re-running is safe. Pass `--yes` together with `--role` for unattended runs, or `./install.sh --help` for all flags. Exit status `2` means the installer finished with manual follow-ups (reboot, re-login, or the peer node) listed at the end.
+
+<details>
+<summary><strong>Manual installation (build from source)</strong></summary>
 
 ### Requirements
 
@@ -133,6 +136,8 @@ hf download turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 \
   --revision sc_4.12bpw \
   --local-dir /path/to/nemochonk-exl3
 ```
+
+</details>
 
 ---
 
@@ -268,7 +273,8 @@ spule/
 │       ├── spule-ffi/         # Safe Rust bindings to spule_api.h
 │       ├── spule-server/      # axum OpenAI HTTP/SSE server, minijinja templates, tokenizer, vision prep, prefix/disk cache
 │       └── spule-cli/         # spule serve | worker | bench | inspect
-└── tests/                     # CPU, GPU, and RDMA unit & parity tests
+├── install.sh                 # Interactive Strix Halo installer (TP=1 and TP=2)
+└── tests/                     # CPU, GPU, RDMA, and offline installer tests
 ```
 
 - **Strict FFI boundary:** Rust never touches GPU pointers, streams, or RDMA handles.
@@ -323,6 +329,9 @@ ctest --preset rocm10 --output-on-failure
 # Rust unit, template, server, and FFI tests + Clippy
 SPULE_CORE_BUILD_DIR=$PWD/build/rocm10 cargo test --manifest-path app/Cargo.toml
 SPULE_CORE_BUILD_DIR=$PWD/build/rocm10 cargo clippy --manifest-path app/Cargo.toml --all-targets -- -D warnings
+
+# Offline installer test suite (53 stubbed cases, touches nothing on host)
+./tests/installer/test_install.sh
 
 # Core model parity check (prefix fork + exact MTP verification)
 ./build/rocm10/spule_core_bench \
