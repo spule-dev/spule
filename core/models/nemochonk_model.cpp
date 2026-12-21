@@ -293,6 +293,8 @@ NemoChonkEngine::~NemoChonkEngine() {
         }
     }
     prologue_counters_.clear();
+    if (h_pin_) (void)hipHostFree(h_pin_);
+    h_pin_ = nullptr;
     for (void* p : owned_scratch_allocs_) {
         if (p) (void)hipFree(p);
     }
@@ -4466,6 +4468,14 @@ bool NemoChonkEngine::alloc_chunk_scratch(size_t N, std::string& err) {
         !alloc_dev(d_tmp_d_, N * D, false, err)) {
         return false;
     }
+    if (h_pin_ == nullptr) {
+        void* hp = nullptr;
+        if (hipHostMalloc(&hp, sizeof(PinnedArgmax), hipHostMallocDefault) != hipSuccess) {
+            err = "hipHostMalloc(pinned arg-max staging) failed";
+            return false;
+        }
+        h_pin_ = static_cast<PinnedArgmax*>(hp);
+    }
 
     // GDP scratch + chunkwise-WY WMMA workspace (sub-batched to stay inside the 32 MB MALL cache:
     // 128 tok @ TP=1 / 256 tok @ TP=2 -> ~17 MB active working set instead of 1.08 GB DRAM thrash).
@@ -5056,7 +5066,9 @@ bool NemoChonkEngine::forward_mtp_greedy(
         return ok;
     };
 
-    if (hipMemcpyAsync(d_tokens_, &token, sizeof(uint32_t),
+    // The previous user of h_pin_ synchronized the stream, so the slot is free.
+    h_pin_->token = token;
+    if (hipMemcpyAsync(d_tokens_, &h_pin_->token, sizeof(uint32_t),
                        hipMemcpyHostToDevice, stream_) != hipSuccess) {
         err = "MTP greedy token H2D failed";
         return finish(false);
@@ -5180,14 +5192,14 @@ bool NemoChonkEngine::read_argmax_conf_batch(
     uint32_t* out_tokens,
     float* out_probs,
     std::string& err) {
-    if (n_rows <= 0 || n_rows > kMaxVerifyTokens || out_tokens == nullptr) {
+    if (n_rows <= 0 || n_rows > kMaxVerifyTokens || out_tokens == nullptr || h_pin_ == nullptr) {
         err = "read_argmax_conf_batch invalid args";
         return false;
     }
-    int32_t local_ids[kMaxVerifyTokens] = {};
-    float local_probs[kMaxVerifyTokens] = {};
-    float local_max[kMaxVerifyTokens] = {};
-    float local_sum[kMaxVerifyTokens] = {};
+    int32_t* local_ids = h_pin_->ids;
+    float* local_probs = h_pin_->probs;
+    float* local_max = h_pin_->max;
+    float* local_sum = h_pin_->sum;
     const bool need_merge = (tp_size_ > 1u);
     const bool queued =
         hipMemcpyAsync(local_ids, argmax_scratch_.out_id,
@@ -5204,7 +5216,7 @@ bool NemoChonkEngine::read_argmax_conf_batch(
           hipMemcpyAsync(local_sum, argmax_scratch_.out_sum,
                          static_cast<size_t>(n_rows) * sizeof(float),
                          hipMemcpyDeviceToHost, stream_) == hipSuccess));
-    // Synchronize even after a failed enqueue: a copy into these stack arrays may be in flight.
+    // Synchronize even after a failed enqueue: a copy into the pinned arrays may be in flight.
     if (hipStreamSynchronize(stream_) != hipSuccess || !queued) {
         err = "argmax_conf D2H copy failed";
         return false;
@@ -7131,6 +7143,33 @@ SpuleStatus NemoChonkEngine::decode_step(
         return (st.e + p_next) * st.c > st.e * (st.c + cfg.row_cost[j + 2u] + cfg.step_cost);
     };
 
+    // TP: every rank gets the same merged arg-max and confidence, so with equal cost parameters
+    // each rank reaches the same keep/more decision without a per-draft broadcast. Checked once.
+    if (mtp_adaptive_ && tp_size_ > 1u && mtp_local_decision_ < 0) {
+        struct CostSig {
+            float row_cost[kMaxVerifyTokens];
+            float step_cost;
+            float gamma;
+            uint32_t flags;
+            uint32_t pad;
+        };
+        CostSig mine{};
+        std::memcpy(mine.row_cost, mtp_cost_.row_cost, sizeof(mine.row_cost));
+        mine.step_cost = mtp_cost_.step_cost;
+        mine.gamma = mtp_cost_.gamma;
+        const char* bc = std::getenv("SPULE_MTP_DECISION_BCAST");
+        const bool force_bcast = bc != nullptr && bc[0] != '\0' && bc[0] != '0';
+        mine.flags = (q1s_head_.ready() ? 1u : 0u) | (force_bcast ? 2u : 0u);
+        CostSig all[2] = {};
+        if (tp_size_ != 2u || comm_->all_gather_host(&mine, all, sizeof(CostSig)) != SPULE_OK) {
+            err = "TP adaptive MTP cost parameter check failed";
+            return fail_hip();
+        }
+        const bool same = std::memcmp(&all[0], &all[1], sizeof(CostSig)) == 0;
+        mtp_local_decision_ = (same && !force_bcast) ? 1 : 0;
+    }
+    const bool decide_local = tp_size_ <= 1u || mtp_local_decision_ == 1;
+
     // Speculative greedy MTP path (with optional confidence-gated adaptive depth).
     const uint32_t max_k = std::min<uint32_t>(
         {mtp_drafts_, max_out - 1u, static_cast<uint32_t>(kMaxVerifyTokens - 1),
@@ -7158,13 +7197,13 @@ SpuleStatus NemoChonkEngine::decode_step(
         cur_h = next_h;
         if (mtp_adaptive_) {
             uint8_t decision = 0u;
-            if (tp_size_ <= 1u || tp_rank_ == 0u) {
+            if (decide_local || tp_rank_ == 0u) {
                 const bool keep = mtp_cost_keep(mtp_cost_, draft_prob, j, &cost_st);
                 const bool more = keep && (j + 1u < max_k) &&
                                   mtp_cost_more(mtp_cost_, draft_prob, j, cost_st);
                 decision = static_cast<uint8_t>((keep ? 1u : 0u) | (more ? 2u : 0u));
             }
-            if (tp_size_ > 1u && comm_->broadcast_host(&decision, 1u, 0u) != SPULE_OK) {
+            if (!decide_local && comm_->broadcast_host(&decision, 1u, 0u) != SPULE_OK) {
                 err = "TP adaptive MTP decision broadcast failed";
                 return fail_hip();
             }

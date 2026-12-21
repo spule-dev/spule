@@ -834,6 +834,9 @@ private:
     bool use_graphs_ = true;
     bool use_aux_stream_ = true;
     bool use_q1s_draft_ = true;
+    // TP adaptive MTP: -1 not checked yet, 0 rank 0 decides and broadcasts, 1 every rank decides
+    // the same from the gathered arg-max (checked once: equal cost parameters on all ranks).
+    int mtp_local_decision_ = -1;
     bool use_gdp_group_ = true;
     bool use_prologue_fusion_ = true;
     // Completion counters for prologue launches, per weights, indexed by rows (1..4).
@@ -934,6 +937,16 @@ private:
     // Logits & argmax
     float* d_logits_ = nullptr;
     kernels::ArgmaxScratch argmax_scratch_{};
+    // Pinned host staging for the per-draft token upload and the arg-max read-back: pageable
+    // copies go through a runtime bounce buffer. Every user synchronizes the stream before reuse.
+    struct PinnedArgmax {
+        uint32_t token;
+        int32_t ids[kMaxVerifyTokens];
+        float probs[kMaxVerifyTokens];
+        float max[kMaxVerifyTokens];
+        float sum[kMaxVerifyTokens];
+    };
+    PinnedArgmax* h_pin_ = nullptr;
     kernels::Exl3Q1sHead q1s_head_;
     std::vector<float> host_local_logits_;
     std::vector<float> host_gathered_logits_;
