@@ -47,6 +47,32 @@ All workloads, greedy numbers and memory details are under [Benchmarks](#benchma
 
 ## Installation
 
+### Quick install
+
+On a Strix Halo machine with Ubuntu 26.04 (or 24.04), the interactive installer checks the system, explains every step, and asks before it uses `sudo` or downloads anything:
+
+```bash
+git clone https://github.com/spule-dev/spule.git
+cd spule
+./install.sh --dry-run   # only checks and shows what it would do
+./install.sh
+```
+
+Or without cloning first (the installer clones to `~/.local/src/spule` and continues from there):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/spule-dev/spule/main/install.sh | bash
+```
+
+What it does, skipping whatever is already in place:
+
+- installs ROCm if it is missing (10.1 on Ubuntu 26.04, 7.2.4 on 24.04; no kernel driver), adds you to the `render`/`video` groups, and offers the GTT kernel parameters so the GPU can use most of the RAM
+- builds `core/` and `app/`, installs `~/.local/bin/spule` (ROCm found through its `RUNPATH`) and runs `spule inspect --hip-selftest`
+- downloads NemoChonk-Nano-95B-A7B `sc_4.12bpw` (~49 GiB, after showing the size) and creates a systemd user service with settings for your RAM (`TP=1` needs 128 GB)
+- for `TP=2`, run it on both machines (`--role leader --peer <node2>` on node 1, `--role worker` on node 2): it installs the donnerkeule driver (DKMS), builds the `usb4_rdma` libibverbs provider, sets up the module options and the `tbv0` netdev as a boot service, and runs `spule_test_rdma` between the nodes. `TP=2` needs Linux 7.2 or newer; with an older kernel the installer explains how to get one.
+
+Re-running is safe. `--yes` answers all questions for automation; `./install.sh --help` lists all options. Exit status 2 means the installer finished but left manual steps (a reboot, a re-login, the other node), listed at the end. The sections below describe the same steps for a manual installation.
+
 ### Requirements
 
 - **Hardware / OS:** Linux x86-64 with AMD Strix Halo (`gfx1151`, RDNA 3.5 UMA)
@@ -176,6 +202,8 @@ sudo modprobe thunderbolt_ibverbs roce_netdev=tbv0 dmabuf_verbs=0
 ```
 
 Check that `ibv_devices` lists the `usb4_rdma*` devices on both nodes before starting the worker.
+
+`./install.sh --role leader|worker` automates these steps: it writes the blacklist and module options to `/etc/modprobe.d/thunderbolt-ibverbs.conf` and installs `spule-usb4-rdma.service`, which creates `tbv0` at boot and loads the module with the configured `dmabuf_verbs` value (reloading it if udev loaded it with a different one).
 
 ---
 
