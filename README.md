@@ -1,54 +1,270 @@
-# spule
+<p align="center">
+  <img src="docs/spule-banner.png" alt="spule" width="760">
+</p>
 
-Standalone EXL3-only inference engine for AMD Strix Halo (`gfx1151`, RDNA 3.5 UMA), designed for both single-node execution and 2-node tensor parallelism (`TP=2`) over USB4 RDMA.
+<p align="center">
+  <strong>Standalone EXL3 inference engine for AMD Strix Halo (<code>gfx1151</code>, RDNA 3.5 UMA)</strong><br>
+  Single-node (<code>TP=1</code>) and 2-node USB4 RDMA tensor parallelism (<code>TP=2</code>) · C++20/HIP core + thin Rust OpenAI server
+</p>
 
-## Architecture
+---
 
-- **`core/` (C++20 + HIP):** Builds completely standalone without Rust. Owns safetensors mmap loading, EXL3/trellis kernels, model graphs, KV/recurrent caches, HIP graphs, and RDMA collectives.
-- **`app/` (Rust workspace):** Thin control plane (`spule-ffi`, `spule-cli`) talking to `core/` exclusively across the frozen token-level C ABI in `core/include/spule_api.h`.
+`spule` runs Hugging Face **EXL3** (`exllamav3` safetensors) checkpoints natively on AMD Strix Halo unified memory — with zero Python, PyTorch, CUDA, GGUF, or `hipBLAS` runtime dependencies.
 
-## Requirements
+It targets both **single-box setups (`TP=1`)** and **2-node clusters (`TP=2`)** connected over USB4 RDMA (`libibverbs` / `donnerkeule`).
 
-- CMake >= 3.24, Ninja, C++20 host compiler
-- ROCm HIP toolchain targeting `gfx1151` (`/opt/rocm-7.2.4` default, `/opt/rocm/core-10.1` optional)
-- Optional: `libibverbs-dev` for 2-node USB4 RDMA (`SPULE_ENABLE_RDMA=AUTO|ON|OFF`)
-- Rust stable toolchain (for `app/`)
+## Highlights
 
-## Build
+- **Native EXL3 (`K=1..8`):** Loads Hugging Face EXL3 safetensors directly via `mmap` with on-the-fly expert-bank packing and custom zero-spill `gfx1151` Wave32 HIP kernels (ROCm 10.1 & ROCm 7.2.4).
+- **NemoChonk-Nano-95B-A7B end-to-end:** Full hybrid trunk (32× Gated DeltaProduct + 8× Sparse MQA/DSA + 28× Latent MoE + 3-stream Hyper-Connections), **1M context**, **Pixtral Vision**, and **embedded MTP** speculative decoding.
+- **Native FP8 KV & on-demand growth:** FP8 KV + DSA indexer cache (`~5.8 KiB/tok` total across all 9 attention/MTP layers) grows dynamically in 8,192-token granules, keeping session forks around `~7 ms` even at `max_context=1048576`.
+- **Fast sampled & greedy MTP:** Device-side `min_p` filtering and exact speculative sampling for `temperature > 0` (matching official model-card defaults without dropping MTP).
+- **Two-tier prefix cache:** In-memory snapshots (with fine-grained tail snapshots and zero-cost post-decode `take`) backed by an optional persistent NVMe disk cache (`--disk-cache-dir`, CRC-32C, synchronized across TP=2 ranks).
+- **OpenAI-compatible server:** `spule serve` provides `/v1/chat/completions` (SSE streaming, tool calls, `reasoning_content`, `reasoning_effort`, base64 image inputs, client cancellation), `/v1/models`, and `/health`.
+- **2-node USB4 RDMA (`TP=2`):** Direct `libibverbs` collectives (`AllReduce`, `AllGather`, barrier) without Ray, RCCL, or Python overhead.
 
-### Standalone Core (`rocm7` default preset)
+---
+
+## Installation
+
+### Requirements
+
+- **Hardware / OS:** Linux x86-64 with AMD Strix Halo (`gfx1151`, RDNA 3.5 UMA)
+- **Build tools:** CMake `>= 3.24`, Ninja, C++20 compiler, Rust stable toolchain (`rustup`)
+- **ROCm:** ROCm 10.1 (`/opt/rocm/core-10.1`, recommended) or ROCm 7.2.4 (`/opt/rocm-7.2.4`)
+- **Optional (for `TP=2`):** `libibverbs-dev` + USB4 RDMA kernel driver (`donnerkeule` / `thunderbolt_ibverbs`)
+
+On Ubuntu/Debian:
 
 ```bash
-cmake --preset rocm7
-cmake --build --preset rocm7
-ctest --preset rocm7 --output-on-failure
-./build/rocm7/spule_core_bench --probe --hip-selftest
+sudo apt install cmake ninja-build build-essential pkg-config libibverbs-dev
 ```
 
-An optional `rocm10` preset targets `/opt/rocm/core-10.1`:
+### 1. Clone and build the HIP core (`core/`)
+
+Choose the preset matching your installed ROCm toolchain (`rocm10` or `rocm7`):
 
 ```bash
+git clone https://github.com/spule-dev/spule.git
+cd spule
+
+# ROCm 10.1 (/opt/rocm/core-10.1):
 cmake --preset rocm10
 cmake --build --preset rocm10
-ctest --preset rocm10 --output-on-failure
+
+# Or ROCm 7.2.4 (/opt/rocm-7.2.4):
+# cmake --preset rocm7
+# cmake --build --preset rocm7
 ```
 
-### Rust Control Plane (`app/`)
+> If your ROCm installation lives at a different prefix (e.g. `/opt/rocm`), configure directly without a preset:
+> `cmake -S . -B build/custom -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_HIP_ARCHITECTURES=gfx1151 -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm && cmake --build build/custom`
 
-Build `core/` first, then build and test the Rust workspace:
+### 2. Build the Rust CLI & server (`app/`)
+
+Point `SPULE_CORE_BUILD_DIR` at the C++ build directory from step 1. The binary embeds the ROCm `RUNPATH`, so no `LD_LIBRARY_PATH` is needed at runtime.
 
 ```bash
-cargo test --manifest-path app/Cargo.toml
-cargo build --manifest-path app/Cargo.toml --release
+SPULE_CORE_BUILD_DIR=$PWD/build/rocm10 \
+  cargo build --manifest-path app/Cargo.toml --release
+
+# Verify GPU detection and HIP kernel execution:
 ./app/target/release/spule inspect --hip-selftest
 ```
 
-Override the C++ build directory with `SPULE_CORE_BUILD_DIR` if using a non-default preset (e.g. `SPULE_CORE_BUILD_DIR=$PWD/build/rocm10`).
+Optionally install the binary onto your `PATH`:
 
-## Status
+```bash
+install -Dm755 app/target/release/spule ~/.local/bin/spule
+```
 
-Milestone 0 (foundation): frozen C ABI, standalone HIP/CMake core skeleton, `NoOpComm`, ABI contract tests, and Rust FFI/CLI stub.
+### 3. Download an EXL3 checkpoint
+
+For example, `NemoChonk-Nano-95B-A7B-Preview` (`sc_4.12bpw`, ~49 GiB, includes MTP + Pixtral Vision):
+
+```bash
+hf download turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 \
+  --revision sc_4.12bpw \
+  --local-dir /path/to/nemochonk-exl3
+```
+
+---
+
+## Quick Start
+
+### Single node (`TP=1`)
+
+```bash
+spule serve \
+  --model /path/to/nemochonk-exl3 \
+  --host 127.0.0.1 --port 8102 \
+  --max-context 1048576 \
+  --mtp-drafts 3 \
+  --prefix-cache-slots 12 \
+  --disk-cache-dir ~/.cache/spule/snapshots \
+  --disk-cache-max-gb 32
+```
+
+Check readiness:
+
+```bash
+curl http://127.0.0.1:8102/health
+```
+
+### Two nodes (`TP=2` over USB4 RDMA)
+
+Copy the same `spule` binary and model checkpoint to both nodes. Start the rank-1 worker on the second node **first**, then start the rank-0 leader on the first node:
+
+```bash
+# Node 2 (rank 1 worker):
+spule worker \
+  --model /path/to/nemochonk-exl3 \
+  --max-context 1048576 \
+  --mtp-drafts 3 \
+  --rdma-peer :29500 \
+  --disk-cache-dir ~/.cache/spule/snapshots
+
+# Node 1 (rank 0 leader):
+spule serve \
+  --model /path/to/nemochonk-exl3 \
+  --host 127.0.0.1 --port 8102 \
+  --max-context 1048576 \
+  --mtp-drafts 3 \
+  --prefix-cache-slots 12 \
+  --world-size 2 \
+  --rdma-peer node2:29500 \
+  --disk-cache-dir ~/.cache/spule/snapshots \
+  --disk-cache-max-gb 64
+```
+
+> With `--world-size 2`, both nodes must run the same build and matching model/context/MTP/vision flags (validated at handshake). Stop the leader first on shutdown so in-memory cache entries flush cleanly to disk.
+
+---
+
+<details>
+<summary><strong>Benchmarks (NemoChonk-Nano-95B-A7B <code>sc_4.12bpw</code>, 1M context, Strix Halo <code>gfx1151</code>)</strong></summary>
+
+Measured end-to-end over HTTP SSE (`spule serve`, ROCm 10.1, `max_context=1048576`, `kv_fp8=true`, `mtp_drafts=3`, Vision enabled, 12 cache slots).
+
+#### Official model-card defaults (`temperature=1.0`, `top_p=1.0`, `min_p=0.005`, `reasoning_effort=high`)
+
+| Workload | `TP=1` TTFT / PP | `TP=1` Decode | `TP=2` TTFT / PP | `TP=2` Decode |
+|---|---:|---:|---:|---:|
+| Short German chat (512 tok) | `0.25 s` | `49.8 tok/s` | `0.17 s` | `73.1 tok/s` |
+| Python code gen (768 tok) | `0.19 s` | `66.9 tok/s` | `0.14 s` | `81.2 tok/s` |
+| Cold 6.4k doc (needle) | `4.24 s` (`1,508 tok/s`) | `63.1 tok/s` | `3.60 s` (`1,777 tok/s`) | `88.7 tok/s` |
+| Cold 25.6k doc (needle) | `16.71 s` (`1,535 tok/s`) | `62.6 tok/s` | `12.94 s` (`1,982 tok/s`) | `84.5 tok/s` |
+| Warm 25.6k doc (25.3k cached) | `0.79 s` | `69.5 tok/s` | `0.42 s` | `95.2 tok/s` |
+| Multi-turn agent chat (6.5k, cold → 2 tools) | `4.75 s` | `67.9 tok/s` | `3.65 s` | `89.2 tok/s` |
+| Multi-turn chat after tool (warm `take`) | `0.25 s` | `50.6 tok/s` | `0.19 s` | `69.1 tok/s` |
+| Multi-turn follow-up (warm `take`) | `0.20 s` | `51.4 tok/s` | `0.14 s` | `71.2 tok/s` |
+| **Average across all 8 workloads** | | **`60.2 tok/s`** | | **`81.5 tok/s`** |
+
+#### Greedy (`temperature=0.0`, `reasoning_effort=low`)
+
+| Workload | `TP=1` TTFT / PP | `TP=1` Decode | `TP=2` TTFT / PP | `TP=2` Decode |
+|---|---:|---:|---:|---:|
+| `short_decode` (44 → 256) | `0.16 s` | `56.5 tok/s` | `0.11 s` | `86.8 tok/s` |
+| `code_gen` (60 → 384) | `0.19 s` | `63.8 tok/s` | `0.14 s` | `77.0 tok/s` |
+| `cold_8k` (6.4k) | `4.39 s` (`1,458 tok/s`) | `71.9 tok/s` | `3.57 s` (`1,792 tok/s`) | `98.5 tok/s` |
+| `cold_32k` (25.6k) | `15.83 s` (`1,620 tok/s`) | `62.7 tok/s` | `13.00 s` (`1,973 tok/s`) | `90.5 tok/s` |
+| `warm_32k` (25.3k cached) | `0.91 s` | `75.1 tok/s` | `0.40 s` | `108.4 tok/s` |
+| `tool_call` (end-to-end) | `0.98 s` | — | `0.67 s` | — |
+
+Memory footprint for `sc_4.12bpw` (including MTP + Pixtral Vision):
+- **`TP=1`:** `49.1 GiB` weights + `4.1 GiB` workspace pool (`7.5 s` warm load)
+- **`TP=2`:** `25.5 GiB` weights + `4.1 GiB` pool per node (`6.8 s` warm load)
+- **Per-session KV/GDP state:** `~24 MiB` fixed GDP state + `~5.8 KiB/tok` FP8 KV/indexer (grows on demand; NVMe disk-cache saves a 25.6k session of `161 MiB` in `~41 ms`)
+
+</details>
+
+<details>
+<summary><strong>Architecture &amp; Directory Layout</strong></summary>
+
+`spule` splits the system across a strict token-level C ABI (`core/include/spule_api.h`):
+
+```text
+spule/
+├── core/                      # Standalone C++20 + HIP engine (builds without Rust)
+│   ├── include/spule_api.h    # Token-level C ABI
+│   ├── loader/                # Safetensors mmap, HF config, EXL3 & expert-bank packer
+│   ├── kernels/               # strix-trellis, EXL3 MoE, embed, Q1s draft head, GDP, MQA/DSA, Vision, common ops
+│   ├── dist/                  # NoOpComm (TP=1) & libibverbs RDMA comm / control RPC (TP=2)
+│   ├── models/                # NemoChonk model graph, vision tower, fast sampling, snapshot store
+│   ├── engine/                # C ABI implementation
+│   └── bench/                 # Standalone spule_core_bench CLI
+├── app/                       # Thin Rust workspace
+│   └── crates/
+│       ├── spule-ffi/         # Safe Rust bindings to spule_api.h
+│       ├── spule-server/      # axum OpenAI HTTP/SSE server, minijinja templates, tokenizer, vision prep, prefix/disk cache
+│       └── spule-cli/         # spule serve | worker | bench | inspect
+└── tests/                     # CPU, GPU, and RDMA unit & parity tests
+```
+
+- **Strict FFI boundary:** Rust never touches GPU pointers, streams, or RDMA handles.
+- **Single source of truth:** `core/` reads model weights and owns GPU/RDMA state; `app/` handles HTTP, tokenization, chat templates, tool-call/reasoning parsing, image preprocessing, and prefix-cache scheduling.
+
+</details>
+
+<details>
+<summary><strong>CLI &amp; Server Reference</strong></summary>
+
+#### Subcommands
+
+- `spule inspect [--hip-selftest] [--model <dir>]` — check ABI version, GPU/RDMA capabilities, and optionally open a model.
+- `spule serve --model <dir> [options]` — start the OpenAI-compatible HTTP server.
+- `spule worker --model <dir> --rdma-peer :29500 [options]` — run the rank-1 RDMA worker for `TP=2`.
+- `spule bench --model <dir> [options]` — run cold/warm/repeat benchmarks through the serving path without HTTP.
+
+#### Common `spule serve` flags
+
+| Flag | Default | Description |
+|---|---:|---|
+| `--host` / `--port` | `127.0.0.1` / `8102` | Bind address and port (loopback by default) |
+| `--served-model-name` | derived from dir | Model ID returned by `/v1/models` |
+| `--max-context` | `32768` | Maximum context length (grows on demand up to this limit) |
+| `--mtp-drafts` | `3` | MTP draft tokens per decode step (`0` disables MTP) |
+| `--kv-fp16` | off (`FP8`) | Use FP16 KV/indexer cache instead of native FP8 |
+| `--no-vision` | off | Skip loading the vision tower |
+| `--prefix-cache-slots` | `8` | In-memory prefix-cache slots (`0` disables) |
+| `--prefix-block` / `--prefix-fine-block` | `4096` / `256` | Coarse and near-end snapshot block sizes |
+| `--disk-cache-dir` / `--disk-cache-max-gb` | off / `32` | Persistent NVMe L2 prefix cache directory and GiB budget |
+| `--reasoning-effort` | template default | Default `reasoning_effort` when omitted by requests |
+| `--world-size` / `--rdma-peer` / `--rdma-rails` | `1` / none / `0` | Enable `TP=2` over RDMA (`--world-size 2 --rdma-peer host:29500`) |
+| `--api-key` / `--allow-origin` | none | Optional Bearer auth (`SPULE_API_KEY`) and CORS origins |
+
+#### HTTP Endpoints
+
+- `POST /v1/chat/completions` — streaming (`text/event-stream` with `usage` and `timings`) and non-streaming; supports `tools`, `reasoning_effort`, `reasoning_content`, `stop`, and `image_url` (`data:image/...;base64,...`, PNG/JPEG/WebP, EXIF orientation, RGBA-over-white compositing).
+- `GET /v1/models` — lists the loaded model.
+- `GET /health` — returns `200 {"status":"ok", ...}` when ready, `503 {"status":"loading"}` while loading.
+
+Sampling defaults (`temperature`, `top_p`, `min_p`, etc.) are loaded automatically from the checkpoint's `generation_config.json` when omitted by the client.
+
+</details>
+
+<details>
+<summary><strong>Testing &amp; Verification</strong></summary>
+
+```bash
+# C++ / HIP tests
+ctest --preset rocm10 --output-on-failure
+
+# Rust unit, template, server, and FFI tests + Clippy
+SPULE_CORE_BUILD_DIR=$PWD/build/rocm10 cargo test --manifest-path app/Cargo.toml
+SPULE_CORE_BUILD_DIR=$PWD/build/rocm10 cargo clippy --manifest-path app/Cargo.toml --all-targets -- -D warnings
+
+# Core model parity check (prefix fork + exact MTP verification)
+./build/rocm10/spule_core_bench \
+  --run-model /path/to/nemochonk-exl3 \
+  --prompt-tokens "1,3,2048,4096,1234,5678,9012,3456,7890,2345,6789,1111,2222,3333,4444,5555" \
+  --max-tokens 64 --mtp 3 --verify-mtp --test-fork
+```
+
+</details>
+
+---
 
 ## License
 
-Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for third-party attributions (`strix-trellis`, `strix-halo-engine-lab`, `exllamav3`, `donnerkeule`, `Oniguruma`).
