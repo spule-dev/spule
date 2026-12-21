@@ -64,7 +64,8 @@ WeightBudget estimate_weight_budget(const SafetensorsArchive& archive,
         else b.trunk_bytes += t.nbytes;
         ++b.tensor_count;
         if ((vision && !include_vision) || (mtp && !include_mtp)) continue;
-        if (embed || t.nbytes < kReplicateBelowBytes) b.replicated_bytes += t.nbytes;
+        // The vision tower is replicated on every rank (EXL3 or F16 alike).
+        if (embed || vision || t.nbytes < kReplicateBelowBytes) b.replicated_bytes += t.nbytes;
         else b.sharded_bytes += t.nbytes;
     }
     b.per_rank_bytes = b.replicated_bytes + (b.sharded_bytes + tp - 1u) / tp;

@@ -19,16 +19,23 @@
 
 namespace spule::models {
 
+// A vision linear: EXL3 (strix) in EXL3 checkpoints, or an unquantized checkpoint's BF16/F16
+// weight held as F16 [out, in] and run through the F16 WMMA GEMM. Exactly one is set.
+struct VisionLinear {
+    strix_weights exl3 = nullptr;
+    uint16_t* f16 = nullptr;
+};
+
 struct VisionLayerWeights {
-    float* attn_norm_w = nullptr;   // [D_v]
-    strix_weights q_proj = nullptr; // [D_v -> D_v]
-    strix_weights k_proj = nullptr; // [D_v -> D_v]
-    strix_weights v_proj = nullptr; // [D_v -> D_v]
-    strix_weights o_proj = nullptr; // [D_v -> D_v]
-    float* ffn_norm_w = nullptr;    // [D_v]
-    strix_weights w1 = nullptr;     // [D_v -> I_v]
-    strix_weights w2 = nullptr;     // [I_v -> D_v]
-    strix_weights w3 = nullptr;     // [D_v -> I_v]
+    float* attn_norm_w = nullptr;  // [D_v]
+    VisionLinear q_proj;           // [D_v -> D_v]
+    VisionLinear k_proj;           // [D_v -> D_v]
+    VisionLinear v_proj;           // [D_v -> D_v]
+    VisionLinear o_proj;           // [D_v -> D_v]
+    float* ffn_norm_w = nullptr;   // [D_v]
+    VisionLinear w1;               // [D_v -> I_v]
+    VisionLinear w2;               // [I_v -> D_v]
+    VisionLinear w3;               // [D_v -> I_v]
 };
 
 struct VisionDenseCallbacks {
@@ -67,6 +74,9 @@ public:
         return sticky_rgb_bytes_ + sticky_act_bytes_;
     }
 
+    // Number of linears held as F16 (unquantized checkpoint) rather than EXL3.
+    [[nodiscard]] uint32_t f16_linear_count() const noexcept { return f16_linears_; }
+
     // Computes max strix workspace required by all vision EXL3 projections across
     // decode/prefill chunk row counts so the engine can pre-size d_strix_ws_ before
     // decode plans freeze its capacity.
@@ -102,6 +112,7 @@ private:
                                 std::string& err);
 
     bool loaded_ = false;
+    uint32_t f16_linears_ = 0;
     uint32_t hidden_size_ = 0;
     uint32_t intermediate_size_ = 0;
     uint32_t num_layers_ = 0;
@@ -122,8 +133,8 @@ private:
     std::vector<VisionLayerWeights> layers_;
     float* d_pre_mm_norm_w_ = nullptr;        // [D_v] (nullable if disabled)
     uint16_t* d_patch_merger_f16_ = nullptr;  // [D_v, D_v * s * s]
-    strix_weights proj_w_in_ = nullptr;       // [D_v -> D_text]
-    strix_weights proj_w_out_ = nullptr;      // [D_text -> D_text]
+    VisionLinear proj_w_in_;                  // [D_v -> D_text]
+    VisionLinear proj_w_out_;                 // [D_text -> D_text]
 
     std::vector<void*> owned_allocs_;
     std::vector<strix_weights> owned_strix_;

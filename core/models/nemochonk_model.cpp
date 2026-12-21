@@ -1016,10 +1016,6 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
             err = "mistral_large5: the MTP drafter needs the EXL3-requantized MTP layer (M7.5); load with enable_mtp=0";
             return SPULE_ERR_UNSUPPORTED_MODEL;
         }
-        if (cfg_.has_vision && cfg.enable_vision != 0u) {
-            err = "mistral_large5: the F16 vision tower is not wired yet (M7.6); load with enable_vision=0";
-            return SPULE_ERR_UNSUPPORTED_MODEL;
-        }
     }
     loader::Exl3ModelInventory inv;
     if (!loader::build_exl3_inventory(archive, inv, err)) {
@@ -1728,6 +1724,10 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         const SpuleStatus vst = vision_.load(cfg_, inv, strix_ctx_, stream_, weight_bytes_, err);
         if (vst != SPULE_OK) {
             return vst;
+        }
+        if (vision_.f16_linear_count() > 0u) {
+            std::fprintf(stderr, "spule[rank=%u]: vision tower: %u linears unquantized (F16 WMMA GEMM)\n", tp_rank_,
+                         vision_.f16_linear_count());
         }
     }
 
