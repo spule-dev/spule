@@ -260,6 +260,22 @@ if(SPULE_BUILD_TESTS)
   add_test(NAME fused_both_policy COMMAND spule_test_fused_both_policy)
   set_tests_properties(fused_both_policy PROPERTIES LABELS cpu)
 
+  # Stage-A parity reference (CPU only; spule_core provides the loader, no HIP call is made).
+  find_package(Threads REQUIRED)
+  add_executable(spule_flash_reference tests/cpu/flash_reference.cpp)
+  target_include_directories(spule_flash_reference
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/core"
+      "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/src"
+  )
+  target_link_libraries(spule_flash_reference PRIVATE spule_core Threads::Threads)
+  target_compile_options(spule_flash_reference PRIVATE -Wall -Wextra -Wpedantic -march=x86-64-v3 -ffp-contract=off)
+  set_target_properties(spule_flash_reference PROPERTIES
+    BUILD_RPATH "${_spule_rpath}"
+  )
+  add_test(NAME flash_reference_selftest COMMAND spule_flash_reference self-test)
+  set_tests_properties(flash_reference_selftest PROPERTIES LABELS cpu)
+
   add_executable(spule_test_sampling_speculative tests/cpu/test_sampling_speculative.cpp)
   target_include_directories(spule_test_sampling_speculative
     PRIVATE

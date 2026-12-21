@@ -830,8 +830,24 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         use_graphs_ = false;
     }
     use_aux_stream_ = !profile_enabled_ && !env_flag_true("SPULE_NO_AUX_STREAM");
+    // SPULE_DUMP_DIR: parity dumps of the eager prefill path (dump_begin); turns DMB off.
+    if (const char* dd = std::getenv("SPULE_DUMP_DIR"); dd != nullptr && dd[0] != '\0') {
+        dump_dir_ = dd;
+        if (const char* db = std::getenv("SPULE_DUMP_BLOCKS"); db != nullptr && db[0] != '\0') {
+            char* end = nullptr;
+            errno = 0;
+            const long v = std::strtol(db, &end, 10);
+            if (errno != 0 || end == db || *end != '\0' || v < 0 || v > 100000) {
+                err = "SPULE_DUMP_BLOCKS must be a block count";
+                return SPULE_ERR_INVALID_ARG;
+            }
+            dump_blocks_ = static_cast<int>(v);
+        }
+        std::fprintf(stderr, "spule[rank=%u]: SPULE_DUMP_DIR set, prefill dumps go to %s\n",
+                     tp_rank_, dump_dir_.c_str());
+    }
     // Dual micro-batch TP prefill (forward_trunk_dmb); off when profiling or running serially.
-    const bool dmb_wanted = (tp_size_ == 2u) && use_aux_stream_ &&
+    const bool dmb_wanted = (tp_size_ == 2u) && use_aux_stream_ && dump_dir_.empty() &&
                             !env_flag_true("SPULE_NO_DMB") &&
                             prefill_chunk_ >= static_cast<uint32_t>(kDmbMinTokens);
     // Test aid: split the chunks the same way but run the micro-batches one after the other.
@@ -4165,6 +4181,7 @@ bool NemoChonkEngine::run_gdp_mixer_chunk(const TrunkLayer& L,
             prof_end();
             return false;
         }
+        if (gdp_qkv_bf16) dump_gdp_bf16_ = true;
     }
     if (!kernels::launch_f16_linear_dual(L.gdp.decay_beta_f16, d_cur_, d_alpha_, d_beta_,
                                          n_tokens, D, H_gdp, H_gdp * P, stream_)) {
@@ -4316,6 +4333,24 @@ bool NemoChonkEngine::forward_trunk_chunk(
         return hc_write_and_prep_next(mix, write_w, next_il, n_tokens, use_bf16_streams, err);
     };
 
+    // SPULE_DUMP_DIR: per block the mixer output ("mix") and FFN output ("ffn", both after the
+    // AllReduce) and the next block's normed input or the final normed hidden state ("x").
+    // forward_trunk_chunk runs prefill chunks only, so every chunk of a prompt is dumped (also a
+    // last chunk of one token). Rank 0 writes the per-block files, every rank its logits shard.
+    dump_cur_.clear();
+    dump_gdp_bf16_ = false;
+    if (!dump_dir_.empty() && !record_gdp_steps && !dump_begin(pos0, n_tokens, err)) {
+        return false;
+    }
+    auto dumping = [&](size_t il) -> bool {
+        return !dump_cur_.empty() && tp_rank_ == 0u &&
+               (dump_blocks_ < 0 || il < static_cast<size_t>(dump_blocks_));
+    };
+    auto dump_block = [&](size_t il, const char* what, const float* d_src) -> bool {
+        return !dumping(il) ||
+               dump_rows("b" + std::to_string(il) + "." + what, d_src, n_tokens, D, pos0, 0, err);
+    };
+
     if (record_gdp_steps &&
         (n_tokens > kMaxVerifyTokens || !d_step_conv_ || !d_step_ssm_ ||
          (n_tokens > 2 && (!d_step_mixed_ || !d_step_alpha_ || !d_step_beta_)))) {
@@ -4334,6 +4369,13 @@ bool NemoChonkEngine::forward_trunk_chunk(
         const bool tp_prefill_overlap =
             (tp_size_ > 1u) && (n_tokens > kMaxVerifyTokens) &&
             (L.spec.ffn == loader::FfnType::Moe) && aux_stream_enabled() && !upd_uses_doorbell;
+        // Block inputs for a replay: streams, normed attention input and MoE shortcut input.
+        if (dumping(il) &&
+            (!dump_streams("b" + std::to_string(il) + ".s0", use_bf16_streams, n_tokens, pos0, err) ||
+             !dump_block(il, "in", d_cur_) ||
+             (L.spec.ffn == loader::FfnType::Moe && !dump_block(il, "sc", d_shortcut_)))) {
+            return false;
+        }
         if (L.spec.mixer == loader::MixerType::Gdp) {
             if (!run_gdp_mixer_chunk(L, il, session, n_tokens, record_gdp_steps, err)) {
                 return false;
@@ -4363,6 +4405,10 @@ bool NemoChonkEngine::forward_trunk_chunk(
                                false, err, false, tp_prefill_overlap)) {
                 return false;
             }
+        }
+
+        if (!tp_prefill_overlap && !dump_block(il, "mix", d_upd_)) {
+            return false;
         }
 
         if (tp_prefill_overlap) {
@@ -4421,7 +4467,8 @@ bool NemoChonkEngine::forward_trunk_chunk(
                 ? "prefill_gdp_o_proj"
                 : "prefill_mqa_o_proj";
             if (!all_reduce_pair_checked(d_upd_, static_cast<size_t>(n_tokens) * D,
-                                         nullptr, 0u, o_tag, err)) {
+                                         nullptr, 0u, o_tag, err) ||
+                !dump_block(il, "mix", d_upd_)) {
                 return false;
             }
 
@@ -4436,6 +4483,7 @@ bool NemoChonkEngine::forward_trunk_chunk(
                 err = "HC attn_write+ffn_read failed at layer " + std::to_string(il);
                 return false;
             }
+            if (!dump_block(il, "fin", d_cur_)) return false;
             if (!run_fused_ffn_pair(L.moe.shared_w1, L.moe.shared_w2, d_cur_, d_upd_,
                                     n_tokens, D, moe_h, D, clamp_scale, 0.0f, err)) {
                 return false;
@@ -4466,10 +4514,13 @@ bool NemoChonkEngine::forward_trunk_chunk(
                 return false;
             }
             if (!all_reduce_pair_checked(d_upd_, static_cast<size_t>(n_tokens) * D,
-                                         nullptr, 0u, "prefill_moe_out", err)) {
+                                         nullptr, 0u, "prefill_moe_out", err) ||
+                !dump_block(il, "ffn", d_upd_) ||
+                (dumping(il) && !dump_routing("b" + std::to_string(il), n_tokens, pos0, err))) {
                 return false;
             }
-            if (!write_and_prep_next(L.ffn_mix, L.ffn_write_w, il + 1)) {
+            if (!write_and_prep_next(L.ffn_mix, L.ffn_write_w, il + 1) ||
+                !dump_block(il, "x", d_cur_)) {
                 return false;
             }
             continue;
@@ -4479,7 +4530,7 @@ bool NemoChonkEngine::forward_trunk_chunk(
             prof_begin(PROF_EMBED_HC);
             const bool ok = write_and_prep_next(L.attn_mix, L.attn_write_w, il + 1);
             prof_end();
-            if (!ok) return false;
+            if (!ok || !dump_block(il, "x", d_cur_)) return false;
             continue;
         }
 
@@ -4497,6 +4548,7 @@ bool NemoChonkEngine::forward_trunk_chunk(
             return false;
         }
         prof_end();
+        if (!dump_block(il, "fin", d_cur_)) return false;
 
         if (L.spec.ffn == loader::FfnType::Dense) {
             prof_begin(PROF_DENSE_FFN);
@@ -4539,10 +4591,15 @@ bool NemoChonkEngine::forward_trunk_chunk(
             }
         }
 
+        if (!dump_block(il, "ffn", d_upd_) ||
+            (L.spec.ffn == loader::FfnType::Moe && dumping(il) &&
+             !dump_routing("b" + std::to_string(il), n_tokens, pos0, err))) {
+            return false;
+        }
         prof_begin(PROF_EMBED_HC);
         const bool ok = write_and_prep_next(L.ffn_mix, L.ffn_write_w, il + 1);
         prof_end();
-        if (!ok) return false;
+        if (!ok || !dump_block(il, "x", d_cur_)) return false;
     }
 
     // Save last hidden state for MTP.
@@ -4576,9 +4633,143 @@ bool NemoChonkEngine::forward_trunk_chunk(
             return false;
         }
     }
+    if (!dump_cur_.empty()) {
+        const bool ok = dump_chunk_logits(pos0, n_tokens, err) &&
+                        dump_chunk_meta(pos0, n_tokens, use_bf16_streams, err);
+        dump_cur_.clear();
+        if (!ok) return false;
+    }
 
     session.pos += static_cast<uint32_t>(n_tokens);
     return true;
+}
+
+bool NemoChonkEngine::dump_begin(int pos0, int n_tokens, std::string& err) {
+    const std::filesystem::path rank_dir =
+        std::filesystem::path(dump_dir_) / ("r" + std::to_string(tp_rank_));
+    std::error_code ec;
+    // A process starts a fresh rank directory: chunk names restart at c0000 and the index files
+    // are appended to, so dumps of an earlier run would mix with this one.
+    if (dump_seq_ == 0u && std::filesystem::exists(rank_dir, ec) &&
+        !std::filesystem::is_empty(rank_dir, ec)) {
+        err = "SPULE_DUMP_DIR: " + rank_dir.string() + " is not empty (use a new directory per run)";
+        return false;
+    }
+    char name[64];
+    std::snprintf(name, sizeof(name), "c%04u_p%d_n%d", dump_seq_++, pos0, n_tokens);
+    const std::filesystem::path dir = rank_dir / name;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        err = "SPULE_DUMP_DIR: cannot create " + dir.string() + ": " + ec.message();
+        return false;
+    }
+    dump_cur_ = dir.string();
+    return true;
+}
+
+bool NemoChonkEngine::dump_rows(const std::string& tag, const float* d_src, int rows, int cols,
+                                int row0, int col0, std::string& err) {
+    if (dump_cur_.empty() || rows <= 0 || cols <= 0) return true;
+    std::vector<float> host(static_cast<size_t>(rows) * static_cast<size_t>(cols));
+    if (hipStreamSynchronize(stream_) != hipSuccess ||
+        hipMemcpy(host.data(), d_src, host.size() * sizeof(float), hipMemcpyDeviceToHost) !=
+            hipSuccess) {
+        err = "SPULE_DUMP_DIR: D2H copy failed for " + tag;
+        return false;
+    }
+    return dump_host(tag, host.data(), rows, cols, row0, col0, err);
+}
+
+// The HC streams [n_tokens, 3 * D] as float32 (BF16 streams widened exactly).
+bool NemoChonkEngine::dump_streams(const std::string& tag, bool bf16, int n_tokens, int pos0,
+                                   std::string& err) {
+    const int cols = 3 * static_cast<int>(cfg_.hidden_size);
+    if (!bf16) return dump_rows(tag, d_streams_, n_tokens, cols, pos0, 0, err);
+    const size_t n = static_cast<size_t>(n_tokens) * static_cast<size_t>(cols);
+    std::vector<uint16_t> raw(n);
+    if (hipStreamSynchronize(stream_) != hipSuccess ||
+        hipMemcpy(raw.data(), d_streams_, n * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess) {
+        err = "SPULE_DUMP_DIR: D2H copy failed for " + tag;
+        return false;
+    }
+    std::vector<float> host(n);
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t u = static_cast<uint32_t>(raw[i]) << 16;
+        std::memcpy(&host[i], &u, sizeof(float));
+    }
+    return dump_host(tag, host.data(), n_tokens, cols, pos0, 0, err);
+}
+
+// The MoE routing of the block just run: expert ids (as floats) and weights, [n_tokens, top_k].
+bool NemoChonkEngine::dump_routing(const std::string& pfx, int n_tokens, int pos0, std::string& err) {
+    const int k = static_cast<int>(cfg_.num_experts_per_tok);
+    const size_t n = static_cast<size_t>(n_tokens) * static_cast<size_t>(k);
+    std::vector<int32_t> ids(n);
+    if (hipStreamSynchronize(stream_) != hipSuccess ||
+        hipMemcpy(ids.data(), d_moe_ids_, n * sizeof(int32_t), hipMemcpyDeviceToHost) != hipSuccess) {
+        err = "SPULE_DUMP_DIR: D2H copy failed for " + pfx + ".ids";
+        return false;
+    }
+    std::vector<float> host(n);
+    for (size_t i = 0; i < n; ++i) host[i] = static_cast<float>(ids[i]);
+    return dump_host(pfx + ".ids", host.data(), n_tokens, k, pos0, 0, err) &&
+           dump_rows(pfx + ".rw", d_moe_w_, n_tokens, k, pos0, 0, err);
+}
+
+bool NemoChonkEngine::dump_host(const std::string& tag, const float* host, int rows, int cols,
+                                int row0, int col0, std::string& err) {
+    const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    const std::string path = dump_cur_ + "/" + tag + ".f32";
+    FILE* f = std::fopen(path.c_str(), "wb");
+    bool ok = (f != nullptr) && std::fwrite(host, sizeof(float), n, f) == n;
+    if (f != nullptr && std::fclose(f) != 0) ok = false;
+    FILE* idx = ok ? std::fopen((dump_cur_ + "/index.tsv").c_str(), "a") : nullptr;
+    ok = (idx != nullptr) &&
+         std::fprintf(idx, "%s\t%d\t%d\t%d\t%d\n", tag.c_str(), rows, cols, row0, col0) > 0;
+    if (idx != nullptr && std::fclose(idx) != 0) ok = false;
+    if (!ok) {
+        err = "SPULE_DUMP_DIR: write failed for " + path;
+        return false;
+    }
+    return true;
+}
+
+// Logits of the chunk's last rows (at most 64) from the final normed hidden state in d_cur_; under
+// TP each rank writes its vocabulary shard (col0 = its first vocabulary id).
+bool NemoChonkEngine::dump_chunk_logits(int pos0, int n_tokens, std::string& err) {
+    constexpr int kDumpLogitRows = 64;
+    const int rows = std::min(n_tokens, kDumpLogitRows);
+    const int D = static_cast<int>(cfg_.hidden_size);
+    const int V = static_cast<int>(local_vocab_);
+    if (d_dump_logits_ == nullptr &&
+        !alloc_dev(d_dump_logits_, static_cast<size_t>(kDumpLogitRows) * local_vocab_, false, err)) {
+        return false;
+    }
+    if (!run_dense_exl3(lm_head_, d_cur_ + static_cast<size_t>(n_tokens - rows) * D,
+                        d_dump_logits_, rows, D, V, err, false)) {
+        return false;
+    }
+    return dump_rows("logits", d_dump_logits_, rows, V, pos0 + n_tokens - rows,
+                     static_cast<int>(tp_rank_ * local_vocab_), err);
+}
+
+// The chunk's token ids ("tokens", [n_tokens, 1]) and the numeric modes it ran with ("mode", one
+// row: BF16 streams, BF16 GDP projections, FP8 KV cache), so the reference can check the prompt and
+// mirror the modes instead of guessing them.
+bool NemoChonkEngine::dump_chunk_meta(int pos0, int n_tokens, bool bf16_streams, std::string& err) {
+    std::vector<uint32_t> toks(static_cast<size_t>(n_tokens));
+    if (hipStreamSynchronize(stream_) != hipSuccess ||
+        hipMemcpy(toks.data(), d_tokens_, toks.size() * sizeof(uint32_t), hipMemcpyDeviceToHost) !=
+            hipSuccess) {
+        err = "SPULE_DUMP_DIR: D2H copy failed for tokens";
+        return false;
+    }
+    std::vector<float> host(toks.size());
+    for (size_t i = 0; i < toks.size(); ++i) host[i] = static_cast<float>(toks[i]);
+    const float mode[3] = {bf16_streams ? 1.0f : 0.0f, dump_gdp_bf16_ ? 1.0f : 0.0f,
+                           kv_fp8_ ? 1.0f : 0.0f};
+    return dump_host("tokens", host.data(), n_tokens, 1, pos0, 0, err) &&
+           dump_host("mode", mode, 1, 3, pos0, 0, err);
 }
 
 // ---------------------------------------------------------------------------------------------

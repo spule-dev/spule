@@ -532,6 +532,21 @@ private:
                              size_t n_img_spans = 0,
                              size_t chunk_off = 0);
 
+    // SPULE_DUMP_DIR (debug aid for the CPU parity reference tests/cpu/flash_reference.cpp): each
+    // eager prefill chunk writes its per-block hidden states, the inputs a block replay needs
+    // (streams, normed inputs, MoE routing) and the logits of its last rows as raw float32 files
+    // plus an index.tsv into <dir>/r<rank>/c<seq>_p<pos0>_n<n_tokens>/. SPULE_DUMP_BLOCKS=N keeps
+    // the per-block files to the first N blocks.
+    bool dump_begin(int pos0, int n_tokens, std::string& err);
+    bool dump_host(const std::string& tag, const float* host, int rows, int cols,
+                   int row0, int col0, std::string& err);
+    bool dump_rows(const std::string& tag, const float* d_src, int rows, int cols,
+                   int row0, int col0, std::string& err);
+    bool dump_streams(const std::string& tag, bool bf16, int n_tokens, int pos0, std::string& err);
+    bool dump_routing(const std::string& pfx, int n_tokens, int pos0, std::string& err);
+    bool dump_chunk_logits(int pos0, int n_tokens, std::string& err);
+    bool dump_chunk_meta(int pos0, int n_tokens, bool bf16_streams, std::string& err);
+
     // Pieces of the prefill trunk shared by forward_trunk_chunk and forward_trunk_dmb.
     bool trunk_prologue(const uint32_t* host_tokens,
                         int n_tokens,
@@ -867,6 +882,14 @@ private:
     bool dmb_enabled_ = false;
     bool dmb_reference_ = false;
     bool prefill_trace_ = false;
+    // SPULE_DUMP_DIR state (see dump_begin): root directory, chunk counter, current chunk directory
+    // (empty when the chunk is not dumped) and a device buffer for the dumped logits rows.
+    std::string dump_dir_;
+    int dump_blocks_ = -1;  // SPULE_DUMP_BLOCKS, -1 = every block
+    uint32_t dump_seq_ = 0;
+    std::string dump_cur_;
+    float* d_dump_logits_ = nullptr;
+    bool dump_gdp_bf16_ = false;  // a GDP block of the dumped chunk ran its projections in BF16
     // SPULE_PREFILL_TRACE: GPU time of the dual micro-batch steps (timing events, read per chunk).
     std::vector<hipEvent_t> trace_ev_;
     size_t trace_ev_used_ = 0;
