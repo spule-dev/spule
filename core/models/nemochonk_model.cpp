@@ -831,8 +831,9 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         return false;
     };
     mtp_cost_ = MtpCostParams{};
-    // Measured verify cost per row (M5.9.0, HIP graphs, NemoChonk Nano): rows 5..8 leave the
-    // fused 1..4-row GEMV paths, so the fifth row costs about twice as much. SPULE_MTP_COST_LEGACY
+    // Verify cost per extra row (M5.9.0, HIP graphs, NemoChonk Nano): entries 1..4 are measured;
+    // rows 5..8 leave the fused 1..4-row GEMV paths, so the fifth row costs about twice as much.
+    // Entries 5..7 are a smoothed estimate (the measured 0.05-0.12 is noisy). SPULE_MTP_COST_LEGACY
     // keeps the old flat 0.16 for A/B runs.
     const bool cost_legacy = env_flag_true("SPULE_MTP_COST_LEGACY");
     if (!cost_legacy) {

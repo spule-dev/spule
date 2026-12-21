@@ -171,6 +171,8 @@ public:
     static constexpr int kMaxPrefillChunk = 16384;
     static constexpr int kMaxRadixRows = 128;
     static constexpr int kMaxVerifyTokens = 8;
+    static_assert(sizeof(MtpCostParams::row_cost) / sizeof(float) == kMaxVerifyTokens,
+                  "MtpCostParams::row_cost needs one entry per verify size");
 
     NemoChonkEngine() = default;
     ~NemoChonkEngine();
