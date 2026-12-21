@@ -243,6 +243,8 @@ async fn health(State(app): State<Arc<AppState>>) -> Response {
             "queued": st.queued,
             "completed": st.completed,
             "cache_entries": st.cache_entries,
+            "disk_entries": st.disk_entries,
+            "disk_pending": st.disk_pending,
             "fork_ms": st.fork_ms,
             "prefill_tokens_per_s": st.prefill_tokens_per_s,
         }))

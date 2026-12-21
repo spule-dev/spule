@@ -11,15 +11,18 @@ use crate::engine::{
     EngineConfig, EngineEvent, EngineHandle, EngineState, FailureKind, FinishReason,
     GenerationRequest, JobHandle, SubmitError,
 };
-use crate::mock::{MockBackend, MockFaults, MockStats, Script};
+use crate::disk_cache::{encode_meta, snapshot_key};
+use crate::cache::EntryKind;
+use crate::mock::{MockBackend, MockDisk, MockFaults, MockStats, Script};
 use crate::parse::OutputEvent;
 use crate::tokenizer::test_support::{toy_tokenizer, toy_tokenizer_with_merges};
 use crate::tokenizer::TextTokenizer;
 
-/// Engine settings for tests: snapshots for any prompt length.
+/// Engine settings for tests: snapshots (in memory and on disk) for any prompt length.
 fn cfg() -> EngineConfig {
     EngineConfig {
         snapshot_min_tokens: 1,
+        disk_min_tokens: 1,
         ..EngineConfig::default()
     }
 }
@@ -96,9 +99,10 @@ impl Rig {
 }
 
 /// Waits until the engine thread is idle (after a cancel, nothing signals the end).
+/// Waits until no job runs or waits and no state waits to be written to disk.
 fn wait_idle(engine: &EngineHandle) {
     let deadline = Instant::now() + Duration::from_secs(5);
-    while engine.status().busy || engine.status().queued > 0 {
+    while engine.status().busy || engine.status().queued > 0 || engine.status().disk_pending > 0 {
         assert!(Instant::now() < deadline, "engine stayed busy");
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -1059,4 +1063,375 @@ fn rejects_unsorted_overlapping_and_oob_images_before_prefill() {
     // Out of bounds
     run_bad(vec![make_img(6, 2)]);
     assert_eq!(r.stats.lock().unwrap().multimodal_prefills, 0);
+}
+
+// ---------------------------------------------------------------------------------------
+// The disk tier.
+
+/// Engine settings with a disk budget.
+fn disk_cfg() -> EngineConfig {
+    EngineConfig {
+        disk_cache_bytes: 1 << 30,
+        ..cfg()
+    }
+}
+
+fn disk_rig(
+    config: EngineConfig,
+    disk: &Arc<std::sync::Mutex<MockDisk>>,
+    reply: impl Fn(&str) -> String + Send + Sync + 'static,
+) -> Rig {
+    let d = Arc::clone(disk);
+    rig(config, move |b| b.disk = Some(d), reply)
+}
+
+fn chat_reply(p: &str) -> String {
+    // Control tokens do not decode to text.
+    if p.ends_with("Noch was?") {
+        "Ja.".into()
+    } else {
+        "Antwort eins mit etwas mehr Text".into()
+    }
+}
+
+#[test]
+fn saved_states_survive_a_restart_on_disk() {
+    let disk = MockDisk::new();
+    let first = "<s>[INST]Frage eins[/INST]";
+    {
+        let r = disk_rig(disk_cfg(), &disk, chat_reply);
+        assert_eq!(content(&r.run(r.request(first))), "Antwort eins mit etwas mehr Text");
+        // Nothing left memory yet.
+        assert_eq!(disk.lock().unwrap().saves, 0);
+        assert!(r.engine.shutdown(Duration::from_secs(5)));
+    }
+    // The shutdown wrote the prompt end and the generation end state.
+    assert_eq!(disk.lock().unwrap().saves, 2);
+
+    let r = disk_rig(disk_cfg(), &disk, chat_reply);
+    assert_eq!(r.engine.status().disk_entries, 2);
+    let second = format!("{first}Antwort eins mit etwas mehr Text</s>[INST]Noch was?[/INST]");
+    let req = r.request(&second);
+    let ev = r.run(req.clone());
+    assert_eq!(content(&ev), "Ja.");
+    let history_len = r.tok.encode(&format!("{first}Antwort eins mit etwas mehr Text</s>")).unwrap().len();
+    assert_eq!(cached_tokens(&ev), history_len);
+    // Only the new turn is prefilled, on top of the loaded state.
+    assert_eq!(r.stats.lock().unwrap().prefilled_tokens(), req.prompt.len() - history_len);
+    assert_eq!(disk.lock().unwrap().loads, 1);
+    // The model saw exactly the prompt: the loaded history, then the new turn.
+    assert_eq!(r.last_generation_input(), req.prompt);
+    // The generation end state was taken over, like in memory: the prompt end is left.
+    assert_eq!(r.engine.status().disk_entries, 1);
+    assert_eq!(r.stale_uses(), 0);
+}
+
+#[test]
+fn evicted_states_go_to_disk_and_serve_a_later_prompt() {
+    let disk = MockDisk::new();
+    let config = EngineConfig { prefix_cache_slots: 2, ..disk_cfg() };
+    let r = disk_rig(config, &disk, |_| "x".into());
+    let first = r.request("<s>[INST]Die erste Frage hier[/INST]");
+    r.run(first.clone());
+    for i in 0..3 {
+        r.run(r.request(&format!("<s>[INST]Andere Frage {i}[/INST]")));
+    }
+    assert!(disk.lock().unwrap().saves >= 2, "{:?}", disk.lock().unwrap().saves);
+    assert!(r.engine.status().disk_entries >= 2);
+    // The first prompt left memory long ago; its prompt end comes back from disk.
+    let prefills = r.stats.lock().unwrap().prefills.len();
+    let ev = r.run(first.clone());
+    assert_eq!(content(&ev), "x");
+    assert_eq!(cached_tokens(&ev), first.prompt.len());
+    assert_eq!(r.stats.lock().unwrap().prefills.len(), prefills);
+    assert_eq!(disk.lock().unwrap().loads, 1);
+    assert_eq!(r.last_generation_input(), first.prompt);
+}
+
+#[test]
+fn a_lost_file_falls_back_to_prefill_and_leaves_the_index() {
+    let disk = MockDisk::new();
+    let first = "<s>[INST]Frage eins[/INST]";
+    {
+        let r = disk_rig(disk_cfg(), &disk, chat_reply);
+        r.run(r.request(first));
+        assert!(r.engine.shutdown(Duration::from_secs(5)));
+    }
+    let r = disk_rig(disk_cfg(), &disk, chat_reply);
+    assert_eq!(r.engine.status().disk_entries, 2);
+    // Both files vanish behind the engine's back.
+    let keys = disk.lock().unwrap().keys();
+    for key in keys {
+        disk.lock().unwrap().delete(&key);
+    }
+    let second = format!("{first}Antwort eins mit etwas mehr Text</s>[INST]Noch was?[/INST]");
+    let req = r.request(&second);
+    let ev = r.run(req.clone());
+    assert_eq!(content(&ev), "Ja.");
+    assert_eq!(cached_tokens(&ev), 0);
+    assert_eq!(r.stats.lock().unwrap().prefilled_tokens(), req.prompt.len());
+    assert_eq!(disk.lock().unwrap().misses, 1);
+    // The missing file left the index; the prompt end is still listed until it misses too.
+    assert_eq!(r.engine.status().disk_entries, 1);
+    assert_eq!(r.stale_uses(), 0);
+}
+
+#[test]
+fn startup_indexes_usable_files_and_deletes_the_rest() {
+    let disk = MockDisk::new();
+    let tokens = vec![1u32, 2, 3, 4];
+    let good = snapshot_key(&tokens, &[]);
+    {
+        let mut d = disk.lock().unwrap();
+        d.plant(good, encode_meta(EntryKind::Snapshot, &tokens, &[]), 5000);
+        // Meta that is not ours, a name that does not match the history, an empty history.
+        d.plant([1; 32], b"not a spule meta".to_vec(), 5000);
+        d.plant([2; 32], encode_meta(EntryKind::Snapshot, &tokens, &[]), 5000);
+        d.plant(snapshot_key(&[], &[]), encode_meta(EntryKind::Snapshot, &[], &[]), 5000);
+    }
+    let r = disk_rig(disk_cfg(), &disk, |_| "x".into());
+    assert_eq!(r.engine.status().disk_entries, 1);
+    let d = disk.lock().unwrap();
+    assert_eq!(d.keys(), vec![good]);
+    assert_eq!(d.prunes, 1);
+}
+
+#[test]
+fn startup_keeps_the_newest_files_within_the_budget() {
+    let disk = MockDisk::new();
+    let keys: Vec<_> = (0..3u32)
+        .map(|i| {
+            let tokens = vec![10 + i, 20, 30];
+            let key = snapshot_key(&tokens, &[]);
+            // Planted in order: the last one is the newest.
+            disk.lock().unwrap().plant(key, encode_meta(EntryKind::Snapshot, &tokens, &[]), 4000);
+            key
+        })
+        .collect();
+    let config = EngineConfig { disk_cache_bytes: 9000, ..cfg() };
+    let r = disk_rig(config, &disk, |_| "x".into());
+    assert_eq!(r.engine.status().disk_entries, 2);
+    let mut left = disk.lock().unwrap().keys();
+    left.sort();
+    let mut newest = vec![keys[1], keys[2]];
+    newest.sort();
+    assert_eq!(left, newest);
+}
+
+#[test]
+fn the_disk_budget_evicts_the_least_recently_used_files() {
+    let disk = MockDisk::new();
+    // Room for about two of these states (4096 + 64 bytes per token each).
+    let config = EngineConfig {
+        prefix_cache_slots: 2,
+        disk_cache_bytes: 2 * (4096 + 64 * 40),
+        ..cfg()
+    };
+    let r = disk_rig(config, &disk, |_| "x".into());
+    for i in 0..6 {
+        r.run(r.request(&format!("<s>[INST]Frage Nummer {i} mit Text[/INST]")));
+    }
+    let d = disk.lock().unwrap();
+    assert!(d.saves >= 3, "saves {}", d.saves);
+    assert!(d.prunes >= 1, "prunes {}", d.prunes);
+    assert!(d.keys().len() <= 2, "files {}", d.keys().len());
+    drop(d);
+    assert!(r.engine.status().disk_entries <= 2);
+}
+
+#[test]
+fn failed_saves_cost_only_the_file() {
+    let disk = MockDisk::new();
+    let config = EngineConfig { prefix_cache_slots: 2, ..disk_cfg() };
+    let r = disk_rig(config, &disk, |_| "x".into());
+    disk.lock().unwrap().fail_save = Some(BackendError::OutOfMemory("mock: write queue full".into()));
+    for i in 0..3 {
+        let ev = r.run(r.request(&format!("<s>[INST]Frage {i}[/INST]")));
+        assert_eq!(content(&ev), "x");
+    }
+    assert_eq!(r.engine.status().state, EngineState::Ready);
+    assert!(r.engine.status().disk_entries >= 1);
+    // A rank without a directory turns the tier off, nothing else.
+    disk.lock().unwrap().fail_save = Some(BackendError::Unsupported("mock: no directory".into()));
+    for i in 3..6 {
+        assert_eq!(content(&r.run(r.request(&format!("<s>[INST]Frage {i}[/INST]")))), "x");
+    }
+    assert_eq!(r.engine.status().state, EngineState::Ready);
+    let saves = disk.lock().unwrap().saves;
+    r.run(r.request("<s>[INST]Noch eine[/INST]"));
+    assert_eq!(disk.lock().unwrap().saves, saves);
+}
+
+#[test]
+fn a_backend_without_snapshot_files_serves_without_the_tier() {
+    let r = rig(disk_cfg(), |_| {}, |_| "x".into());
+    assert_eq!(content(&r.run(r.request("<s>[INST]Hallo[/INST]"))), "x");
+    assert_eq!(r.engine.status().disk_entries, 0);
+    assert!(r.engine.shutdown(Duration::from_secs(5)));
+}
+
+#[test]
+fn a_reply_sent_back_in_another_spelling_continues_a_state_from_disk() {
+    let tok = Arc::new(toy_tokenizer_with_merges(&[("E", "i")]));
+    let eos = tok.specials().id("</s>").unwrap();
+    let mut reply = toy_tokenizer().encode("Eins und noch viel mehr.").unwrap();
+    reply.push(eos);
+    let generated = reply.clone();
+    let disk = MockDisk::new();
+    let start = |disk: &Arc<std::sync::Mutex<MockDisk>>| {
+        let reply = reply.clone();
+        let mut backend = MockBackend::new(Arc::new(move |_: &[u32]| reply.clone()));
+        backend.disk = Some(Arc::clone(disk));
+        let stats = Arc::clone(&backend.stats);
+        let faults = Arc::clone(&backend.faults);
+        let engine = EngineHandle::start(move || Ok(backend), Arc::clone(&tok), disk_cfg());
+        wait_loaded(&engine);
+        wait_idle(&engine);
+        Rig { tok: Arc::clone(&tok), engine, stats, faults }
+    };
+    let first = "<s>[INST]Hallo[/INST]";
+    let first_len;
+    {
+        let r = start(&disk);
+        let req = r.request(first);
+        first_len = req.prompt.len();
+        r.run(req);
+        assert!(r.engine.shutdown(Duration::from_secs(5)));
+    }
+    let r = start(&disk);
+    let second = format!("{first}Eins und noch viel mehr.</s>[INST]Weiter?[/INST]");
+    let req = r.request(&second);
+    let canonical_len = req.prompt.len();
+    let ev = r.run(req);
+    let history_len = first_len + generated.len();
+    assert_eq!(cached_tokens(&ev), history_len);
+    let input = r.last_generation_input();
+    assert_eq!(input[first_len..history_len], generated[..]);
+    assert_eq!(input.len(), canonical_len + 1);
+    assert_eq!(disk.lock().unwrap().loads, 1);
+}
+
+#[test]
+fn states_that_leave_memory_are_written_once_no_job_waits() {
+    let disk = MockDisk::new();
+    let config = EngineConfig { prefix_cache_slots: 2, ..disk_cfg() };
+    let d = Arc::clone(&disk);
+    let r = rig(
+        config,
+        move |b| {
+            b.disk = Some(d);
+            b.step_delay = Duration::from_millis(2);
+        },
+        |_| "y".repeat(20),
+    );
+    // Four jobs at once: each one evicts the states of the one before, while the
+    // next one already waits.
+    let handles: Vec<_> = (0..4)
+        .map(|i| r.engine.submit(r.request(&format!("<s>[INST]Frage {i} mit Text[/INST]"))).expect("submit"))
+        .collect();
+    for h in handles {
+        assert!(matches!(collect(h).last(), Some(EngineEvent::Finished { .. })));
+    }
+    wait_idle(&r.engine);
+    let prefills = r.stats.lock().unwrap().prefills.len();
+    let d = disk.lock().unwrap();
+    assert!(d.saves >= 2, "saves {}", d.saves);
+    // Every write came after the last job's prefill: none while a job waited.
+    assert!(d.save_log.iter().all(|(_, p)| *p == prefills), "{:?} of {prefills}", d.save_log);
+    drop(d);
+    assert_eq!(r.engine.status().disk_entries, disk.lock().unwrap().keys().len());
+}
+
+#[test]
+fn memory_pressure_drops_saved_states_without_writing_them() {
+    let disk = MockDisk::new();
+    let config = EngineConfig { prefix_cache_slots: 8, ..disk_cfg() };
+    let r = disk_rig(config, &disk, |_| "x".into());
+    for i in 0..2 {
+        r.run(r.request(&format!("<s>[INST]Frage {i} mit Text[/INST]")));
+    }
+    assert_eq!(r.engine.status().cache_entries, 4);
+    // A full GPU: the next copy of a state needs a saved one freed first.
+    let live = r.stats.lock().unwrap().live_sessions;
+    r.faults.lock().unwrap().max_live_sessions = Some(live);
+    let ev = r.run(r.request("<s>[INST]Ganz neue Frage[/INST]"));
+    assert_eq!(content(&ev), "x");
+    // One state went to make room (4 - 1 + 2), and it went without a file: writing it
+    // would have needed host memory, which is the same memory.
+    assert_eq!(r.engine.status().cache_entries, 5);
+    assert_eq!(disk.lock().unwrap().saves, 0);
+    assert_eq!(r.engine.status().state, EngineState::Ready);
+}
+
+#[test]
+fn the_shutdown_writes_saved_states_least_recently_used_first() {
+    let disk = MockDisk::new();
+    let r = disk_rig(disk_cfg(), &disk, chat_reply);
+    let prompts = ["<s>[INST]Erste Frage[/INST]", "<s>[INST]Zweite Frage[/INST]", "<s>[INST]Dritte Frage[/INST]"];
+    for p in prompts {
+        r.run(r.request(p));
+    }
+    assert_eq!(disk.lock().unwrap().saves, 0);
+    assert!(r.engine.shutdown(Duration::from_secs(5)));
+    let encoded: Vec<Vec<u32>> = prompts.iter().map(|p| r.tok.encode(p).unwrap()).collect();
+    let d = disk.lock().unwrap();
+    let order: Vec<usize> = d
+        .save_log
+        .iter()
+        .map(|(h, _)| encoded.iter().position(|e| h.starts_with(e)).expect("a known prompt"))
+        .collect();
+    // Prompt end and generation end state of each, oldest first: the files' times
+    // keep the order of use for the next start.
+    assert_eq!(order, vec![0, 0, 1, 1, 2, 2]);
+}
+
+#[test]
+fn short_states_stay_off_the_disk() {
+    let disk = MockDisk::new();
+    let prompt = "<s>[INST]Frage eins[/INST]";
+    let config = EngineConfig { disk_min_tokens: 10_000, ..disk_cfg() };
+    {
+        let r = disk_rig(config.clone(), &disk, chat_reply);
+        r.run(r.request(prompt));
+        assert!(r.engine.shutdown(Duration::from_secs(5)));
+    }
+    assert_eq!(disk.lock().unwrap().saves, 0);
+    // A file of a short state (from a run with another floor) is not loaded either: its
+    // fixed part takes about as long to read as the prefill it saves.
+    let tokens = toy_tokenizer().encode(prompt).unwrap();
+    let head = tokens[..tokens.len() - 2].to_vec();
+    disk.lock()
+        .unwrap()
+        .plant(snapshot_key(&head, &[]), encode_meta(EntryKind::Snapshot, &head, &[]), 5000);
+    let r = disk_rig(config, &disk, chat_reply);
+    assert_eq!(r.engine.status().disk_entries, 1);
+    let ev = r.run(r.request(prompt));
+    assert_eq!(cached_tokens(&ev), 0);
+    let d = disk.lock().unwrap();
+    assert_eq!((d.loads, d.misses), (0, 0));
+}
+
+#[test]
+fn a_prefix_on_disk_a_few_dozen_tokens_shorter_does_not_keep_a_state_off_it() {
+    // The prompt end, the generation end and the block snapshot below them lie a few
+    // hundred tokens apart and serve different follow-ups: each gets its own file.
+    let disk = MockDisk::new();
+    let prompt = format!("<s>[INST]{}[/INST]", "Lange Frage ".repeat(40));
+    let tokens = toy_tokenizer().encode(&prompt).unwrap();
+    let head = tokens[..tokens.len() - 40].to_vec();
+    disk.lock()
+        .unwrap()
+        .plant(snapshot_key(&head, &[]), encode_meta(EntryKind::Snapshot, &head, &[]), 5000);
+    // The planted file is too short to be loaded; the states of this prompt are not.
+    let config = EngineConfig { disk_min_tokens: tokens.len() - 20, ..disk_cfg() };
+    let r = disk_rig(config, &disk, chat_reply);
+    assert_eq!(r.engine.status().disk_entries, 1);
+    r.run(r.request(&prompt));
+    assert!(r.engine.shutdown(Duration::from_secs(5)));
+    let d = disk.lock().unwrap();
+    assert_eq!(d.loads, 0);
+    let saved: Vec<&Vec<u32>> = d.save_log.iter().map(|(h, _)| h).collect();
+    assert_eq!(saved.len(), 2, "{saved:?}");
+    assert_eq!(saved[0], &tokens);
+    assert!(saved[1].len() > tokens.len() && saved[1].starts_with(&tokens));
 }

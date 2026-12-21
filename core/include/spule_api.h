@@ -19,7 +19,7 @@ extern "C" {
 #endif
 
 #define SPULE_API_VERSION_MAJOR 0u
-#define SPULE_API_VERSION_MINOR 2u
+#define SPULE_API_VERSION_MINOR 3u
 #define SPULE_API_VERSION_PATCH 0u
 #define SPULE_API_VERSION \
     (((SPULE_API_VERSION_MAJOR) << 16) | ((SPULE_API_VERSION_MINOR) << 8) | (SPULE_API_VERSION_PATCH))
@@ -37,7 +37,8 @@ typedef enum SpuleStatus {
     SPULE_ERR_CANCELLED = -7,
     SPULE_ERR_CONTEXT_FULL = -8,
     SPULE_ERR_NOT_IMPLEMENTED = -9,
-    SPULE_ERR_INTERNAL = -10
+    SPULE_ERR_INTERNAL = -10,
+    SPULE_ERR_NOT_FOUND = -11
 } SpuleStatus;
 
 typedef struct SpuleEngine SpuleEngine;
@@ -71,6 +72,11 @@ typedef struct SpuleEngineConfig {
     uint8_t enable_vision;
     uint8_t reserved_flags;
     uint32_t mtp_drafts;
+    /* Directory for session snapshots (spule_session_save); NULL or "" turns them off. With
+     * TP every rank keeps its own directory on its own machine. Created if missing (0700, the
+     * files 0600: they hold conversations) and locked: a directory another process holds
+     * fails spule_open with SPULE_ERR_IO. */
+    const char* disk_cache_dir;
     uint32_t reserved[4];
 } SpuleEngineConfig;
 
@@ -166,6 +172,72 @@ SpuleStatus spule_session_create(SpuleEngine* engine, SpuleSession** out);
 SpuleStatus spule_session_fork(SpuleEngine* engine, const SpuleSession* src, SpuleSession** out);
 SpuleStatus spule_session_reset(SpuleSession* session);
 void spule_session_destroy(SpuleSession* session);
+
+/*
+ * Session snapshots on disk (the second tier of a prefix cache).
+ *
+ * A snapshot is the complete state of a session (its history 0..pos with the recurrent and
+ * attention state, a pending token or pending logits, the random state) in one file per rank:
+ * "<key in lower-case hex>.spule" in that rank's SpuleEngineConfig.disk_cache_dir. The key is
+ * the caller's (a hash of the history, say). The caller's `meta` bytes (its description of
+ * the history) are stored in rank 0's file and must match on load. A file carries the model
+ * and layout fingerprint of the rank that wrote it (including the identity of the program's
+ * file) and a CRC-32C; a file of another model, build, rank count or a damaged one never
+ * loads.
+ *
+ * spule_session_save captures the session now and writes the files in the background
+ * (temporary file, then rename, so a reader never sees half a file); the session is unchanged
+ * and may be used or destroyed right away. *file_bytes (optional) receives the size of rank
+ * 0's file. SPULE_ERR_OUT_OF_MEMORY if a rank's queue of pending writes is full,
+ * SPULE_ERR_NOT_IMPLEMENTED if a rank has no disk_cache_dir. A save that fails on any rank never
+ * loads (a part another rank wrote stays until the next prune), and a write that fails later
+ * (a full disk, say) leaves no file: the snapshot then reads as missing.
+ *
+ * spule_session_load_into replaces the session's state with the snapshot's. Argument errors
+ * (SPULE_ERR_INVALID_ARG before any work) and SPULE_ERR_NOT_IMPLEMENTED leave the session as
+ * it was; after any other failure but SPULE_ERR_HIP, SPULE_ERR_RDMA or SPULE_ERR_INTERNAL the
+ * session is empty (as after spule_session_reset) on every rank, so the caller can prefill
+ * into it. SPULE_ERR_NOT_FOUND: the snapshot is missing, damaged or does not fit on some rank,
+ * or its meta differs (it wins over SPULE_ERR_OUT_OF_MEMORY on another rank). SPULE_ERR_IO: a
+ * file exists but could not be opened (a passing error).
+ *
+ * spule_snapshot_meta reads rank 0's file header (without checking the payload's CRC, which
+ * load does) and copies its meta into `meta` (capacity meta_cap). *meta_len receives the meta
+ * size; if it exceeds meta_cap nothing is copied and SPULE_ERR_INVALID_ARG is returned.
+ * *file_bytes (optional) receives the file size. SPULE_ERR_NOT_FOUND as for load.
+ *
+ * spule_snapshot_prune deletes on every rank each snapshot file whose key is not among
+ * keep_keys (n_keep keys of SPULE_SNAPSHOT_KEY_BYTES bytes) and every leftover temporary file,
+ * without waiting for pending writes: a pending write of a key not kept is dropped. Other
+ * files in the directories stay. spule_close finishes pending writes.
+ */
+#define SPULE_SNAPSHOT_KEY_BYTES 32u
+
+SpuleStatus spule_session_save(
+    const SpuleSession* session,
+    const uint8_t* key,
+    const void* meta,
+    size_t meta_len,
+    uint64_t* file_bytes);
+
+SpuleStatus spule_session_load_into(
+    SpuleSession* session,
+    const uint8_t* key,
+    const void* meta,
+    size_t meta_len);
+
+SpuleStatus spule_snapshot_meta(
+    SpuleEngine* engine,
+    const uint8_t* key,
+    void* meta,
+    size_t meta_cap,
+    size_t* meta_len,
+    uint64_t* file_bytes);
+
+SpuleStatus spule_snapshot_prune(
+    SpuleEngine* engine,
+    const uint8_t* keep_keys,
+    size_t n_keep);
 
 /*
  * Token-level execution.

@@ -3,7 +3,9 @@
 
 //! The serving layer's `Backend` on top of the C ABI.
 
+use std::path::PathBuf;
 use std::sync::atomic::AtomicU8;
+use std::time::SystemTime;
 
 use spule_ffi::{
     Engine, EngineConfig, ImageInput, Session, SpuleSamplingParams, Status, SPULE_MAX_STOP_TOKENS,
@@ -12,6 +14,7 @@ use spule_ffi::{
 use spule_server::backend::{
     Backend, BackendError, DecodeStep, ModelInfo, PreparedImage, SamplingParams, StepOptions,
 };
+use spule_server::disk_cache::{file_name, key_from_file_name, SnapshotKey};
 
 /// Largest number of tokens one MTP verify step returns (`kMaxVerifyTokens` in the core).
 const MAX_VERIFY_TOKENS: u32 = 8;
@@ -19,6 +22,8 @@ const MAX_VERIFY_TOKENS: u32 = 8;
 pub struct FfiBackend {
     engine: Engine,
     info: ModelInfo,
+    /// Rank 0's snapshot directory (the core writes it; this lists it).
+    disk_cache_dir: Option<PathBuf>,
 }
 
 impl FfiBackend {
@@ -34,7 +39,17 @@ impl FfiBackend {
             has_vision: raw.has_vision,
             max_tokens_per_step: drafts as usize + 1,
         };
-        Ok(Self { engine, info })
+        Ok(Self {
+            engine,
+            info,
+            disk_cache_dir: cfg.disk_cache_dir.as_ref().map(PathBuf::from),
+        })
+    }
+
+    fn snapshot_dir(&self) -> Result<&PathBuf, BackendError> {
+        self.disk_cache_dir
+            .as_ref()
+            .ok_or_else(|| BackendError::Unsupported("no --disk-cache-dir".into()))
     }
 
     pub fn engine(&self) -> &Engine {
@@ -50,6 +65,19 @@ fn map_status(st: Status, what: &str) -> BackendError {
         Status::OutOfMemory => BackendError::OutOfMemory(format!("{what}: {st}")),
         // A HIP fault or an internal error leaves the device in an unknown state.
         _ => BackendError::Fatal(format!("{what}: {st}")),
+    }
+}
+
+/// Snapshot calls: a miss is `NotFound`, a missing directory (on any rank) `Unsupported`,
+/// and an I/O error costs the call, not the engine.
+fn map_snapshot_status(st: Status, what: &str) -> BackendError {
+    match st {
+        Status::NotFound => BackendError::NotFound(format!("{what}: {st}")),
+        Status::NotImplemented => BackendError::Unsupported(format!(
+            "{what}: a rank has no snapshot directory (--disk-cache-dir on serve and worker)"
+        )),
+        Status::Io => BackendError::InvalidArgument(format!("{what}: {st}")),
+        other => map_status(other, what),
     }
 }
 
@@ -144,5 +172,56 @@ impl Backend for FfiBackend {
             drafts_proposed: stats.mtp_drafts_proposed,
             drafts_accepted: stats.mtp_drafts_accepted,
         })
+    }
+
+    fn save_session(&mut self, session: &Session, key: &SnapshotKey, meta: &[u8]) -> Result<u64, BackendError> {
+        session
+            .save(key, meta)
+            .map_err(|e| map_snapshot_status(e, "session_save"))
+    }
+
+    fn load_session(&mut self, session: &mut Session, key: &SnapshotKey, meta: &[u8]) -> Result<(), BackendError> {
+        session
+            .load_into(key, meta)
+            .map_err(|e| map_snapshot_status(e, "session_load_into"))
+    }
+
+    fn list_snapshots(&mut self) -> Result<Vec<(SnapshotKey, SystemTime)>, BackendError> {
+        let dir = self.snapshot_dir()?;
+        let entries = std::fs::read_dir(dir)
+            .map_err(|e| BackendError::Unsupported(format!("reading {}: {e}", dir.display())))?;
+        let mut files = Vec::new();
+        for entry in entries.flatten() {
+            let Some(key) = entry.file_name().to_str().and_then(key_from_file_name) else {
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_file() {
+                files.push((key, meta.modified().unwrap_or(SystemTime::UNIX_EPOCH)));
+            }
+        }
+        Ok(files)
+    }
+
+    fn snapshot_meta(&mut self, key: &SnapshotKey) -> Result<(Vec<u8>, u64), BackendError> {
+        self.engine
+            .snapshot_meta(key)
+            .map_err(|e| map_snapshot_status(e, "snapshot_meta"))
+    }
+
+    fn touch_snapshot(&mut self, key: &SnapshotKey) {
+        if let Ok(dir) = self.snapshot_dir() {
+            if let Ok(file) = std::fs::File::options().write(true).open(dir.join(file_name(key))) {
+                let _ = file.set_modified(SystemTime::now());
+            }
+        }
+    }
+
+    fn prune_snapshots(&mut self, keep: &[SnapshotKey]) -> Result<(), BackendError> {
+        self.engine
+            .prune_snapshots(keep)
+            .map_err(|e| map_snapshot_status(e, "snapshot_prune"))
     }
 }

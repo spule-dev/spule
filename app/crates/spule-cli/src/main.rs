@@ -163,6 +163,32 @@ mod tests {
             panic!("expected serve");
         };
         assert!(!nv_args.engine.engine_config().enable_vision);
+        assert!(nv_args.disk_cache_dir.is_none());
+        assert_eq!(serve::disk_cache_bytes(&nv_args), Ok(0));
+
+        let cli_disk = Cli::try_parse_from([
+            "spule",
+            "serve",
+            "--model",
+            "/models/nemo",
+            "--disk-cache-dir",
+            "/var/cache/spule",
+            "--disk-cache-max-gb",
+            "8",
+        ])
+        .expect("parse serve disk cache");
+        let Commands::Serve(mut disk_args) = cli_disk.command else {
+            panic!("expected serve");
+        };
+        assert_eq!(serve::disk_cache_bytes(&disk_args), Ok(8 << 30));
+        disk_args.disk_cache_max_gb = 0.0;
+        assert!(serve::disk_cache_bytes(&disk_args).is_err());
+        disk_args.disk_cache_max_gb = f64::NAN;
+        assert!(serve::disk_cache_bytes(&disk_args).is_err());
+        disk_args.disk_cache_max_gb = 0.5;
+        assert_eq!(serve::disk_cache_bytes(&disk_args), Ok(1 << 29));
+        disk_args.disk_cache_dir = Some(std::path::PathBuf::new());
+        assert!(serve::disk_cache_bytes(&disk_args).is_err());
 
         let cli = Cli::try_parse_from([
             "spule",

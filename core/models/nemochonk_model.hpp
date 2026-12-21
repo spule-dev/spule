@@ -16,6 +16,7 @@
 #include <hip/hip_runtime.h>
 
 #include "dist/comm.hpp"
+#include "engine/snapshot_store.hpp"
 #include "kernels/common_ops.hpp"
 #include "kernels/exl3_embed.hpp"
 #include "kernels/exl3_q1s_head.hpp"
@@ -207,6 +208,51 @@ public:
     // Frees all parked session buffers. Returns false if there were none.
     bool trim_session_pool() noexcept;
     [[nodiscard]] size_t pooled_sessions() const noexcept { return session_pool_.size(); }
+
+    // Session snapshots on disk (see spule_session_save). They need SpuleEngineConfig's
+    // disk_cache_dir; each call works on this rank alone (the C ABI drives the ranks).
+    struct SnapshotInfo {
+        uint64_t nonce = 0;
+        uint64_t file_bytes = 0;
+        uint32_t pos = 0;
+        uint32_t mtp_pos = 0;
+        uint32_t flags = 0;
+    };
+    // What a load must find besides the fingerprint: rank 0 compares the caller's meta,
+    // rank 1 the nonce, positions and flags of rank 0's file.
+    struct SnapshotExpect {
+        bool check_meta = false;
+        const void* meta = nullptr;
+        size_t meta_len = 0;
+        bool check_peer = false;
+        SnapshotInfo peer;
+    };
+    [[nodiscard]] bool has_snapshot_store() const noexcept { return snapshot_store_ != nullptr; }
+    // Model, layout and rank identity a snapshot file must carry to load here.
+    [[nodiscard]] uint64_t snapshot_fingerprint() const noexcept;
+    // Copies the session's state to host memory (on the engine stream) and queues the write.
+    // The session is unchanged; *file_bytes (optional) receives the file size.
+    SpuleStatus save_snapshot(const NemoChonkSession& session,
+                              const uint8_t* key,
+                              uint64_t nonce,
+                              const void* meta,
+                              size_t meta_len,
+                              uint64_t* file_bytes,
+                              std::string& err);
+    // Reads a snapshot's header and, if meta is non-null, its meta (payload CRC unchecked).
+    SpuleStatus peek_snapshot(const uint8_t* key,
+                              std::vector<uint8_t>* meta,
+                              SnapshotInfo& info,
+                              std::string& err) const;
+    // Replaces the session's state with the snapshot's. Every failure except SPULE_ERR_HIP
+    // leaves the session reset (empty).
+    SpuleStatus load_snapshot(NemoChonkSession& session,
+                              const uint8_t* key,
+                              const SnapshotExpect& expect,
+                              std::string& err);
+    SpuleStatus prune_snapshots(const uint8_t* keep, size_t n_keep, std::string& err);
+    // Finishes every queued snapshot write.
+    void drain_snapshots() noexcept;
 
     // A session's KV caches hold only the rows (token positions) it has needed so far
     // and grow geometrically, so creating or forking one costs time and memory in
@@ -723,6 +769,20 @@ private:
 
     loader::HfModelConfig cfg_;
     std::unique_ptr<dist::Comm> owned_noop_comm_;
+    // Disk snapshots (null without a disk cache directory).
+    std::unique_ptr<engine::SnapshotStore> snapshot_store_;
+    // Names, sizes and modification times of the model files (part of the snapshot fingerprint).
+    uint64_t model_files_id_ = 0;
+    // Bytes of one token row of one attention layer's caches in a snapshot.
+    [[nodiscard]] uint64_t snapshot_row_bytes() const noexcept;
+    // A header's positions: within the context, the MTP cache not ahead of the history.
+    [[nodiscard]] bool snapshot_positions_fit(uint32_t pos, uint32_t mtp_pos) const noexcept;
+    // Payload size of a snapshot with these header fields.
+    [[nodiscard]] uint64_t snapshot_payload_bytes(uint32_t pos,
+                                                  uint32_t mtp_pos,
+                                                  uint32_t flags,
+                                                  uint64_t meta_bytes,
+                                                  uint64_t n_recent) const noexcept;
     dist::Comm* comm_ = nullptr;
     uint32_t tp_rank_ = 0;
     uint32_t tp_size_ = 1;

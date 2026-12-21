@@ -21,6 +21,7 @@ int main() {
     SPULE_CHECK(spule_api_version() == SPULE_API_VERSION);
     SPULE_CHECK(std::strcmp(spule_status_str(SPULE_OK), "ok") == 0);
     SPULE_CHECK(std::strcmp(spule_status_str(SPULE_ERR_CANCELLED), "cancelled") == 0);
+    SPULE_CHECK(std::strcmp(spule_status_str(SPULE_ERR_NOT_FOUND), "not found") == 0);
 
     // Invalid arg validation
     SPULE_CHECK(spule_probe_device(nullptr) == SPULE_ERR_INVALID_ARG);
@@ -33,6 +34,7 @@ int main() {
     spule_engine_config_init(&cfg);
     SPULE_CHECK(cfg.struct_size == sizeof(SpuleEngineConfig));
     SPULE_CHECK(cfg.api_version == SPULE_API_VERSION);
+    SPULE_CHECK(cfg.disk_cache_dir == nullptr);
     SPULE_CHECK(spule_open(&cfg, nullptr) == SPULE_ERR_INVALID_ARG);
 
     // Empty model path rejected
@@ -219,6 +221,32 @@ int main() {
         spule_sampling_params_init(&bad);
         bad.min_p = -0.1f;
         SPULE_CHECK(spule_decode_step(s1, &bad, out_tokens, 4, &n_out, &cancel, &stats) == SPULE_ERR_INVALID_ARG);
+    }
+
+    // Snapshots: argument checks, and the stub engine has no disk cache.
+    {
+        uint8_t key[SPULE_SNAPSHOT_KEY_BYTES] = {1u};
+        uint8_t meta[8] = {};
+        size_t meta_len = 7u;
+        uint64_t file_bytes = 9u;
+        SPULE_CHECK(spule_session_save(nullptr, key, nullptr, 0u, &file_bytes) == SPULE_ERR_INVALID_ARG);
+        SPULE_CHECK(file_bytes == 0u);
+        SPULE_CHECK(spule_session_save(s1, nullptr, nullptr, 0u, nullptr) == SPULE_ERR_INVALID_ARG);
+        SPULE_CHECK(spule_session_save(s1, key, nullptr, 4u, nullptr) == SPULE_ERR_INVALID_ARG);
+        SPULE_CHECK(spule_session_save(s1, key, meta, sizeof(meta), &file_bytes) == SPULE_ERR_NOT_IMPLEMENTED);
+        SPULE_CHECK(spule_session_load_into(nullptr, key, nullptr, 0u) == SPULE_ERR_INVALID_ARG);
+        SPULE_CHECK(spule_session_load_into(s1, nullptr, nullptr, 0u) == SPULE_ERR_INVALID_ARG);
+        SPULE_CHECK(spule_session_load_into(s1, key, nullptr, 1u) == SPULE_ERR_INVALID_ARG);
+        SPULE_CHECK(spule_session_load_into(s1, key, meta, sizeof(meta)) == SPULE_ERR_NOT_IMPLEMENTED);
+        SPULE_CHECK(spule_snapshot_meta(engine, key, meta, sizeof(meta), nullptr, nullptr) == SPULE_ERR_INVALID_ARG);
+        SPULE_CHECK(spule_snapshot_meta(engine, key, nullptr, 4u, &meta_len, nullptr) == SPULE_ERR_INVALID_ARG);
+        SPULE_CHECK(meta_len == 0u);
+        SPULE_CHECK(spule_snapshot_meta(nullptr, key, meta, sizeof(meta), &meta_len, nullptr) == SPULE_ERR_INVALID_ARG);
+        SPULE_CHECK(spule_snapshot_meta(engine, key, meta, sizeof(meta), &meta_len, &file_bytes) ==
+                    SPULE_ERR_NOT_IMPLEMENTED);
+        SPULE_CHECK(spule_snapshot_prune(nullptr, nullptr, 0u) == SPULE_ERR_INVALID_ARG);
+        SPULE_CHECK(spule_snapshot_prune(engine, nullptr, 1u) == SPULE_ERR_INVALID_ARG);
+        SPULE_CHECK(spule_snapshot_prune(engine, nullptr, 0u) == SPULE_ERR_NOT_IMPLEMENTED);
     }
 
     spule_session_destroy(s2);

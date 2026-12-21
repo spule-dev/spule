@@ -8,16 +8,19 @@
 //! anything, and a prefill cancelled between chunks leaves the session unusable
 //! until it is reset. It records what each call saw, so tests can check what the
 //! prefix cache saved and that no request ever ran on a stale state, and it can
-//! inject failures (including running out of memory).
+//! inject failures (including running out of memory). With a [`MockDisk`] it also
+//! keeps snapshot "files", which outlive the backend (a restart).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::backend::{
     Backend, BackendError, DecodeStep, ImageKey, ModelInfo, PreparedImage, SamplingParams,
     StepOptions,
 };
+use crate::disk_cache::SnapshotKey;
 
 /// Maps the prompt (all tokens prefilled before the first decode) to the tokens
 /// the "model" will produce. Output past the script repeats the last token.
@@ -76,6 +79,82 @@ pub struct MockFaults {
     pub max_live_sessions: Option<isize>,
 }
 
+/// The mock's snapshot directory. Share one between backends to model a restart.
+#[derive(Debug, Default)]
+pub struct MockDisk {
+    files: HashMap<SnapshotKey, MockFile>,
+    clock: u64,
+    pub saves: usize,
+    /// Successful loads.
+    pub loads: usize,
+    /// Loads that failed with `NotFound`.
+    pub misses: usize,
+    pub prunes: usize,
+    /// Every successful save: the state's history, and how many prefill calls the
+    /// backend had completed by then.
+    pub save_log: Vec<(Vec<u32>, usize)>,
+    /// The next save fails with this error.
+    pub fail_save: Option<BackendError>,
+    /// The next load fails with this error (after emptying the session, like the core).
+    pub fail_load: Option<BackendError>,
+}
+
+impl MockDisk {
+    pub fn new() -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self::default()))
+    }
+
+    /// Histories of the files there are, sorted.
+    pub fn histories(&self) -> Vec<Vec<u32>> {
+        let mut h: Vec<Vec<u32>> = self.files.values().map(|f| f.state.history.clone()).collect();
+        h.sort();
+        h
+    }
+
+    /// Deletes a file behind the engine's back (a lost or damaged file).
+    pub fn delete(&mut self, key: &SnapshotKey) -> bool {
+        self.files.remove(key).is_some()
+    }
+
+    pub fn keys(&self) -> Vec<SnapshotKey> {
+        self.files.keys().copied().collect()
+    }
+
+    /// Adds a file that no engine indexed (a leftover or another model's).
+    pub fn plant(&mut self, key: SnapshotKey, meta: Vec<u8>, bytes: u64) {
+        self.clock += 1;
+        self.files.insert(
+            key,
+            MockFile {
+                meta,
+                state: MockState::default(),
+                bytes,
+                mtime: self.clock,
+            },
+        );
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct MockState {
+    history: Vec<u32>,
+    images: Vec<ImageKey>,
+    pending_token: Option<u32>,
+    pending_logits: bool,
+    plan: Vec<u32>,
+    cursor: usize,
+    rng_seeded: bool,
+    rng_seed: u64,
+}
+
+#[derive(Debug, Clone)]
+struct MockFile {
+    meta: Vec<u8>,
+    state: MockState,
+    bytes: u64,
+    mtime: u64,
+}
+
 #[derive(Debug)]
 pub struct MockSession {
     history: Vec<u32>,
@@ -111,6 +190,8 @@ pub struct MockBackend {
     pub prefill_per_token: Duration,
     pub faults: Arc<Mutex<MockFaults>>,
     pub stats: Arc<Mutex<MockStats>>,
+    /// Snapshot files (None: the backend has none).
+    pub disk: Option<Arc<Mutex<MockDisk>>>,
 }
 
 impl MockBackend {
@@ -125,6 +206,14 @@ impl MockBackend {
             prefill_per_token: Duration::ZERO,
             faults: Arc::new(Mutex::new(MockFaults::default())),
             stats: Arc::new(Mutex::new(MockStats::default())),
+            disk: None,
+        }
+    }
+
+    fn disk(&self) -> Result<std::sync::MutexGuard<'_, MockDisk>, BackendError> {
+        match &self.disk {
+            Some(d) => Ok(d.lock().unwrap()),
+            None => Err(BackendError::Unsupported("mock: no snapshot directory".into())),
         }
     }
 
@@ -395,5 +484,105 @@ impl Backend for MockBackend {
             drafts_proposed: drafts,
             drafts_accepted: u32::try_from(n - 1).unwrap_or(0).min(drafts),
         })
+    }
+
+    fn save_session(&mut self, s: &MockSession, key: &SnapshotKey, meta: &[u8]) -> Result<u64, BackendError> {
+        self.note_stale_use(s);
+        let prefills = self.stats.lock().unwrap().prefills.len();
+        let mut disk = self.disk()?;
+        if let Some(err) = disk.fail_save.take() {
+            return Err(err);
+        }
+        disk.clock += 1;
+        disk.saves += 1;
+        disk.save_log.push((s.history.clone(), prefills));
+        let bytes = 4096 + 64 * s.history.len() as u64;
+        let file = MockFile {
+            meta: meta.to_vec(),
+            state: MockState {
+                history: s.history.clone(),
+                images: s.images.clone(),
+                pending_token: s.pending_token,
+                pending_logits: s.pending_logits,
+                plan: s.plan.clone(),
+                cursor: s.cursor,
+                rng_seeded: s.rng_seeded,
+                rng_seed: s.rng_seed,
+            },
+            bytes,
+            mtime: disk.clock,
+        };
+        disk.files.insert(*key, file);
+        Ok(bytes)
+    }
+
+    fn load_session(&mut self, s: &mut MockSession, key: &SnapshotKey, meta: &[u8]) -> Result<(), BackendError> {
+        let mut disk = self.disk()?;
+        // Like the core: the session is empty unless the load succeeds.
+        s.history.clear();
+        s.images.clear();
+        s.pending_token = None;
+        s.pending_logits = false;
+        s.plan.clear();
+        s.cursor = 0;
+        s.rng_seeded = false;
+        s.rng_seed = 0;
+        s.interrupted = false;
+        if let Some(err) = disk.fail_load.take() {
+            if matches!(err, BackendError::NotFound(_)) {
+                disk.misses += 1;
+            }
+            return Err(err);
+        }
+        let Some(file) = disk.files.get(key).filter(|f| f.meta == meta).cloned() else {
+            disk.misses += 1;
+            return Err(BackendError::NotFound("mock: no such snapshot".into()));
+        };
+        disk.loads += 1;
+        drop(disk);
+        let st = file.state;
+        s.history = st.history;
+        s.images = st.images;
+        s.pending_token = st.pending_token;
+        s.pending_logits = st.pending_logits;
+        s.plan = st.plan;
+        s.cursor = st.cursor;
+        s.rng_seeded = st.rng_seeded;
+        s.rng_seed = st.rng_seed;
+        Ok(())
+    }
+
+    fn list_snapshots(&mut self) -> Result<Vec<(SnapshotKey, SystemTime)>, BackendError> {
+        let disk = self.disk()?;
+        Ok(disk
+            .files
+            .iter()
+            .map(|(k, f)| (*k, SystemTime::UNIX_EPOCH + Duration::from_secs(f.mtime)))
+            .collect())
+    }
+
+    fn snapshot_meta(&mut self, key: &SnapshotKey) -> Result<(Vec<u8>, u64), BackendError> {
+        let disk = self.disk()?;
+        disk.files
+            .get(key)
+            .map(|f| (f.meta.clone(), f.bytes))
+            .ok_or_else(|| BackendError::NotFound("mock: no such snapshot".into()))
+    }
+
+    fn touch_snapshot(&mut self, key: &SnapshotKey) {
+        if let Ok(mut disk) = self.disk() {
+            disk.clock += 1;
+            let now = disk.clock;
+            if let Some(f) = disk.files.get_mut(key) {
+                f.mtime = now;
+            }
+        }
+    }
+
+    fn prune_snapshots(&mut self, keep: &[SnapshotKey]) -> Result<(), BackendError> {
+        let mut disk = self.disk()?;
+        disk.prunes += 1;
+        disk.files.retain(|k, _| keep.contains(k));
+        Ok(())
     }
 }

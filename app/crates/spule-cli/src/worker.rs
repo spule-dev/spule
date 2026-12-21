@@ -37,6 +37,10 @@ pub struct WorkerArgs {
     /// Number of RDMA rails (0 = auto-detect)
     #[arg(long, default_value_t = 0)]
     pub rdma_rails: u32,
+    /// Directory for this rank's part of the saved session states (needed when the
+    /// leader runs with --disk-cache-dir; one directory per model)
+    #[arg(long)]
+    pub disk_cache_dir: Option<std::path::PathBuf>,
 }
 
 use crate::serve::validate_rdma_peer;
@@ -65,6 +69,11 @@ impl WorkerArgs {
             ));
         }
         validate_rdma_peer(&self.rdma_peer, false)?;
+        if let Some(dir) = &self.disk_cache_dir {
+            if dir.as_os_str().is_empty() || dir.to_str().is_none() {
+                return Err("--disk-cache-dir must be a non-empty UTF-8 path".into());
+            }
+        }
         Ok(())
     }
 
@@ -79,6 +88,7 @@ impl WorkerArgs {
         cfg.enable_mtp = self.mtp_drafts > 0;
         cfg.enable_vision = !self.no_vision;
         cfg.mtp_drafts = self.mtp_drafts;
+        cfg.disk_cache_dir = self.disk_cache_dir.as_ref().map(|d| d.to_string_lossy().into_owned());
         cfg
     }
 }
@@ -117,6 +127,7 @@ mod tests {
             rank: 1,
             rdma_peer: ":29500".into(),
             rdma_rails: 0,
+            disk_cache_dir: None,
         }
     }
 
@@ -132,6 +143,14 @@ mod tests {
         assert!(cfg.enable_mtp);
         assert!(cfg.enable_vision);
         assert_eq!(cfg.mtp_drafts, 3);
+        assert!(cfg.disk_cache_dir.is_none());
+
+        args.disk_cache_dir = Some("/var/cache/spule-rank1".into());
+        args.validate().expect("valid with a disk cache directory");
+        assert_eq!(args.engine_config().disk_cache_dir.as_deref(), Some("/var/cache/spule-rank1"));
+        args.disk_cache_dir = Some(std::path::PathBuf::new());
+        assert!(args.validate().is_err());
+        args.disk_cache_dir = None;
 
         args.kv_fp16 = true;
         args.no_vision = true;

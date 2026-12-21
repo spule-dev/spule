@@ -14,10 +14,16 @@
 //!   "everything prefilled plus everything returned by decode".
 //! * `fork_session` copies a session's full state, including pending logits or a
 //!   pending token.
+//! * `save_session` / `load_session` do the same through a snapshot file (the disk
+//!   tier of the prefix cache, [`crate::disk_cache`]); backends without snapshot
+//!   files keep the default methods, which report `Unsupported`.
 
 use std::fmt;
 use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
+use std::time::SystemTime;
+
+use crate::disk_cache::SnapshotKey;
 
 /// Content-addressed identity of one image embedded inside a prompt token sequence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +169,10 @@ pub enum BackendError {
     ContextFull(String),
     InvalidArgument(String),
     OutOfMemory(String),
+    /// A snapshot file is missing, damaged or holds another history (a clean miss).
+    NotFound(String),
+    /// The backend cannot do this, e.g. snapshots without a snapshot directory.
+    Unsupported(String),
     /// The engine cannot run anymore (e.g. after a HIP fault) and must be restarted.
     Fatal(String),
 }
@@ -180,6 +190,8 @@ impl fmt::Display for BackendError {
             BackendError::ContextFull(m) => write!(f, "context full: {m}"),
             BackendError::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
             BackendError::OutOfMemory(m) => write!(f, "out of memory: {m}"),
+            BackendError::NotFound(m) => write!(f, "not found: {m}"),
+            BackendError::Unsupported(m) => write!(f, "unsupported: {m}"),
             BackendError::Fatal(m) => write!(f, "engine failure: {m}"),
         }
     }
@@ -236,4 +248,46 @@ pub trait Backend {
         out: &mut [u32],
         cancel: &AtomicU8,
     ) -> Result<DecodeStep, BackendError>;
+
+    /// Writes `session` (unchanged) as snapshot `key`, storing `meta` with it; the
+    /// file may be written in the background. Returns the file's size.
+    fn save_session(
+        &mut self,
+        _session: &Self::Session,
+        _key: &SnapshotKey,
+        _meta: &[u8],
+    ) -> Result<u64, BackendError> {
+        Err(BackendError::Unsupported("no snapshot files".into()))
+    }
+
+    /// Replaces `session`'s state with snapshot `key`, whose stored meta must equal
+    /// `meta`. After any error but `Fatal` the session is empty; `NotFound` means the
+    /// file is missing, damaged or holds something else.
+    fn load_session(
+        &mut self,
+        _session: &mut Self::Session,
+        _key: &SnapshotKey,
+        _meta: &[u8],
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported("no snapshot files".into()))
+    }
+
+    /// The snapshot files there are, with their modification times.
+    fn list_snapshots(&mut self) -> Result<Vec<(SnapshotKey, SystemTime)>, BackendError> {
+        Err(BackendError::Unsupported("no snapshot files".into()))
+    }
+
+    /// The stored meta and the size of snapshot file `key`.
+    fn snapshot_meta(&mut self, _key: &SnapshotKey) -> Result<(Vec<u8>, u64), BackendError> {
+        Err(BackendError::Unsupported("no snapshot files".into()))
+    }
+
+    /// Marks snapshot file `key` as just used (the order at the next start).
+    fn touch_snapshot(&mut self, _key: &SnapshotKey) {}
+
+    /// Waits for pending writes, then deletes every snapshot file whose key is not in
+    /// `keep`.
+    fn prune_snapshots(&mut self, _keep: &[SnapshotKey]) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported("no snapshot files".into()))
+    }
 }

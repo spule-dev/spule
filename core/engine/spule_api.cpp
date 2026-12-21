@@ -5,13 +5,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <unistd.h>
 #include <utility>
+#include <vector>
 
 #include "dist/comm.hpp"
 #include "dist/rdma_comm.hpp"
@@ -102,6 +105,66 @@ SpuleStatus poison_after_throw(SpuleSession& session, bool sent_rpc, const char*
     return SPULE_ERR_INTERNAL;
 }
 
+// Marks the TP channel broken (and the engine poisoned) if a snapshot RPC was sent but its
+// reply never read, e.g. because the local part threw: the ranks would be out of step.
+// *fired tells the caller's catch that the engine is gone (not merely out of memory).
+struct PendingReplyGuard {
+    SpuleEngine* engine = nullptr;
+    bool* fired = nullptr;
+    bool pending = false;
+    ~PendingReplyGuard() {
+        if (pending && engine->leader) {
+            engine->leader->mark_broken();
+            if (engine->nemochonk) engine->nemochonk->poison();
+            if (fired != nullptr) *fired = true;
+        }
+    }
+};
+
+// Same on every rank for one save, different across saves (a load checks that the files of
+// all ranks come from the same save).
+uint64_t new_snapshot_nonce() noexcept {
+    static std::atomic<uint64_t> counter{0u};
+    uint64_t x = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    x ^= (counter.fetch_add(1u, std::memory_order_relaxed) + 1u) * 0x9E3779B97F4A7C15ull;
+    x ^= static_cast<uint64_t>(::getpid()) << 40;
+    x += 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+inline bool fatal_status(SpuleStatus st) noexcept {
+    return st == SPULE_ERR_HIP || st == SPULE_ERR_RDMA || st == SPULE_ERR_INTERNAL;
+}
+
+// The worker's reply to a snapshot call. A fatal status, or an argument error (the worker does
+// not know the session: the ranks are out of step), poisons the engine and breaks the
+// channel, as after a failed prefill; the call then returns a fatal status.
+SpuleStatus snapshot_worker_reply(SpuleEngine& engine, const char* what) {
+    std::string werr;
+    const SpuleStatus wst = engine.leader->recv_reply(werr);
+    if (wst == SPULE_OK) return SPULE_OK;
+    if (wst != SPULE_ERR_NOT_FOUND) {
+        std::fprintf(stderr, "%s worker failed (%s): %s\n", what, spule_status_str(wst), werr.c_str());
+    }
+    if (fatal_status(wst) || wst == SPULE_ERR_INVALID_ARG || engine.leader->is_broken()) {
+        engine.nemochonk->poison();
+        engine.leader->mark_broken();
+        return fatal_status(wst) ? wst : SPULE_ERR_INTERNAL;
+    }
+    return wst;
+}
+
+// Checks shared by the snapshot calls; SPULE_OK if the engine can take one.
+SpuleStatus snapshot_engine_ready(const SpuleEngine& engine) noexcept {
+    if (engine.is_stub || !engine.nemochonk) return SPULE_ERR_NOT_IMPLEMENTED;
+    if (engine.nemochonk->is_poisoned()) return SPULE_ERR_HIP;
+    if (engine.leader && engine.leader->is_broken()) return SPULE_ERR_RDMA;
+    if (!engine.nemochonk->has_snapshot_store()) return SPULE_ERR_NOT_IMPLEMENTED;
+    return SPULE_OK;
+}
+
 inline bool cancel_requested(uint8_t* cancel) {
     if (cancel == nullptr) {
         return false;
@@ -160,6 +223,8 @@ const char* spule_status_str(SpuleStatus status) {
             return "not implemented";
         case SPULE_ERR_INTERNAL:
             return "internal error";
+        case SPULE_ERR_NOT_FOUND:
+            return "not found";
     }
     return "unknown status";
 }
@@ -641,6 +706,227 @@ void spule_session_destroy(SpuleSession* session) {
         session->nemochonk.reset();
     }
     delete session;
+}
+
+SpuleStatus spule_session_save(
+    const SpuleSession* session,
+    const uint8_t* key,
+    const void* meta,
+    size_t meta_len,
+    uint64_t* file_bytes) {
+    bool broke = false;
+    try {
+        if (file_bytes != nullptr) *file_bytes = 0u;
+        if (session == nullptr || session->engine == nullptr || key == nullptr ||
+            (meta == nullptr && meta_len > 0u) || meta_len > spule::engine::kMaxSnapshotMetaBytes) {
+            return SPULE_ERR_INVALID_ARG;
+        }
+        SpuleEngine* engine = session->engine;
+        std::lock_guard<std::mutex> lock(engine->mu);
+        const SpuleStatus ready = snapshot_engine_ready(*engine);
+        if (ready != SPULE_OK) return ready;
+        if (!session->nemochonk) return SPULE_ERR_NOT_IMPLEMENTED;
+        if (session->nemochonk->poisoned) return SPULE_ERR_INVALID_ARG;
+        auto& eng = *engine->nemochonk;
+        const uint64_t nonce = new_snapshot_nonce();
+        std::string err;
+        PendingReplyGuard guard{engine, &broke};
+        if (engine->leader) {
+            const SpuleStatus sst = engine->leader->send_save_session(session->sid, key, nonce, err);
+            if (sst != SPULE_OK) {
+                std::fprintf(stderr, "spule_session_save: %s\n", err.c_str());
+                if (engine->leader->is_broken()) eng.poison();
+                return sst;
+            }
+            guard.pending = true;
+        }
+        const SpuleStatus lst = eng.save_snapshot(*session->nemochonk, key, nonce, meta, meta_len, file_bytes, err);
+        if (lst != SPULE_OK) std::fprintf(stderr, "spule_session_save failed: %s\n", err.c_str());
+        SpuleStatus wst = SPULE_OK;
+        if (engine->leader) {
+            wst = snapshot_worker_reply(*engine, "spule_session_save");
+            guard.pending = false;  // after the read: a throw inside it breaks the channel
+        }
+        if (wst != SPULE_OK && file_bytes != nullptr) *file_bytes = 0u;
+        if (fatal_status(wst)) return wst;
+        return lst != SPULE_OK ? lst : wst;
+    } catch (const std::bad_alloc&) {
+        return broke ? SPULE_ERR_INTERNAL : SPULE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return SPULE_ERR_INTERNAL;
+    }
+}
+
+SpuleStatus spule_session_load_into(
+    SpuleSession* session,
+    const uint8_t* key,
+    const void* meta,
+    size_t meta_len) {
+    bool broke = false;
+    try {
+        if (session == nullptr || session->engine == nullptr || key == nullptr ||
+            (meta == nullptr && meta_len > 0u) || meta_len > spule::engine::kMaxSnapshotMetaBytes) {
+            return SPULE_ERR_INVALID_ARG;
+        }
+        SpuleEngine* engine = session->engine;
+        std::lock_guard<std::mutex> lock(engine->mu);
+        const SpuleStatus ready = snapshot_engine_ready(*engine);
+        if (ready != SPULE_OK) return ready;
+        if (!session->nemochonk) return SPULE_ERR_NOT_IMPLEMENTED;
+        auto& eng = *engine->nemochonk;
+        auto& s = *session->nemochonk;
+        std::string err;
+
+        // Empties the session on every rank (the promise after a failed load).
+        auto reset_everywhere = [&]() -> SpuleStatus {
+            std::string rerr;
+            SpuleStatus rst = eng.reset_session(s, rerr);
+            if (rst == SPULE_OK && engine->leader) {
+                rst = engine->leader->reset_session(session->sid, rerr);
+                if (rst != SPULE_OK && engine->leader->is_broken()) eng.poison();
+            }
+            if (rst != SPULE_OK) std::fprintf(stderr, "spule_session_load_into reset failed: %s\n", rerr.c_str());
+            session->position = 0u;
+            return rst;
+        };
+
+        // Rank 0's header first: a miss there needs no round trip to the worker.
+        spule::models::NemoChonkEngine::SnapshotInfo info;
+        const SpuleStatus pst = eng.peek_snapshot(key, nullptr, info, err);
+        if (pst != SPULE_OK) {
+            if (s.poisoned || s.pos != 0u || s.has_pending_logits || s.has_pending_token) {
+                const SpuleStatus rst = reset_everywhere();
+                if (rst != SPULE_OK) return rst;
+            }
+            return pst;
+        }
+        PendingReplyGuard guard{engine, &broke};
+        if (engine->leader) {
+            const SpuleStatus sst = engine->leader->send_load_session(session->sid, key, info, err);
+            if (sst != SPULE_OK) {
+                std::fprintf(stderr, "spule_session_load_into: %s\n", err.c_str());
+                if (engine->leader->is_broken()) eng.poison();
+                return sst;
+            }
+            guard.pending = true;
+        }
+        spule::models::NemoChonkEngine::SnapshotExpect expect;
+        expect.check_meta = true;
+        expect.meta = meta;
+        expect.meta_len = meta_len;
+        const SpuleStatus lst = eng.load_snapshot(s, key, expect, err);
+        if (lst != SPULE_OK && lst != SPULE_ERR_NOT_FOUND) {
+            std::fprintf(stderr, "spule_session_load_into failed: %s\n", err.c_str());
+        }
+        SpuleStatus wst = SPULE_OK;
+        if (engine->leader) {
+            wst = snapshot_worker_reply(*engine, "spule_session_load_into");
+            guard.pending = false;  // after the read: a throw inside it breaks the channel
+        }
+        if (lst == SPULE_OK && wst == SPULE_OK) {
+            session->position = s.pos;
+            session->kv_reserved =
+                std::max(session->kv_reserved, eng.kv_initial_rows(std::max(s.pos, s.mtp_pos)));
+            return SPULE_OK;
+        }
+        if (fatal_status(lst)) return lst;
+        if (fatal_status(wst)) return wst;
+        // One rank failed and emptied its session: empty the other one as well.
+        std::string rerr;
+        if (lst == SPULE_OK) {
+            const SpuleStatus rst = eng.reset_session(s, rerr);
+            if (rst != SPULE_OK) return rst;
+        } else if (wst == SPULE_OK && engine->leader) {
+            const SpuleStatus rst = engine->leader->reset_session(session->sid, rerr);
+            if (rst != SPULE_OK) {
+                if (engine->leader->is_broken()) eng.poison();
+                return rst;
+            }
+        }
+        session->position = 0u;
+        // A miss anywhere means the load can never succeed: it wins over a lack of memory,
+        // which the caller would answer by freeing memory and trying again.
+        if (lst == SPULE_ERR_NOT_FOUND || wst == SPULE_ERR_NOT_FOUND) return SPULE_ERR_NOT_FOUND;
+        if (lst == SPULE_ERR_OUT_OF_MEMORY || wst == SPULE_ERR_OUT_OF_MEMORY) return SPULE_ERR_OUT_OF_MEMORY;
+        return lst != SPULE_OK ? lst : wst;
+    } catch (const std::bad_alloc&) {
+        return broke ? SPULE_ERR_INTERNAL : SPULE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return SPULE_ERR_INTERNAL;
+    }
+}
+
+SpuleStatus spule_snapshot_meta(
+    SpuleEngine* engine,
+    const uint8_t* key,
+    void* meta,
+    size_t meta_cap,
+    size_t* meta_len,
+    uint64_t* file_bytes) {
+    try {
+        if (meta_len != nullptr) *meta_len = 0u;
+        if (file_bytes != nullptr) *file_bytes = 0u;
+        if (engine == nullptr || key == nullptr || meta_len == nullptr || (meta == nullptr && meta_cap > 0u)) {
+            return SPULE_ERR_INVALID_ARG;
+        }
+        std::lock_guard<std::mutex> lock(engine->mu);
+        const SpuleStatus ready = snapshot_engine_ready(*engine);
+        if (ready != SPULE_OK) return ready;
+        std::vector<uint8_t> stored;
+        spule::models::NemoChonkEngine::SnapshotInfo info;
+        std::string err;
+        const SpuleStatus st = engine->nemochonk->peek_snapshot(key, &stored, info, err);
+        if (st != SPULE_OK) return st;
+        *meta_len = stored.size();
+        if (file_bytes != nullptr) *file_bytes = info.file_bytes;
+        if (stored.size() > meta_cap) return SPULE_ERR_INVALID_ARG;
+        if (!stored.empty()) std::memcpy(meta, stored.data(), stored.size());
+        return SPULE_OK;
+    } catch (const std::bad_alloc&) {
+        return SPULE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return SPULE_ERR_INTERNAL;
+    }
+}
+
+SpuleStatus spule_snapshot_prune(
+    SpuleEngine* engine,
+    const uint8_t* keep_keys,
+    size_t n_keep) {
+    bool broke = false;
+    try {
+        if (engine == nullptr || (keep_keys == nullptr && n_keep > 0u) || n_keep > (size_t{1} << 20)) {
+            return SPULE_ERR_INVALID_ARG;
+        }
+        std::lock_guard<std::mutex> lock(engine->mu);
+        const SpuleStatus ready = snapshot_engine_ready(*engine);
+        if (ready != SPULE_OK) return ready;
+        auto& eng = *engine->nemochonk;
+        std::string err;
+        PendingReplyGuard guard{engine, &broke};
+        if (engine->leader) {
+            const SpuleStatus sst = engine->leader->send_prune_snapshots(keep_keys, n_keep, err);
+            if (sst != SPULE_OK) {
+                std::fprintf(stderr, "spule_snapshot_prune: %s\n", err.c_str());
+                if (engine->leader->is_broken()) eng.poison();
+                return sst;
+            }
+            guard.pending = true;
+        }
+        const SpuleStatus lst = eng.prune_snapshots(keep_keys, n_keep, err);
+        if (lst != SPULE_OK) std::fprintf(stderr, "spule_snapshot_prune failed: %s\n", err.c_str());
+        SpuleStatus wst = SPULE_OK;
+        if (engine->leader) {
+            wst = snapshot_worker_reply(*engine, "spule_snapshot_prune");
+            guard.pending = false;  // after the read: a throw inside it breaks the channel
+        }
+        if (fatal_status(wst)) return wst;
+        return lst != SPULE_OK ? lst : wst;
+    } catch (const std::bad_alloc&) {
+        return broke ? SPULE_ERR_INTERNAL : SPULE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return SPULE_ERR_INTERNAL;
+    }
 }
 
 SpuleStatus spule_prefill(

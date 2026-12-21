@@ -13,9 +13,15 @@
 //! The thread never takes the server down silently: a panic marks the engine as
 //! failed (health checks report it), and running out of memory for a saved state
 //! costs that state, not the request.
+//!
+//! With a disk budget, saved states that leave memory go to snapshot files
+//! ([`crate::disk_cache`]), and so does every saved state when the engine stops; a
+//! prompt that extends a history on disk by more than the memory cache offers loads
+//! the file into a clean session.
 
 use std::any::Any;
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::io::Write;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -30,7 +36,8 @@ use crate::backend::{
     Backend, BackendError, DecodeStep, ImageKey, ModelInfo, PreparedImage, SamplingParams,
     StepOptions,
 };
-use crate::cache::{snapshot_point_safe, CacheHit, EntryKind, PrefixCache};
+use crate::cache::{realign_on, snapshot_point_safe, CacheHit, EntryKind, Evicted, PrefixCache};
+use crate::disk_cache::{decode_meta, encode_meta, snapshot_key, DiskHit, DiskIndex, SnapshotMeta};
 use crate::parse::{MarkerIds, OutputEvent, OutputParser};
 use crate::stop::StopMatcher;
 use crate::template::strftime_utc;
@@ -39,6 +46,27 @@ use crate::tokenizer::TextTokenizer;
 /// Tokens a request may decode while looking for a respelled saved state (a few tens of
 /// milliseconds; a long reply that was respelled needs a small part of it).
 const REALIGN_DECODE_BUDGET: usize = 1 << 18;
+
+/// A state is not written to disk while the disk holds a prefix of it that is at most an
+/// eighth of it, and at most this many tokens, shorter: loading that one and prefilling
+/// the rest costs about as much. Kept small: the prompt end, the generation end and the
+/// block snapshot below them lie a few hundred tokens apart and serve different follow-ups
+/// (regenerate, continue, another question on the same text).
+const DISK_SLACK_TOKENS: usize = 32;
+
+/// A snapshot file replaces a usable saved state in memory only if it covers this many
+/// more prompt tokens (or a quarter more, for short ones).
+const DISK_MIN_GAIN: usize = 128;
+
+/// States that left memory wait for a quiet moment (no job waiting) to be written to disk;
+/// beyond this many the oldest goes without a file, since each holds its device memory.
+const MAX_PENDING_SPILLS: usize = 4;
+
+/// How long the shutdown waits for a full write queue while it writes the saved states.
+const FLUSH_TIME: Duration = Duration::from_secs(20);
+
+const MIB: f64 = 1024.0 * 1024.0;
+const GIB: f64 = 1024.0 * MIB;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
@@ -59,6 +87,12 @@ pub struct EngineConfig {
     pub queue_capacity: usize,
     /// Print one line per request (timings, cache use) to stderr.
     pub log_requests: bool,
+    /// Size budget of the snapshot files of the disk tier, in bytes (0 disables the
+    /// tier; it also needs a backend with snapshot files).
+    pub disk_cache_bytes: u64,
+    /// States shorter than this are neither written to disk nor loaded from it: their
+    /// recurrent state alone (12 to 24 MiB) takes about as long to read as their prefill.
+    pub disk_min_tokens: usize,
 }
 
 impl Default for EngineConfig {
@@ -70,6 +104,8 @@ impl Default for EngineConfig {
             snapshot_min_tokens: 128,
             queue_capacity: 16,
             log_requests: false,
+            disk_cache_bytes: 0,
+            disk_min_tokens: 256,
         }
     }
 }
@@ -173,6 +209,10 @@ pub struct EngineStatus {
     pub queued: usize,
     pub completed: u64,
     pub cache_entries: usize,
+    /// Saved states in snapshot files (the disk tier).
+    pub disk_entries: usize,
+    /// States that left memory and wait for a quiet moment to be written to disk.
+    pub disk_pending: usize,
     /// Measured cost of forking a session, in milliseconds.
     pub fork_ms: Option<f64>,
     /// Measured prefill speed, in tokens per second.
@@ -188,6 +228,8 @@ struct Shared {
     queue_capacity: usize,
     completed: AtomicU64,
     cache_entries: AtomicUsize,
+    disk_entries: AtomicUsize,
+    disk_pending: AtomicUsize,
     costs: Mutex<CostModel>,
     stopping: AtomicBool,
     /// Cancel flag of the running job, so a shutdown can stop it.
@@ -473,6 +515,9 @@ impl EngineHandle {
             queued: self.shared.queued.load(Ordering::Relaxed),
             completed: self.shared.completed.load(Ordering::Relaxed),
             cache_entries: self.shared.cache_entries.load(Ordering::Relaxed),
+            // Acquire: whoever sees no state waiting also sees the disk index it went to.
+            disk_pending: self.shared.disk_pending.load(Ordering::Acquire),
+            disk_entries: self.shared.disk_entries.load(Ordering::Relaxed),
             fork_ms: self.shared.costs().fork_ms,
             prefill_tokens_per_s: self.shared.costs().prefill_tokens_per_ms.map(|r| r * 1e3),
         }
@@ -542,6 +587,10 @@ struct Worker<B: Backend> {
     config: EngineConfig,
     shared: Arc<Shared>,
     cache: PrefixCache<B::Session>,
+    /// What the snapshot files hold (None: no disk tier).
+    disk: Option<DiskIndex>,
+    /// States that left memory, waiting (oldest first) to be written while no job runs.
+    pending: VecDeque<Evicted<B::Session>>,
     /// A released session kept to avoid a fresh allocation for the next cold prompt.
     spare: Option<B::Session>,
     max_tokens_per_step: usize,
@@ -551,8 +600,10 @@ struct Worker<B: Backend> {
 /// Where a request spent its time before decoding (for usage and the log line).
 #[derive(Debug, Default, Clone, Copy)]
 struct Trace {
-    /// How the prefix cache was used: "take", "fork" or "none".
+    /// How the prefix cache was used: "take", "fork", "disk" or "none".
     reuse: &'static str,
+    /// Time spent loading a snapshot file.
+    disk_ms: f64,
     /// Runs of the prompt replaced by a saved state's spelling of the same text.
     realigned: usize,
     snapshots: u32,
@@ -578,6 +629,8 @@ impl<B: Backend> Worker<B> {
             markers,
             tokenizer,
             cache: PrefixCache::new(config.prefix_cache_slots),
+            disk: None,
+            pending: VecDeque::new(),
             config,
             shared,
             spare: None,
@@ -587,9 +640,27 @@ impl<B: Backend> Worker<B> {
     }
 
     fn run(mut self, rx: &Receiver<Msg>) {
+        self.open_disk();
+        self.publish_disk();
         self.prepare_spare();
         self.shared.busy.store(false, Ordering::Release);
-        while let Ok(msg) = rx.recv() {
+        loop {
+            let msg = if self.pending.is_empty() {
+                match rx.recv() {
+                    Ok(msg) => msg,
+                    Err(_) => break,
+                }
+            } else {
+                match rx.try_recv() {
+                    Ok(msg) => msg,
+                    // Nothing waits: write one state that left memory, then look again.
+                    Err(mpsc::TryRecvError::Empty) => {
+                        self.spill_pending();
+                        continue;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            };
             let Msg::Run(job) = msg else {
                 if self.shared.stopping() {
                     break;
@@ -649,6 +720,7 @@ impl<B: Backend> Worker<B> {
             }
             self.prepare_spare();
             self.shared.cache_entries.store(self.cache.len(), Ordering::Relaxed);
+            self.publish_disk();
             *self.shared.costs.lock().unwrap_or_else(|e| e.into_inner()) = self.costs;
             // Release: whoever sees the engine idle also sees the job's bookkeeping.
             self.shared.busy.store(false, Ordering::Release);
@@ -656,13 +728,267 @@ impl<B: Backend> Worker<B> {
                 break;
             }
         }
+        self.flush_disk();
     }
 
     /// Marks the engine as failed and drops every saved session.
     fn poison(&mut self, message: String) {
         self.shared.fail(message);
         drop(self.cache.clear());
+        self.pending.clear();
         self.spare = None;
+        self.disk = None;
+        self.publish_disk();
+    }
+
+    /// Publishes the disk tier's counts: its entries, then the states waiting for it.
+    fn publish_disk(&self) {
+        self.shared.disk_entries.store(self.disk.as_ref().map_or(0, DiskIndex::len), Ordering::Relaxed);
+        self.shared.disk_pending.store(self.pending.len(), Ordering::Release);
+    }
+
+    /// Indexes the snapshot files the backend has (newest first, within the budget) and
+    /// deletes the others. Without a budget or snapshot files the disk tier stays off.
+    fn open_disk(&mut self) {
+        let budget = self.config.disk_cache_bytes;
+        if budget == 0 {
+            return;
+        }
+        let t = Instant::now();
+        let mut files = match self.backend.list_snapshots() {
+            Ok(files) => files,
+            Err(e) if e.is_fatal() => return self.poison(e.to_string()),
+            Err(e) => return log_line(&format!("disk cache off: {e}")),
+        };
+        files.sort_by_key(|(_, mtime)| std::cmp::Reverse(*mtime));
+        let mut index = DiskIndex::new(budget);
+        let mut dropped = 0usize;
+        for (key, _) in files {
+            match self.backend.snapshot_meta(&key) {
+                Ok((meta, bytes)) => match decode_meta(&meta) {
+                    // A file of another model, build or rank count reads as missing; one
+                    // whose name does not match its history is not ours either.
+                    Some(m)
+                        if !m.tokens.is_empty()
+                            && snapshot_key(&m.tokens, &m.images) == key
+                            && index.used_bytes() + bytes <= budget =>
+                    {
+                        index.insert(key, m, bytes, true);
+                    }
+                    _ => dropped += 1,
+                },
+                Err(e) if e.is_fatal() => return self.poison(e.to_string()),
+                Err(e @ BackendError::Unsupported(_)) => return log_line(&format!("disk cache off: {e}")),
+                Err(_) => dropped += 1,
+            }
+        }
+        // Also deletes the files of other ranks that rank 0 does not have.
+        match self.backend.prune_snapshots(&index.keys()) {
+            Ok(()) => index.pruned(),
+            Err(e) if e.is_fatal() => return self.poison(e.to_string()),
+            Err(e) => return log_line(&format!("disk cache off: {e}")),
+        }
+        log_line(&format!(
+            "disk cache: {} saved states, {:.1} of {:.1} GiB ({dropped} other files deleted) in {:.0} ms",
+            index.len(),
+            index.used_bytes() as f64 / GIB,
+            budget as f64 / GIB,
+            ms_since(t)
+        ));
+        self.disk = Some(index);
+    }
+
+    /// Writes every state still in memory to disk before the engine stops, least
+    /// recently used first (the files' times then keep the order of use), so that the
+    /// next start can load them.
+    fn flush_disk(&mut self) {
+        if self.disk.is_none() || self.shared.failure().is_some() {
+            return;
+        }
+        let t = Instant::now();
+        let deadline = t + FLUSH_TIME;
+        let mut states: Vec<Evicted<B::Session>> = self.pending.drain(..).collect();
+        let mut cached = self.cache.drain_recent_first();
+        cached.reverse();
+        states.extend(cached);
+        let (n, before) = (states.len(), self.disk.as_ref().map_or(0, DiskIndex::len));
+        for e in states {
+            self.spill(&e.tokens, &e.images, e.kind, &e.session, Some(deadline));
+        }
+        let after = self.disk.as_ref().map_or(0, DiskIndex::len);
+        log_line(&format!(
+            "disk cache: {} of {n} saved states written before stopping in {:.0} ms",
+            after.saturating_sub(before),
+            ms_since(t)
+        ));
+    }
+
+    /// Writes the oldest state that left memory to disk, then recycles its session.
+    /// Runs while no job waits.
+    fn spill_pending(&mut self) {
+        let Some(e) = self.pending.pop_front() else {
+            return;
+        };
+        if self.shared.failure().is_none() {
+            let spilled = panic::catch_unwind(AssertUnwindSafe(|| {
+                self.spill(&e.tokens, &e.images, e.kind, &e.session, None)
+            }));
+            if let Err(payload) = spilled {
+                self.poison(format!("engine thread panicked: {}", panic_message(&*payload)));
+                return;
+            }
+        }
+        // A failed engine keeps no sessions (a fatal save error poisons it).
+        if self.shared.failure().is_none() {
+            self.recycle(vec![e.session]);
+        }
+        self.publish_disk();
+    }
+
+    /// Writes a state that left memory to a snapshot file, unless it is short or the disk
+    /// has its history or a close prefix of it already. A failure costs only the file (a
+    /// fatal one poisons the engine). Until `deadline`, a full write queue is waited for.
+    fn spill(
+        &mut self,
+        tokens: &[u32],
+        images: &[ImageKey],
+        kind: EntryKind,
+        session: &B::Session,
+        deadline: Option<Instant>,
+    ) {
+        let min_tokens = self.config.disk_min_tokens.max(1);
+        let Some(disk) = self.disk.as_mut() else {
+            return;
+        };
+        let key = snapshot_key(tokens, images);
+        let slack = (tokens.len() / 8).min(DISK_SLACK_TOKENS);
+        if tokens.len() < min_tokens || disk.touch_key(&key) || disk.covers(tokens, images, slack) {
+            return;
+        }
+        let meta = encode_meta(kind, tokens, images);
+        let t = Instant::now();
+        let result = loop {
+            match self.backend.save_session(session, &key, &meta) {
+                // The queue drains in the background. Another rank may have queued its
+                // part of this save already: the prune drops it.
+                Err(BackendError::OutOfMemory(_)) if deadline.is_some_and(|d| Instant::now() < d) => {
+                    if !self.prune_disk() {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                other => break other,
+            }
+        };
+        match result {
+            Ok(bytes) => {
+                let Some(disk) = self.disk.as_mut() else {
+                    return;
+                };
+                let meta = SnapshotMeta {
+                    kind,
+                    tokens: tokens.to_vec(),
+                    images: images.to_vec(),
+                };
+                if disk.insert(key, meta, bytes, false) {
+                    self.note(&format!(
+                        "disk cache: saved {} tokens ({:.0} MiB) in {:.0} ms",
+                        tokens.len(),
+                        bytes as f64 / MIB,
+                        ms_since(t)
+                    ));
+                }
+                if self.disk.as_ref().is_some_and(DiskIndex::needs_prune) {
+                    self.prune_disk();
+                }
+            }
+            Err(e) if e.is_fatal() => self.poison(e.to_string()),
+            Err(e @ BackendError::Unsupported(_)) => {
+                log_line(&format!("disk cache off: {e}"));
+                self.disk = None;
+            }
+            Err(e) => {
+                self.note(&format!("disk cache: saving {} tokens skipped: {e}", tokens.len()));
+                // Another rank may have queued its part of the save: the prune drops it.
+                self.prune_disk();
+            }
+        }
+    }
+
+    /// Deletes the files that left the index, and drops pending writes of keys that are
+    /// not in it (without waiting for the others). Returns whether the disk tier is
+    /// still on.
+    fn prune_disk(&mut self) -> bool {
+        let Some(keys) = self.disk.as_ref().map(DiskIndex::keys) else {
+            return false;
+        };
+        match self.backend.prune_snapshots(&keys) {
+            Ok(()) => {
+                if let Some(disk) = self.disk.as_mut() {
+                    disk.pruned();
+                }
+                true
+            }
+            Err(e) if e.is_fatal() => {
+                self.poison(e.to_string());
+                false
+            }
+            Err(e) => {
+                log_line(&format!("disk cache off: {e}"));
+                self.disk = None;
+                false
+            }
+        }
+    }
+
+    /// Loads the snapshot file of `hit` into a clean session. Returns None if that
+    /// fails other than fatally; a file that is missing or damaged leaves the index.
+    fn load_from_disk(
+        &mut self,
+        hit: DiskHit,
+        id: &str,
+        trace: &mut Trace,
+    ) -> Result<Option<B::Session>, BackendError> {
+        let Some(disk) = self.disk.as_ref() else {
+            return Ok(None);
+        };
+        let (key, meta) = (disk.key(hit), disk.meta(hit));
+        let mut session = self.new_session()?;
+        let t = Instant::now();
+        let result = loop {
+            match self.backend.load_session(&mut session, &key, &meta) {
+                // Growing the session's KV cache needs memory: free a saved state.
+                Err(BackendError::OutOfMemory(_)) if self.free_memory() => {}
+                other => break other,
+            }
+        };
+        trace.disk_ms += ms_since(t);
+        // Freeing memory may have spilled a state and changed the index.
+        let hit = self.disk.as_ref().and_then(|d| d.find(&key));
+        match result {
+            Ok(()) => {
+                if let (Some(disk), Some(hit)) = (self.disk.as_mut(), hit) {
+                    if hit.kind == EntryKind::Generation {
+                        // Superseded by this request's own end state, like in memory.
+                        disk.remove(hit);
+                    } else {
+                        disk.touch(hit);
+                        self.backend.touch_snapshot(&key);
+                    }
+                }
+                Ok(Some(session))
+            }
+            Err(e) if e.is_fatal() => Err(e),
+            Err(e) => {
+                self.note(&format!("{id} loading a saved state from disk failed: {e}"));
+                if let (BackendError::NotFound(_), Some(disk), Some(hit)) = (&e, self.disk.as_mut(), hit) {
+                    disk.remove(hit);
+                }
+                // The failed load left the session empty.
+                self.recycle(vec![session]);
+                Ok(None)
+            }
+        }
     }
 
     /// A line for the request log, if it is enabled.
@@ -677,7 +1003,13 @@ impl<B: Backend> Worker<B> {
     /// graphs, about 0.1 s). Never frees saved states for it.
     fn prepare_spare(&mut self) {
         let waiting = self.shared.queued.load(Ordering::Relaxed) > 0;
-        if self.spare.is_some() || waiting || self.shared.stopping() || self.shared.failure().is_some() {
+        // A state waiting to be written to disk becomes the spare once it is written.
+        if self.spare.is_some()
+            || !self.pending.is_empty()
+            || waiting
+            || self.shared.stopping()
+            || self.shared.failure().is_some()
+        {
             return;
         }
         match panic::catch_unwind(AssertUnwindSafe(|| self.backend.create_session())) {
@@ -709,15 +1041,22 @@ impl<B: Backend> Worker<B> {
         }
     }
 
-    /// Frees one saved session (the spare, else the least recently used cache
-    /// entry). Returns false if there was none.
+    /// Frees one saved session (the spare, else a state waiting to be written to disk,
+    /// else the least recently used cache entry) without writing it: that would need a
+    /// host copy, and host and device memory are the same memory on these machines.
+    /// Returns false if there was none.
     fn free_memory(&mut self) -> bool {
         if self.spare.take().is_some() {
             return true;
         }
+        if let Some(e) = self.pending.pop_front() {
+            drop(e.session);
+            self.note("out of memory: dropped a state before writing it to disk");
+            return true;
+        }
         match self.cache.evict_lru() {
-            Some(session) => {
-                drop(session);
+            Some(e) => {
+                drop(e.session);
                 self.note("out of memory: dropped a saved state");
                 true
             }
@@ -751,6 +1090,25 @@ impl<B: Backend> Worker<B> {
                 self.spare = Some(s);
             }
         }
+    }
+
+    /// Queues states that left the cache to be written to disk while no job runs (where
+    /// worth it), and recycles the others.
+    fn retire(&mut self, evicted: Vec<Evicted<B::Session>>) {
+        let mut sessions = Vec::with_capacity(evicted.len());
+        for e in evicted {
+            if e.keep && self.disk.is_some() && e.tokens.len() >= self.config.disk_min_tokens {
+                self.pending.push_back(e);
+            } else {
+                sessions.push(e.session);
+            }
+        }
+        while self.pending.len() > MAX_PENDING_SPILLS {
+            if let Some(e) = self.pending.pop_front() {
+                sessions.push(e.session);
+            }
+        }
+        self.recycle(sessions);
     }
 
     fn prefill(
@@ -817,7 +1175,7 @@ impl<B: Backend> Worker<B> {
         }
         // Evict first, so the copy never needs memory for one entry too many.
         let evicted = self.cache.make_room();
-        self.recycle(evicted);
+        self.retire(evicted);
         let t = Instant::now();
         let copy = self.fork(session);
         trace.fork_ms += ms_since(t);
@@ -827,7 +1185,7 @@ impl<B: Backend> Worker<B> {
                 let evicted = self
                     .cache
                     .insert(tokens.to_vec(), images.to_vec(), copy, EntryKind::Snapshot);
-                self.recycle(evicted);
+                self.retire(evicted);
                 Ok(())
             }
             Err(e) if e.is_fatal() => Err(e),
@@ -914,18 +1272,43 @@ impl<B: Backend> Worker<B> {
         };
         let mut image_keys: Vec<ImageKey> = req.images.iter().map(PreparedImage::key).collect();
         let mut hit = self.cache.lookup(&req.prompt, &image_keys);
-        if self.realign(&mut req, &image_keys, hit, max_context, &mut trace) {
+        let mut disk_hit = self.disk.as_ref().and_then(|d| d.lookup(&req.prompt, &image_keys));
+        let covered = hit.map_or(0, |h| h.tokens).max(disk_hit.map_or(0, |h| h.tokens));
+        if self.realign(&mut req, &image_keys, covered, max_context, &mut trace) {
             image_keys = req.images.iter().map(PreparedImage::key).collect();
             hit = self.cache.lookup(&req.prompt, &image_keys);
+            disk_hit = self.disk.as_ref().and_then(|d| d.lookup(&req.prompt, &image_keys));
         }
         let hit = hit.filter(|h| self.worth_reusing(*h));
-        let (mut session, cached) = match hit {
+        // A snapshot file serves the prompt if it is long enough to be worth a load and
+        // memory has nothing usable, or clearly less.
+        let min_disk = self.config.disk_min_tokens.max(1);
+        let disk_hit = disk_hit.filter(|d| {
+            d.tokens >= min_disk && hit.is_none_or(|h| d.tokens >= h.tokens + DISK_MIN_GAIN.min(d.tokens / 4).max(1))
+        });
+        let loaded = match disk_hit {
+            Some(d) => self.load_from_disk(d, &req.id, &mut trace)?.map(|s| (s, d.tokens)),
+            None => None,
+        };
+        // Loading may have freed memory, which changes the memory cache.
+        let hit = if loaded.is_some() {
+            None
+        } else if disk_hit.is_some() {
+            self.cache.lookup(&req.prompt, &image_keys).filter(|h| self.worth_reusing(*h))
+        } else {
+            hit
+        };
+        let (mut session, cached) = match (loaded, hit) {
+            (Some(loaded), _) => {
+                trace.reuse = "disk";
+                loaded
+            }
             // A generation end state is superseded by this request's own end state.
-            Some(hit) if hit.kind == EntryKind::Generation => {
+            (None, Some(hit)) if hit.kind == EntryKind::Generation => {
                 trace.reuse = "take";
                 (self.cache.take(hit), hit.tokens)
             }
-            Some(hit) => {
+            (None, Some(hit)) => {
                 let t = Instant::now();
                 let copy = self.backend.fork_session(self.cache.session(hit));
                 trace.fork_ms += ms_since(t);
@@ -945,7 +1328,7 @@ impl<B: Backend> Worker<B> {
                     }
                 }
             }
-            None => (self.new_session()?, 0),
+            (None, None) => (self.new_session()?, 0),
         };
 
         match self.generate(&req, &mut session, cached, &mut trace, &events, &cancel) {
@@ -973,7 +1356,7 @@ impl<B: Backend> Worker<B> {
         &self,
         req: &mut GenerationRequest,
         image_keys: &[ImageKey],
-        hit: Option<CacheHit>,
+        covered: usize,
         max_context: usize,
         trace: &mut Trace,
     ) -> bool {
@@ -981,10 +1364,13 @@ impl<B: Backend> Worker<B> {
         // Decoding is what realigning costs, on this thread: bound it per request (runs of
         // different text, two long documents, say, are decoded whole before they differ).
         let budget = Cell::new(REALIGN_DECODE_BUDGET);
-        let Some(r) = self.cache.realign(
+        // On equal length a state in memory wins: it needs no load.
+        let disk = self.disk.iter().flat_map(DiskIndex::histories).map(|(t, i, _)| (t, i, 0));
+        let Some(r) = realign_on(
+            self.cache.histories().chain(disk),
             &req.prompt,
             image_keys,
-            hit.map_or(0, |h| h.tokens),
+            covered,
             max_context,
             |t| specials.is_special(t),
             |ids| {
@@ -1030,7 +1416,7 @@ impl<B: Backend> Worker<B> {
             EntryKind::Generation
         };
         let evicted = self.cache.insert(outcome.history, outcome.images, session, kind);
-        self.recycle(evicted);
+        self.retire(evicted);
     }
 
     /// Prefills the uncached part of the prompt (taking snapshots where they pay
@@ -1329,6 +1715,9 @@ fn describe(id: &str, u: &Usage, reason: FinishReason, trace: &Trace) -> String 
         ));
     }
     line.push_str(&format!(" cache={}", trace.reuse));
+    if trace.disk_ms > 0.0 {
+        line.push_str(&format!(" disk={:.0}ms", trace.disk_ms));
+    }
     if trace.realigned > 0 {
         line.push_str(&format!(" realigned={}", trace.realigned));
     }

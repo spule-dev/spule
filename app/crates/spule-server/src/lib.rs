@@ -6,6 +6,7 @@
 
 pub mod backend;
 pub mod cache;
+pub mod disk_cache;
 pub mod engine;
 pub mod ids;
 #[cfg(test)]

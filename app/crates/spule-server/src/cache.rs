@@ -16,6 +16,9 @@
 //! States that sampled are saved like any other: the engine reseeds a session
 //! with the request's seed at the first decode step of every request, so a saved
 //! state never replays the random stream of the request that left it.
+//!
+//! States that leave the cache can go on to the disk tier ([`crate::disk_cache`]):
+//! evictions come back as [`Evicted`] with their history.
 
 use crate::backend::ImageKey;
 use crate::realign::{realign, Realigned};
@@ -46,6 +49,30 @@ pub struct PrefixCache<S> {
     entries: Vec<CacheEntry<S>>,
     capacity: usize,
     clock: u64,
+}
+
+/// A state that left the cache, with its history.
+#[derive(Debug)]
+pub struct Evicted<S> {
+    pub tokens: Vec<u32>,
+    pub images: Vec<ImageKey>,
+    pub kind: EntryKind,
+    pub session: S,
+    /// Whether the state is worth keeping elsewhere: false when a newer entry with the
+    /// same history replaced it, or when it never entered the cache.
+    pub keep: bool,
+}
+
+impl<S> Evicted<S> {
+    fn from_entry(e: CacheEntry<S>, keep: bool) -> Self {
+        Self {
+            tokens: e.tokens,
+            images: e.images,
+            kind: e.kind,
+            session: e.session,
+            keep,
+        }
+    }
 }
 
 /// A usable entry: its index, how many prompt tokens it covers and what kind it is.
@@ -123,23 +150,14 @@ impl<S> PrefixCache<S> {
         is_control: impl Fn(u32) -> bool,
         decode: impl Fn(&[u32]) -> Option<String>,
     ) -> Option<Realigned> {
-        let mut candidates: Vec<&CacheEntry<S>> =
-            self.entries.iter().filter(|e| e.tokens.len() > min_tokens).collect();
-        candidates.sort_by_key(|e| std::cmp::Reverse((e.tokens.len(), e.last_used)));
-        candidates.into_iter().find_map(|e| {
-            let r = realign(&e.tokens, prompt, &is_control, &decode)?;
-            if r.prompt.len() >= max_len {
-                return None;
-            }
-            let moved = images
-                .iter()
-                .map(|im| {
-                    let token_offset = r.map_span(im.token_offset, im.token_span)?;
-                    Some(ImageKey { token_offset, ..im.clone() })
-                })
-                .collect::<Option<Vec<_>>>()?;
-            prefix_images_match(&e.images, &moved, e.tokens.len()).then_some(r)
-        })
+        realign_on(self.histories(), prompt, images, min_tokens, max_len, is_control, decode)
+    }
+
+    /// Every history with its last use (for realigning a prompt on them).
+    pub fn histories(&self) -> impl Iterator<Item = (&[u32], &[ImageKey], u64)> {
+        self.entries
+            .iter()
+            .map(|e| (e.tokens.as_slice(), e.images.as_slice(), e.last_used))
     }
 
     /// Marks the entry of `hit` as just used.
@@ -165,17 +183,23 @@ impl<S> PrefixCache<S> {
     }
 
     /// Saves a state. An entry with the same history is replaced; beyond capacity
-    /// the least recently used entries are evicted. Returns the sessions that left
-    /// or never entered the cache, so the caller can free or recycle them.
+    /// the least recently used entries are evicted. Returns the states that left or
+    /// never entered the cache, so the caller can free, recycle or spill them.
     pub fn insert(
         &mut self,
         tokens: Vec<u32>,
         images: Vec<ImageKey>,
         session: S,
         kind: EntryKind,
-    ) -> Vec<S> {
+    ) -> Vec<Evicted<S>> {
         if self.capacity == 0 || tokens.is_empty() {
-            return vec![session];
+            return vec![Evicted {
+                tokens,
+                images,
+                kind,
+                session,
+                keep: false,
+            }];
         }
         let mut evicted = Vec::new();
         if let Some(pos) = self
@@ -183,7 +207,7 @@ impl<S> PrefixCache<S> {
             .iter()
             .position(|e| e.tokens == tokens && e.images == images)
         {
-            evicted.push(self.entries.swap_remove(pos).session);
+            evicted.push(Evicted::from_entry(self.entries.swap_remove(pos), false));
         }
         evicted.extend(self.make_room());
         let now = self.tick();
@@ -199,7 +223,7 @@ impl<S> PrefixCache<S> {
 
     /// Evicts least recently used entries until one more fits, so a new session can
     /// be allocated before it is inserted.
-    pub fn make_room(&mut self) -> Vec<S> {
+    pub fn make_room(&mut self) -> Vec<Evicted<S>> {
         let mut evicted = Vec::new();
         while self.capacity > 0 && self.entries.len() >= self.capacity {
             evicted.extend(self.evict_lru());
@@ -208,25 +232,64 @@ impl<S> PrefixCache<S> {
     }
 
     /// Removes the least recently used entry (to free memory).
-    pub fn evict_lru(&mut self) -> Option<S> {
+    pub fn evict_lru(&mut self) -> Option<Evicted<S>> {
         let oldest = self
             .entries
             .iter()
             .enumerate()
             .min_by_key(|(_, e)| e.last_used)
             .map(|(i, _)| i)?;
-        Some(self.entries.swap_remove(oldest).session)
+        Some(Evicted::from_entry(self.entries.swap_remove(oldest), true))
     }
 
     /// Empties the cache, e.g. after an engine failure.
     pub fn clear(&mut self) -> Vec<S> {
         self.entries.drain(..).map(|e| e.session).collect()
     }
+
+    /// Empties the cache, most recently used state first (to spill them all).
+    pub fn drain_recent_first(&mut self) -> Vec<Evicted<S>> {
+        self.entries.sort_by_key(|e| std::cmp::Reverse(e.last_used));
+        self.entries.drain(..).map(|e| Evicted::from_entry(e, true)).collect()
+    }
+}
+
+/// A version of `prompt` that one of `histories` longer than `min_tokens` covers once
+/// the prompt's respelled runs are replaced by that history's tokens (see
+/// [`crate::realign`]); the longest such history wins, then the most recently used.
+/// `images` must keep their place around it, and the result must be shorter than
+/// `max_len` tokens.
+pub fn realign_on<'a>(
+    histories: impl Iterator<Item = (&'a [u32], &'a [ImageKey], u64)>,
+    prompt: &[u32],
+    images: &[ImageKey],
+    min_tokens: usize,
+    max_len: usize,
+    is_control: impl Fn(u32) -> bool,
+    decode: impl Fn(&[u32]) -> Option<String>,
+) -> Option<Realigned> {
+    let mut candidates: Vec<(&[u32], &[ImageKey], u64)> =
+        histories.filter(|(tokens, _, _)| tokens.len() > min_tokens).collect();
+    candidates.sort_by_key(|(tokens, _, last_used)| std::cmp::Reverse((tokens.len(), *last_used)));
+    candidates.into_iter().find_map(|(tokens, entry_images, _)| {
+        let r = realign(tokens, prompt, &is_control, &decode)?;
+        if r.prompt.len() >= max_len {
+            return None;
+        }
+        let moved = images
+            .iter()
+            .map(|im| {
+                let token_offset = r.map_span(im.token_offset, im.token_span)?;
+                Some(ImageKey { token_offset, ..im.clone() })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        prefix_images_match(entry_images, &moved, tokens.len()).then_some(r)
+    })
 }
 
 /// Checks that `cached_images` matches every image in `prompt_images` falling
 /// within `0..prefix_len` and that no prompt image straddles `prefix_len`.
-fn prefix_images_match(cached_images: &[ImageKey], prompt_images: &[ImageKey], prefix_len: usize) -> bool {
+pub(crate) fn prefix_images_match(cached_images: &[ImageKey], prompt_images: &[ImageKey], prefix_len: usize) -> bool {
     let mut matched = 0usize;
     for img in prompt_images {
         let end = img.token_offset.saturating_add(img.token_span);
@@ -303,6 +366,10 @@ mod tests {
     use super::*;
     use EntryKind::{Generation, Snapshot};
 
+    fn sessions<S>(evicted: Vec<Evicted<S>>) -> Vec<S> {
+        evicted.into_iter().map(|e| e.session).collect()
+    }
+
     #[test]
     fn longest_prefix_wins_and_lru_evicts() {
         let mut c: PrefixCache<&str> = PrefixCache::new(2);
@@ -314,11 +381,11 @@ mod tests {
         let hit = c.lookup(&[1, 2, 9], &[]).unwrap();
         assert_eq!(*c.session(hit), "a");
         // Looking is not using: "a" stays the least recently used entry ...
-        assert_eq!(c.insert(vec![7], vec![], "c", Snapshot), vec!["a"]);
+        assert_eq!(sessions(c.insert(vec![7], vec![], "c", Snapshot)), vec!["a"]);
         // ... until a hit is touched.
         let hit = c.lookup(&[1, 2, 3, 4], &[]).unwrap();
         c.touch(hit);
-        assert_eq!(c.insert(vec![8], vec![], "d", Snapshot), vec!["c"]);
+        assert_eq!(sessions(c.insert(vec![8], vec![], "d", Snapshot)), vec!["c"]);
         assert!(c.lookup(&[5, 6], &[]).is_none());
     }
 
@@ -366,21 +433,42 @@ mod tests {
         let mut c: PrefixCache<&str> = PrefixCache::new(2);
         c.insert(vec![1, 2, 3], vec![], "old", Snapshot);
         assert!(c.covers(&[1, 2, 3], &[]) && !c.covers(&[1, 2], &[]));
-        assert_eq!(c.insert(vec![1, 2, 3], vec![], "new", Snapshot), vec!["old"]);
+        let replaced = c.insert(vec![1, 2, 3], vec![], "new", Snapshot);
+        // The replaced state is not worth keeping elsewhere: the cache has its history.
+        assert_eq!((replaced.len(), replaced[0].session, replaced[0].keep), (1, "old", false));
         c.insert(vec![4], vec![], "x", Snapshot);
         // Full: making room evicts the least recently used entry, so the next
         // insert evicts nothing.
-        assert_eq!(c.make_room(), vec!["new"]);
+        let evicted = c.make_room();
+        assert_eq!((evicted[0].tokens.as_slice(), evicted[0].keep), (&[1, 2, 3][..], true));
+        assert_eq!(sessions(evicted), vec!["new"]);
         assert!(c.insert(vec![5], vec![], "y", Snapshot).is_empty());
-        assert_eq!(c.evict_lru(), Some("x"));
-        assert_eq!(c.evict_lru(), Some("y"));
-        assert_eq!(c.evict_lru(), None);
+        let x = c.evict_lru().unwrap();
+        assert_eq!((x.session, x.tokens, x.kind, x.keep), ("x", vec![4], Snapshot, true));
+        assert_eq!(c.evict_lru().map(|e| e.session), Some("y"));
+        assert!(c.evict_lru().is_none());
+    }
+
+    #[test]
+    fn drain_recent_first_orders_by_last_use() {
+        let mut c: PrefixCache<&str> = PrefixCache::new(4);
+        c.insert(vec![1], vec![], "a", Snapshot);
+        c.insert(vec![2], vec![], "b", Generation);
+        c.insert(vec![3], vec![], "c", Snapshot);
+        let hit = c.lookup(&[1, 9], &[]).unwrap();
+        c.touch(hit);
+        let drained = c.drain_recent_first();
+        assert!(drained.iter().all(|e| e.keep));
+        assert_eq!(sessions(drained), vec!["a", "c", "b"]);
+        assert!(c.is_empty());
     }
 
     #[test]
     fn disabled_cache_returns_the_session() {
         let mut c: PrefixCache<u8> = PrefixCache::new(0);
-        assert_eq!(c.insert(vec![1], vec![], 7, Snapshot), vec![7]);
+        let back = c.insert(vec![1], vec![], 7, Snapshot);
+        assert!(!back[0].keep);
+        assert_eq!(sessions(back), vec![7]);
         assert!(c.make_room().is_empty());
         assert!(c.lookup(&[1], &[]).is_none());
     }

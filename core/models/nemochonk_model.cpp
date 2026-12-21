@@ -12,9 +12,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <numeric>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 
@@ -31,6 +34,57 @@ namespace {
 constexpr size_t kDefaultStrixWsBytes = 64u * 1024u * 1024u;
 constexpr size_t kMaxIdxScoresBytes = 64u * 1024u * 1024u;
 constexpr size_t kMaxRecentTokens = 2048u;
+
+// Bump with every change to the order or content of a snapshot's payload.
+constexpr uint32_t kSnapshotLayoutVersion = 1u;
+// Host staging buffer for streaming a snapshot into device memory.
+constexpr size_t kSnapshotStageBytes = 32u << 20;
+
+// Identity of the model files on this machine: names, sizes and modification times of the
+// configs and weight shards. A snapshot written for other files (another checkpoint with the
+// same layout, a new download) then never loads.
+uint64_t model_files_identity(const std::string& dir) {
+    std::vector<std::string> names;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        std::string name = e.path().filename().string();
+        const bool shard = name.size() > 12u && name.compare(name.size() - 12u, 12u, ".safetensors") == 0;
+        if (shard || name == "config.json" || name == "quantization_config.json") names.push_back(std::move(name));
+    }
+    std::sort(names.begin(), names.end());
+    engine::Fnv1a64 f;
+    for (const std::string& name : names) {
+        f.str(name);
+        struct stat st {};
+        if (::stat((dir + "/" + name).c_str(), &st) == 0) {
+            f.val(static_cast<uint64_t>(st.st_size));
+            f.val(static_cast<int64_t>(st.st_mtim.tv_sec));
+            f.val(static_cast<int64_t>(st.st_mtim.tv_nsec));
+        }
+    }
+    return f.h;
+}
+
+// Identity of the running program: device, inode, size and modification time of its file.
+// What the cached bytes mean (the fp8 encoding of the KV rows, the order inside the recurrent
+// state) belongs to the kernels, not to the payload layout, so a snapshot only loads into the
+// build that wrote it. Without /proc no snapshot outlives the process.
+uint64_t program_identity() {
+    engine::Fnv1a64 f;
+    f.val(static_cast<uint32_t>(SPULE_API_VERSION));
+    struct stat st {};
+    if (::stat("/proc/self/exe", &st) == 0) {
+        f.val(static_cast<uint64_t>(st.st_dev));
+        f.val(static_cast<uint64_t>(st.st_ino));
+        f.val(static_cast<uint64_t>(st.st_size));
+        f.val(static_cast<int64_t>(st.st_mtim.tv_sec));
+        f.val(static_cast<int64_t>(st.st_mtim.tv_nsec));
+    } else {
+        f.val(static_cast<int64_t>(::getpid()));
+        f.val(static_cast<int64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
+    }
+    return f.h;
+}
 constexpr size_t kProfSlotCap = 4096u;
 
 bool is_stop_token(const SpuleSamplingParams& p, uint32_t tok) noexcept {
@@ -668,6 +722,12 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         err = "invalid tp rank " + std::to_string(tp_rank_) + " for world_size " +
               std::to_string(tp_size_);
         return SPULE_ERR_INVALID_ARG;
+    }
+    snapshot_store_.reset();
+    if (cfg.disk_cache_dir != nullptr && cfg.disk_cache_dir[0] != '\0') {
+        snapshot_store_ = engine::SnapshotStore::open(cfg.disk_cache_dir, err);
+        if (!snapshot_store_) return SPULE_ERR_IO;
+        model_files_id_ = model_files_identity(cfg.model_path);
     }
 
     if (!loader::load_hf_config(cfg.model_path, cfg_, err)) {
@@ -6003,6 +6063,380 @@ SpuleStatus NemoChonkEngine::reset_session(NemoChonkSession& session, std::strin
     session.rng_state = 0x9E3779B97F4A7C15ull;
     session.recent_tokens.clear();
     return SPULE_OK;
+}
+
+// ---------------------------------------------------------------------------------------
+// Session snapshots on disk. The payload holds, in this order: the caller's meta, the recent
+// tokens, last_hidden (pos > 0), the pending logits (if any), the GDP state blob (pos > 0),
+// then per attention layer the first pos cache rows (FP8: K/V rows, then indexer rows; FP16:
+// K, V, indexer) and the MTP layer's first mtp_pos rows: exactly what fork_session copies.
+
+uint64_t NemoChonkEngine::snapshot_row_bytes() const noexcept {
+    return kv_fp8_ ? static_cast<uint64_t>(kernels::kFp8KvRowBytes + kernels::kFp8IdxRowBytes)
+                   : (2ull * cfg_.head_dim + cfg_.dsa_head_dim) * sizeof(uint16_t);
+}
+
+uint64_t NemoChonkEngine::snapshot_payload_bytes(uint32_t pos,
+                                                 uint32_t mtp_pos,
+                                                 uint32_t flags,
+                                                 uint64_t meta_bytes,
+                                                 uint64_t n_recent) const noexcept {
+    uint64_t b = meta_bytes + n_recent * sizeof(uint32_t);
+    if (pos > 0u) b += static_cast<uint64_t>(cfg_.hidden_size) * sizeof(float) + gdp_blob_bytes_;
+    if ((flags & engine::kSnapFlagPendingLogits) != 0u) b += static_cast<uint64_t>(local_vocab_) * sizeof(float);
+    b += static_cast<uint64_t>(n_mqa_) * pos * snapshot_row_bytes();
+    if (mtp_.present) b += static_cast<uint64_t>(mtp_pos) * snapshot_row_bytes();
+    return b;
+}
+
+bool NemoChonkEngine::snapshot_positions_fit(uint32_t pos, uint32_t mtp_pos) const noexcept {
+    // The MTP cache trails the history (it is written at mtp_pos, sized from pos).
+    return pos <= max_context_ && mtp_pos <= pos && (mtp_.present || mtp_pos == 0u);
+}
+
+uint64_t NemoChonkEngine::snapshot_fingerprint() const noexcept {
+    static const uint64_t program_id = program_identity();
+    engine::Fnv1a64 f;
+    f.val(kSnapshotLayoutVersion);
+    f.val(program_id);
+    f.val(model_files_id_);
+    f.str(cfg_.model_type);
+    f.str(cfg_.hybrid_layer_pattern);
+    f.val(cfg_.vocab_size);
+    f.val(cfg_.hidden_size);
+    f.val(cfg_.num_hidden_layers);
+    f.val(cfg_.head_dim);
+    f.val(cfg_.num_qk_heads);
+    f.val(cfg_.num_v_heads);
+    f.val(cfg_.qk_head_dim);
+    f.val(cfg_.v_head_dim);
+    f.val(cfg_.num_householder);
+    f.val(cfg_.conv_kernel_size);
+    f.val(cfg_.dsa_head_dim);
+    f.val(cfg_.mtp_num_hidden_layers);
+    f.str(cfg_.quant.quant_method);
+    f.str(cfg_.quant.version);
+    f.val(cfg_.quant.bits);
+    f.val(cfg_.quant.head_bits);
+    f.val(cfg_.quant.mtp_bits);
+    f.str(cfg_.quant.codebook);
+    f.val(weight_bytes_);
+    f.val(static_cast<uint8_t>(kv_fp8_ ? 1u : 0u));
+    f.val(static_cast<uint8_t>(mtp_.present ? 1u : 0u));
+    f.val(static_cast<uint8_t>(vision_.loaded() ? 1u : 0u));
+    f.val(tp_size_);
+    f.val(tp_rank_);
+    f.val(local_vocab_);
+    f.val(vocab_offset_);
+    f.val(n_gdp_);
+    f.val(n_mqa_);
+    f.val(static_cast<uint64_t>(gdp_blob_bytes_));
+    f.val(snapshot_row_bytes());
+    f.val(static_cast<uint64_t>(kernels::kFp8KvRowBytes));
+    f.val(static_cast<uint64_t>(kernels::kFp8IdxRowBytes));
+    return f.h;
+}
+
+SpuleStatus NemoChonkEngine::save_snapshot(const NemoChonkSession& session,
+                                           const uint8_t* key,
+                                           uint64_t nonce,
+                                           const void* meta,
+                                           size_t meta_len,
+                                           uint64_t* file_bytes,
+                                           std::string& err) {
+    if (!snapshot_store_) {
+        err = "no disk cache directory configured";
+        return SPULE_ERR_NOT_IMPLEMENTED;
+    }
+    if (engine_poisoned_) {
+        err = "engine is poisoned after prior HIP execution error; recreate engine";
+        return SPULE_ERR_HIP;
+    }
+    if (session.poisoned) {
+        err = "cannot save a poisoned session";
+        return SPULE_ERR_INVALID_ARG;
+    }
+    if (key == nullptr || (meta == nullptr && meta_len > 0u) || meta_len > engine::kMaxSnapshotMetaBytes ||
+        session.recent_tokens.size() > engine::kMaxSnapshotRecentTokens) {
+        err = "invalid snapshot key, meta or session";
+        return SPULE_ERR_INVALID_ARG;
+    }
+    uint32_t flags = 0u;
+    if (session.has_pending_logits) flags |= engine::kSnapFlagPendingLogits;
+    if (session.has_pending_token) flags |= engine::kSnapFlagPendingToken;
+    if (session.rng_seeded) flags |= engine::kSnapFlagRngSeeded;
+    const uint64_t payload =
+        snapshot_payload_bytes(session.pos, session.mtp_pos, flags, meta_len, session.recent_tokens.size());
+    if (!snapshot_store_->reserve(payload)) {
+        err = "the snapshot write queue cannot take " + std::to_string(payload >> 20) + " MiB more";
+        return SPULE_ERR_OUT_OF_MEMORY;
+    }
+    engine::HostBuffer buf(static_cast<size_t>(payload));
+    if (payload > 0u && buf.data() == nullptr) {
+        snapshot_store_->unreserve(payload);
+        err = "out of host memory for a " + std::to_string(payload >> 20) + " MiB snapshot";
+        return SPULE_ERR_OUT_OF_MEMORY;
+    }
+    uint8_t* p = buf.data();
+    if (meta_len > 0u) {
+        std::memcpy(p, meta, meta_len);
+        p += meta_len;
+    }
+    if (!session.recent_tokens.empty()) {
+        const size_t n = session.recent_tokens.size() * sizeof(uint32_t);
+        std::memcpy(p, session.recent_tokens.data(), n);
+        p += n;
+    }
+    auto d2h = [&](const void* src, uint64_t n) {
+        if (n == 0u) return true;
+        const bool ok = hipMemcpyAsync(p, src, static_cast<size_t>(n), hipMemcpyDeviceToHost, stream_) == hipSuccess;
+        p += n;
+        return ok;
+    };
+    auto d2h_rows = [&](const MqaCacheBuf& c, uint32_t rows) {
+        if (kv_fp8_) {
+            return d2h(c.kv_fp8, static_cast<uint64_t>(rows) * kernels::kFp8KvRowBytes) &&
+                   d2h(c.idx_fp8, static_cast<uint64_t>(rows) * kernels::kFp8IdxRowBytes);
+        }
+        const uint64_t kv = static_cast<uint64_t>(rows) * cfg_.head_dim * sizeof(uint16_t);
+        return d2h(c.k_fp16, kv) && d2h(c.v_fp16, kv) &&
+               d2h(c.idx_fp16, static_cast<uint64_t>(rows) * cfg_.dsa_head_dim * sizeof(uint16_t));
+    };
+    // Queued work on either stream must have written the state before it is copied.
+    bool ok = hipStreamSynchronize(stream_) == hipSuccess &&
+              (aux_stream_ == nullptr || hipStreamSynchronize(aux_stream_) == hipSuccess);
+    if (session.pos > 0u) {
+        ok = ok && d2h(session.d_last_hidden, static_cast<uint64_t>(cfg_.hidden_size) * sizeof(float));
+    }
+    if (session.has_pending_logits) {
+        ok = ok && d2h(session.d_last_logits, static_cast<uint64_t>(local_vocab_) * sizeof(float));
+    }
+    if (session.pos > 0u) ok = ok && d2h(session.d_gdp_blob, gdp_blob_bytes_);
+    for (uint32_t m = 0; m < n_mqa_ && ok; ++m) ok = d2h_rows(session.mqa_cache[m], session.pos);
+    if (mtp_.present) ok = ok && d2h_rows(session.mtp_cache, session.mtp_pos);
+    ok = ok && hipStreamSynchronize(stream_) == hipSuccess;
+    if (!ok) {
+        sync_stream();
+        snapshot_store_->unreserve(payload);
+        engine_poisoned_ = true;
+        err = "copying the session state to host memory failed";
+        return SPULE_ERR_HIP;
+    }
+    if (p != buf.data() + payload) {
+        snapshot_store_->unreserve(payload);
+        err = "snapshot payload size mismatch";
+        return SPULE_ERR_INTERNAL;
+    }
+    engine::SnapshotHeader h = engine::make_snapshot_header();
+    h.fingerprint = snapshot_fingerprint();
+    h.save_nonce = nonce;
+    std::memcpy(h.key, key, engine::kSnapshotKeyBytes);
+    h.rank = tp_rank_;
+    h.world_size = tp_size_;
+    h.pos = session.pos;
+    h.mtp_pos = session.mtp_pos;
+    h.flags = flags;
+    h.pending_token = session.pending_token;
+    h.rng_state = session.rng_state;
+    h.meta_bytes = static_cast<uint32_t>(meta_len);
+    h.n_recent = static_cast<uint32_t>(session.recent_tokens.size());
+    h.payload_bytes = payload;
+    if (!snapshot_store_->submit(h, std::move(buf))) {
+        err = "out of host memory for the snapshot write queue";
+        return SPULE_ERR_OUT_OF_MEMORY;
+    }
+    if (file_bytes != nullptr) *file_bytes = sizeof(engine::SnapshotHeader) + payload;
+    return SPULE_OK;
+}
+
+SpuleStatus NemoChonkEngine::peek_snapshot(const uint8_t* key,
+                                           std::vector<uint8_t>* meta,
+                                           SnapshotInfo& info,
+                                           std::string& err) const {
+    if (!snapshot_store_) {
+        err = "no disk cache directory configured";
+        return SPULE_ERR_NOT_IMPLEMENTED;
+    }
+    if (key == nullptr) {
+        err = "null snapshot key";
+        return SPULE_ERR_INVALID_ARG;
+    }
+    std::unique_ptr<engine::SnapshotStore::Reader> r;
+    const SpuleStatus st =
+        snapshot_store_->open_reader(key, snapshot_fingerprint(), tp_rank_, tp_size_, r, err);
+    if (st != SPULE_OK) return st;
+    const engine::SnapshotHeader& h = r->header();
+    if (!snapshot_positions_fit(h.pos, h.mtp_pos) ||
+        h.payload_bytes != snapshot_payload_bytes(h.pos, h.mtp_pos, h.flags, h.meta_bytes, h.n_recent)) {
+        err = "snapshot " + engine::snapshot_key_hex(key) + " does not fit this engine's context or layout";
+        return SPULE_ERR_NOT_FOUND;
+    }
+    if (meta != nullptr) {
+        meta->resize(h.meta_bytes);
+        if (!r->read(meta->data(), h.meta_bytes)) {
+            err = "snapshot " + engine::snapshot_key_hex(key) + ": meta unreadable";
+            return SPULE_ERR_NOT_FOUND;
+        }
+    }
+    info.nonce = h.save_nonce;
+    info.file_bytes = r->file_bytes();
+    info.pos = h.pos;
+    info.mtp_pos = h.mtp_pos;
+    info.flags = h.flags;
+    return SPULE_OK;
+}
+
+SpuleStatus NemoChonkEngine::load_snapshot(NemoChonkSession& session,
+                                           const uint8_t* key,
+                                           const SnapshotExpect& expect,
+                                           std::string& err) {
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point t_start = Clock::now();
+    // Reset first: every failure below then leaves an empty session, and growing the KV
+    // caches copies no rows.
+    SpuleStatus st = reset_session(session, err);
+    if (st != SPULE_OK) return st;
+    if (!snapshot_store_) {
+        err = "no disk cache directory configured";
+        return SPULE_ERR_NOT_IMPLEMENTED;
+    }
+    if (key == nullptr || (expect.check_meta && expect.meta == nullptr && expect.meta_len > 0u)) {
+        err = "invalid snapshot key or meta";
+        return SPULE_ERR_INVALID_ARG;
+    }
+    std::unique_ptr<engine::SnapshotStore::Reader> r;
+    st = snapshot_store_->open_reader(key, snapshot_fingerprint(), tp_rank_, tp_size_, r, err);
+    if (st != SPULE_OK) return st;
+    const engine::SnapshotHeader h = r->header();
+    const std::string name = engine::snapshot_key_hex(key);
+    auto miss = [&](const std::string& why) {
+        err = "snapshot " + name + ": " + why;
+        std::string reset_err;
+        if (reset_session(session, reset_err) != SPULE_OK) {
+            err += "; " + reset_err;
+            return SPULE_ERR_HIP;
+        }
+        return SPULE_ERR_NOT_FOUND;
+    };
+    if (!snapshot_positions_fit(h.pos, h.mtp_pos) ||
+        h.payload_bytes != snapshot_payload_bytes(h.pos, h.mtp_pos, h.flags, h.meta_bytes, h.n_recent)) {
+        return miss("does not fit this engine's context or layout");
+    }
+    if (expect.check_peer &&
+        (h.save_nonce != expect.peer.nonce || h.pos != expect.peer.pos || h.mtp_pos != expect.peer.mtp_pos ||
+         h.flags != expect.peer.flags)) {
+        return miss("belongs to another save than rank 0's file");
+    }
+    {
+        std::vector<uint8_t> stored(h.meta_bytes);
+        if (!r->read(stored.data(), stored.size())) return miss("meta unreadable");
+        if (expect.check_meta &&
+            (stored.size() != expect.meta_len ||
+             (expect.meta_len > 0u && std::memcmp(stored.data(), expect.meta, expect.meta_len) != 0))) {
+            return miss("meta differs from the caller's");
+        }
+    }
+    st = reserve_kv(session, kv_initial_rows(std::max(h.pos, h.mtp_pos)), err);
+    if (st != SPULE_OK) return st;  // the session is still empty
+    session.recent_tokens.resize(h.n_recent);
+    if (!r->read(session.recent_tokens.data(), static_cast<size_t>(h.n_recent) * sizeof(uint32_t))) {
+        return miss("recent tokens unreadable");
+    }
+
+    const Clock::time_point t_ready = Clock::now();
+    engine::HostBuffer stage(static_cast<size_t>(std::min<uint64_t>(h.payload_bytes, kSnapshotStageBytes)));
+    if (h.payload_bytes > 0u && stage.data() == nullptr) {
+        std::string reset_err;
+        (void)reset_session(session, reset_err);
+        err = "out of host memory for loading a snapshot";
+        return SPULE_ERR_OUT_OF_MEMORY;
+    }
+    // 0: copied, 1: the file ended or failed to read, 2: a HIP copy failed.
+    auto h2d = [&](void* dst, uint64_t n) {
+        auto* d = static_cast<uint8_t*>(dst);
+        while (n > 0u) {
+            const size_t c = static_cast<size_t>(std::min<uint64_t>(n, stage.size()));
+            if (!r->read(stage.data(), c)) return 1;
+            if (hipMemcpyAsync(d, stage.data(), c, hipMemcpyHostToDevice, stream_) != hipSuccess ||
+                hipStreamSynchronize(stream_) != hipSuccess) {
+                return 2;
+            }
+            d += c;
+            n -= c;
+        }
+        return 0;
+    };
+    auto h2d_rows = [&](MqaCacheBuf& c, uint32_t rows) {
+        int rc = 0;
+        if (kv_fp8_) {
+            rc = h2d(c.kv_fp8, static_cast<uint64_t>(rows) * kernels::kFp8KvRowBytes);
+            if (rc == 0) rc = h2d(c.idx_fp8, static_cast<uint64_t>(rows) * kernels::kFp8IdxRowBytes);
+            return rc;
+        }
+        const uint64_t kv = static_cast<uint64_t>(rows) * cfg_.head_dim * sizeof(uint16_t);
+        rc = h2d(c.k_fp16, kv);
+        if (rc == 0) rc = h2d(c.v_fp16, kv);
+        if (rc == 0) rc = h2d(c.idx_fp16, static_cast<uint64_t>(rows) * cfg_.dsa_head_dim * sizeof(uint16_t));
+        return rc;
+    };
+    int rc = 0;
+    if (h.pos > 0u) rc = h2d(session.d_last_hidden, static_cast<uint64_t>(cfg_.hidden_size) * sizeof(float));
+    if (rc == 0 && (h.flags & engine::kSnapFlagPendingLogits) != 0u) {
+        rc = h2d(session.d_last_logits, static_cast<uint64_t>(local_vocab_) * sizeof(float));
+    }
+    if (rc == 0 && h.pos > 0u) rc = h2d(session.d_gdp_blob, gdp_blob_bytes_);
+    for (uint32_t m = 0; m < n_mqa_ && rc == 0; ++m) rc = h2d_rows(session.mqa_cache[m], h.pos);
+    if (rc == 0 && mtp_.present) rc = h2d_rows(session.mtp_cache, h.mtp_pos);
+    if (rc == 2) {
+        sync_stream();
+        engine_poisoned_ = true;
+        session.poisoned = true;
+        err = "copying a snapshot to device memory failed";
+        return SPULE_ERR_HIP;
+    }
+    if (rc == 1) return miss("payload unreadable");
+    if (!r->finish()) return miss("checksum mismatch");
+    const Clock::time_point t_copied = Clock::now();
+    if (!warmup_graphs_if_needed(err)) {
+        sync_stream();
+        engine_poisoned_ = true;
+        return SPULE_ERR_HIP;
+    }
+    if (telemetry_level_ > 0) {
+        auto ms = [](Clock::time_point a, Clock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        std::fprintf(stderr,
+                     "[telemetry] rank %u snapshot load %u tokens, %.1f MiB: open+kv %.1f ms, "
+                     "read+copy %.1f ms, graphs %.1f ms\n",
+                     tp_rank_, h.pos, static_cast<double>(h.payload_bytes) / (1024.0 * 1024.0),
+                     ms(t_start, t_ready), ms(t_ready, t_copied), ms(t_copied, Clock::now()));
+    }
+    session.pos = h.pos;
+    session.mtp_pos = h.mtp_pos;
+    session.has_pending_logits = (h.flags & engine::kSnapFlagPendingLogits) != 0u;
+    session.has_pending_token = (h.flags & engine::kSnapFlagPendingToken) != 0u;
+    session.rng_seeded = (h.flags & engine::kSnapFlagRngSeeded) != 0u;
+    session.pending_token = h.pending_token;
+    session.rng_state = h.rng_state;
+    session.poisoned = false;
+    return SPULE_OK;
+}
+
+SpuleStatus NemoChonkEngine::prune_snapshots(const uint8_t* keep, size_t n_keep, std::string& err) {
+    if (!snapshot_store_) {
+        err = "no disk cache directory configured";
+        return SPULE_ERR_NOT_IMPLEMENTED;
+    }
+    if (keep == nullptr && n_keep > 0u) {
+        err = "null keep list";
+        return SPULE_ERR_INVALID_ARG;
+    }
+    return snapshot_store_->prune(keep, n_keep, err);
+}
+
+void NemoChonkEngine::drain_snapshots() noexcept {
+    if (snapshot_store_) snapshot_store_->drain();
 }
 
 SpuleStatus NemoChonkEngine::prefill(

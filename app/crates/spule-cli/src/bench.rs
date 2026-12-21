@@ -204,6 +204,7 @@ pub fn run(args: BenchArgs) -> Result<(), String> {
     let name = args.engine.model_name(&files.name);
     let engine = start_engine(
         &args.engine,
+        None,
         name.clone(),
         Arc::clone(&files.tokenizer),
         engine::EngineConfig::default(),

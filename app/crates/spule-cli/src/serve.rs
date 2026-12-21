@@ -185,6 +185,15 @@ pub struct ServeArgs {
     /// Requests that may wait while one is generating
     #[arg(long, default_value_t = 16)]
     pub queue: usize,
+    /// Directory for saved session states on disk, the second tier of the prefix cache
+    /// (states that leave memory, and all of them at shutdown; the next start loads them).
+    /// Use one directory per model: other snapshot files there are deleted. With
+    /// --world-size 2 the worker needs its own --disk-cache-dir too
+    #[arg(long)]
+    pub disk_cache_dir: Option<PathBuf>,
+    /// Size budget of --disk-cache-dir, in GiB (least recently used states go first)
+    #[arg(long, default_value_t = 32.0)]
+    pub disk_cache_max_gb: f64,
     /// reasoning_effort for requests that do not set one ("null" leaves it out)
     #[arg(long)]
     pub reasoning_effort: Option<String>,
@@ -207,11 +216,13 @@ pub struct ServeArgs {
 /// Starts the engine thread; the model loads in the background.
 pub fn start_engine(
     args: &EngineArgs,
+    disk_cache_dir: Option<&Path>,
     name: String,
     tokenizer: Arc<spule_server::tokenizer::TextTokenizer>,
     config: engine::EngineConfig,
 ) -> EngineHandle {
-    let cfg = args.engine_config();
+    let mut cfg = args.engine_config();
+    cfg.disk_cache_dir = disk_cache_dir.map(|d| d.to_string_lossy().into_owned());
     EngineHandle::start(
         move || {
             let t0 = Instant::now();
@@ -251,8 +262,24 @@ fn is_loopback(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// The disk budget in bytes (0 without a directory).
+pub(crate) fn disk_cache_bytes(args: &ServeArgs) -> Result<u64, String> {
+    let Some(dir) = &args.disk_cache_dir else {
+        return Ok(0);
+    };
+    if dir.as_os_str().is_empty() || dir.to_str().is_none() {
+        return Err("--disk-cache-dir must be a non-empty UTF-8 path".into());
+    }
+    let gb = args.disk_cache_max_gb;
+    if !gb.is_finite() || gb <= 0.0 || gb > 1.0e6 {
+        return Err(format!("--disk-cache-max-gb must be a positive size in GiB (got {gb})"));
+    }
+    Ok((gb * f64::from(1u32 << 30)) as u64)
+}
+
 pub fn run(args: ServeArgs) -> Result<(), String> {
     args.engine.validate()?;
+    let disk_cache_bytes = disk_cache_bytes(&args)?;
     let files_dir = args.engine.files_dir();
     let model_dir = {
         let p = Path::new(&args.engine.model);
@@ -314,6 +341,7 @@ pub fn run(args: ServeArgs) -> Result<(), String> {
 
     let engine = start_engine(
         &args.engine,
+        args.disk_cache_dir.as_deref(),
         name.clone(),
         Arc::clone(&files.tokenizer),
         engine::EngineConfig {
@@ -323,6 +351,8 @@ pub fn run(args: ServeArgs) -> Result<(), String> {
             snapshot_min_tokens: args.prefix_min_tokens,
             queue_capacity: args.queue.max(1),
             log_requests: !args.quiet,
+            disk_cache_bytes,
+            ..engine::EngineConfig::default()
         },
     );
     let prompts = if args.engine.no_vision {

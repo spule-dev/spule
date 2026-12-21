@@ -11,11 +11,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <sstream>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 #include "loader/exl3_loader.hpp"
@@ -37,7 +41,7 @@ void print_usage(const char* prog) {
         "          [--max-tokens <N>] [--max-context <N>] [--mtp <drafts>] [--prefix-cache-len <N>]\n"
         "          [--eos-token <id>] [--kv-fp16] [--verify-mtp] [--test-fork] [--test-reseed]\n"
         "          [--test-stop] [--temperature <T>] [--min-p <P>] [--top-k <K>] [--top-p <P>]\n"
-        "          [--seed <S>]\n"
+        "          [--seed <S>] [--disk-cache-dir <dir>] [--test-snapshot]\n"
         "          [--enable-vision] [--image-ppm <path>]\n"
         "          [--world-size <1|2>] [--rank <0|1>] [--rdma-peer <host:port|:port>]\n"
         "          [--rdma-rails <N>] [--worker] [--repeat <N>]\n",
@@ -365,6 +369,8 @@ struct RunModelOptions {
     bool test_fork = false;
     bool test_reseed = false;
     bool test_stop = false;  // --verify-mtp: the MTP run stops at its most frequent token
+    bool test_snapshot = false;  // needs disk_cache_dir (on the worker too)
+    std::string disk_cache_dir;
     bool enable_vision = false;
     bool worker = false;
     // Sampling of the measured decode (--temperature etc.); greedy by default.
@@ -570,6 +576,237 @@ int run_reseed_check(SpuleEngine* engine, const SpuleSession* base, uint32_t n_t
     return pass ? 0 : 1;
 }
 
+// Snapshot key of the bench: a hash of a tag and the prompt.
+void bench_snapshot_key(uint8_t* key, uint32_t tag, const std::vector<uint32_t>& tokens) {
+    uint64_t h = 0xCBF29CE484222325ull ^ tag;
+    for (uint32_t t : tokens) {
+        h ^= t;
+        h *= 0x100000001B3ull;
+    }
+    for (size_t i = 0; i < SPULE_SNAPSHOT_KEY_BYTES; ++i) {
+        h += 0x9E3779B97F4A7C15ull;
+        uint64_t z = h;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        key[i] = static_cast<uint8_t>(z ^ (z >> 31));
+    }
+}
+
+std::string bench_snapshot_path(const std::string& dir, const uint8_t* key) {
+    static const char* kHex = "0123456789abcdef";
+    std::string p = dir + "/";
+    for (size_t i = 0; i < SPULE_SNAPSHOT_KEY_BYTES; ++i) {
+        p.push_back(kHex[key[i] >> 4]);
+        p.push_back(kHex[key[i] & 15u]);
+    }
+    return p + ".spule";
+}
+
+// --test-snapshot: spule_session_save / spule_session_load_into through the disk cache.
+// A loaded session must decode like the saved one (from the prompt end: first_tokens, which
+// the caller compares with the parent's tokens; and from the middle of a decode, against a
+// fork), and a load of a foreign, missing, damaged or (TP=2) mismatched snapshot must fail
+// with SPULE_ERR_NOT_FOUND and leave an empty session on every rank: a prompt prefill then
+// decodes exactly like the parent did.
+int run_snapshot_check(SpuleEngine* engine,
+                       const SpuleSession* base,
+                       const std::vector<uint32_t>& prompt,
+                       const SpuleSamplingParams& sparams,
+                       uint32_t n_tokens,
+                       const std::string& dir,
+                       uint32_t world_size,
+                       std::vector<uint32_t>& first_tokens) {
+    using Clock = std::chrono::steady_clock;
+    std::vector<SpuleSession*> live;
+    auto cleanup = [&]() {
+        for (SpuleSession* s : live) spule_session_destroy(s);
+        live.clear();
+    };
+    auto fail = [&](const char* what, SpuleStatus st) {
+        std::fprintf(stderr, "snapshot-check: FAIL %s (%s)\n", what, spule_status_str(st));
+        cleanup();
+        return 1;
+    };
+    auto make = [&]() -> SpuleSession* {
+        SpuleSession* s = nullptr;
+        if (spule_session_create(engine, &s) != SPULE_OK) return nullptr;
+        live.push_back(s);
+        return s;
+    };
+    auto decode_n = [&](SpuleSession* s, uint32_t n, std::vector<uint32_t>& out) -> bool {
+        out.clear();
+        while (out.size() < n) {
+            uint32_t buf[8] = {};
+            uint32_t got = 0;
+            const uint32_t want = std::min<uint32_t>(8u, n - static_cast<uint32_t>(out.size()));
+            const SpuleStatus st = spule_decode_step(s, &sparams, buf, want, &got, nullptr, nullptr);
+            if (st != SPULE_OK || got == 0) return false;
+            out.insert(out.end(), buf, buf + got);
+        }
+        out.resize(n);
+        return true;
+    };
+    // After a failed load the session must act as a fresh one.
+    auto empty_check = [&](SpuleSession* s, const char* what) -> bool {
+        std::vector<uint32_t> t;
+        if (spule_prefill(s, prompt.data(), prompt.size(), nullptr, nullptr) != SPULE_OK ||
+            !decode_n(s, n_tokens, t)) {
+            std::fprintf(stderr, "snapshot-check: prefill or decode after %s failed\n", what);
+            return false;
+        }
+        if (t != first_tokens) {
+            std::fprintf(stderr, "snapshot-check: session not empty after %s\n", what);
+            return false;
+        }
+        return true;
+    };
+    auto ms = [](Clock::time_point a) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - a).count();
+    };
+
+    uint8_t k1[SPULE_SNAPSHOT_KEY_BYTES], k2[SPULE_SNAPSHOT_KEY_BYTES], k3[SPULE_SNAPSHOT_KEY_BYTES];
+    bench_snapshot_key(k1, 1u, prompt);
+    bench_snapshot_key(k2, 2u, prompt);
+    bench_snapshot_key(k3, 3u, prompt);
+    static const char kMeta1[] = "bench snapshot at the prompt end";
+    static const char kMeta2[] = "bench snapshot inside a decode";
+
+    // 1. Prompt end into a fresh session; the load waits for the background write.
+    uint64_t file1 = 0;
+    auto t0 = Clock::now();
+    SpuleStatus st = spule_session_save(base, k1, kMeta1, sizeof(kMeta1), &file1);
+    const double save_ms = ms(t0);
+    if (st != SPULE_OK) return fail("save at the prompt end", st);
+    SpuleSession* a = make();
+    if (a == nullptr) return fail("session create", SPULE_ERR_INTERNAL);
+    t0 = Clock::now();
+    st = spule_session_load_into(a, k1, kMeta1, sizeof(kMeta1));
+    const double load_ms = ms(t0);
+    if (st != SPULE_OK) return fail("load at the prompt end", st);
+    char mbuf[64] = {};
+    size_t mlen = 0;
+    uint64_t mfile = 0;
+    st = spule_snapshot_meta(engine, k1, mbuf, sizeof(mbuf), &mlen, &mfile);
+    if (st != SPULE_OK || mlen != sizeof(kMeta1) || std::memcmp(mbuf, kMeta1, mlen) != 0 || mfile != file1) {
+        return fail("snapshot meta", st);
+    }
+    st = spule_snapshot_meta(engine, k1, mbuf, 4u, &mlen, &mfile);
+    if (st != SPULE_ERR_INVALID_ARG || mlen != sizeof(kMeta1)) return fail("snapshot meta too small", st);
+    if (!decode_n(a, n_tokens, first_tokens)) return fail("decode after load", SPULE_ERR_INTERNAL);
+
+    // 2. Inside a decode: pending token, MTP rows and random stream; against a fork.
+    st = spule_session_save(a, k2, kMeta2, sizeof(kMeta2), nullptr);
+    if (st != SPULE_OK) return fail("save inside a decode", st);
+    SpuleSession* b = make();
+    SpuleSession* f = nullptr;
+    if (b == nullptr || spule_session_fork(engine, a, &f) != SPULE_OK) return fail("create or fork", SPULE_ERR_INTERNAL);
+    live.push_back(f);
+    st = spule_session_load_into(b, k2, kMeta2, sizeof(kMeta2));
+    if (st != SPULE_OK) return fail("load inside a decode", st);
+    std::vector<uint32_t> tb, tf;
+    if (!decode_n(b, n_tokens, tb) || !decode_n(f, n_tokens, tf)) return fail("decode inside", SPULE_ERR_INTERNAL);
+    if (tb != tf) {
+        std::fprintf(stderr, "snapshot-check: FAIL mid-decode load and fork decode differently\n");
+        cleanup();
+        return 1;
+    }
+
+    // 3. Clean misses, each from a loaded session.
+    uint32_t misses = 0;
+    st = spule_session_load_into(b, k2, kMeta1, sizeof(kMeta1));
+    if (st != SPULE_ERR_NOT_FOUND) return fail("load with foreign meta", st);
+    if (!empty_check(b, "a foreign meta")) return fail("foreign meta", st);
+    ++misses;
+    if ((st = spule_session_load_into(b, k2, kMeta2, sizeof(kMeta2))) != SPULE_OK) return fail("reload", st);
+    st = spule_session_load_into(b, k3, kMeta1, sizeof(kMeta1));
+    if (st != SPULE_ERR_NOT_FOUND) return fail("load of a missing key", st);
+    if (!empty_check(b, "a missing key")) return fail("missing key", st);
+    ++misses;
+    if ((st = spule_session_load_into(b, k2, kMeta2, sizeof(kMeta2))) != SPULE_OK) return fail("reload", st);
+    {
+        // One flipped bit in the last cache row of rank 0's file.
+        const std::string p2 = bench_snapshot_path(dir, k2);
+        const int fd = ::open(p2.c_str(), O_RDWR);
+        struct stat sb {};
+        uint8_t byte = 0;
+        const bool ok = fd >= 0 && ::fstat(fd, &sb) == 0 && sb.st_size > 0 &&
+                        ::pread(fd, &byte, 1u, sb.st_size - 1) == 1 &&
+                        (byte ^= 0x01u, ::pwrite(fd, &byte, 1u, sb.st_size - 1) == 1);
+        if (fd >= 0) ::close(fd);
+        if (!ok) return fail("corrupting a snapshot file", SPULE_ERR_IO);
+    }
+    st = spule_session_load_into(b, k2, kMeta2, sizeof(kMeta2));
+    if (st != SPULE_ERR_NOT_FOUND) return fail("load of a damaged file", st);
+    if (!empty_check(b, "a damaged file")) return fail("damaged file", st);
+    ++misses;
+    {
+        // Rank 0's file from an earlier save than the other ranks' files: TP=2 must refuse it,
+        // TP=1 loads the (complete) older file.
+        const std::string p1 = bench_snapshot_path(dir, k1);
+        std::ifstream in(p1, std::ios::binary);
+        std::vector<char> old((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        if (old.size() != file1) return fail("reading rank 0's file", SPULE_ERR_IO);
+        if ((st = spule_session_save(base, k1, kMeta1, sizeof(kMeta1), nullptr)) != SPULE_OK) {
+            return fail("second save", st);
+        }
+        // The meta read waits for the write. A session that decodes from the new save ...
+        if ((st = spule_snapshot_meta(engine, k1, mbuf, sizeof(mbuf), &mlen, nullptr)) != SPULE_OK) {
+            return fail("meta after the second save", st);
+        }
+        if ((st = spule_session_load_into(b, k2, kMeta2, sizeof(kMeta2))) != SPULE_ERR_NOT_FOUND) {
+            return fail("load of the damaged file again", st);
+        }
+        if ((st = spule_session_load_into(b, k1, kMeta1, sizeof(kMeta1))) != SPULE_OK) return fail("reload k1", st);
+        std::vector<uint32_t> t;
+        if (!decode_n(b, 1u, t)) return fail("decode before the mismatch", SPULE_ERR_INTERNAL);
+        // ... then loads rank 0's older file next to the other ranks' newer ones.
+        const std::string tmp = p1 + ".bench";
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out.write(old.data(), static_cast<std::streamsize>(old.size()));
+        out.close();
+        if (!out || std::rename(tmp.c_str(), p1.c_str()) != 0) return fail("restoring rank 0's file", SPULE_ERR_IO);
+        st = spule_session_load_into(b, k1, kMeta1, sizeof(kMeta1));
+        if (world_size > 1u) {
+            if (st != SPULE_ERR_NOT_FOUND) return fail("load of mismatched rank files", st);
+            if (!empty_check(b, "mismatched rank files")) return fail("mismatched rank files", st);
+            ++misses;
+            // A new save makes the ranks' files agree again (the prune below keeps its
+            // pending write, and the load after it waits for that write).
+            if ((st = spule_session_save(base, k1, kMeta1, sizeof(kMeta1), nullptr)) != SPULE_OK) {
+                return fail("third save", st);
+            }
+        } else {
+            if (st != SPULE_OK) return fail("load of the restored file", st);
+            if (!decode_n(b, n_tokens, t) || t != first_tokens) return fail("decode of the restored file", st);
+        }
+    }
+
+    // 4. Prune keeps k1 only; an empty session round-trips.
+    if ((st = spule_snapshot_prune(engine, k1, 1u)) != SPULE_OK) return fail("prune", st);
+    struct stat sb {};
+    if (::stat(bench_snapshot_path(dir, k2).c_str(), &sb) == 0) return fail("pruned file still there", SPULE_OK);
+    if ((st = spule_session_load_into(b, k1, kMeta1, sizeof(kMeta1))) != SPULE_OK) return fail("load after prune", st);
+    {
+        std::vector<uint32_t> t;
+        if (!decode_n(b, n_tokens, t) || t != first_tokens) return fail("decode after prune", SPULE_ERR_INTERNAL);
+    }
+    SpuleSession* e = make();
+    uint64_t file3 = 0;
+    if (e == nullptr || (st = spule_session_save(e, k3, nullptr, 0u, &file3)) != SPULE_OK) return fail("save empty", st);
+    if ((st = spule_session_load_into(b, k3, nullptr, 0u)) != SPULE_OK) return fail("load empty", st);
+    if (!empty_check(b, "loading an empty snapshot")) return fail("empty snapshot", st);
+    if ((st = spule_snapshot_prune(engine, nullptr, 0u)) != SPULE_OK) return fail("prune all", st);
+    if (::stat(bench_snapshot_path(dir, k1).c_str(), &sb) == 0) return fail("file left after prune all", SPULE_OK);
+    cleanup();
+    std::printf(
+        "snapshot-check: loads at the prompt end and inside a decode match, %u clean misses, prune ok; "
+        "save_ms=%.2f load_ms=%.2f file=%.2f MiB empty_file=%llu B\n",
+        misses, save_ms, load_ms, static_cast<double>(file1) / kBytesPerMiB,
+        static_cast<unsigned long long>(file3));
+    return 0;
+}
+
 int run_decode_once(
     SpuleEngine* engine,
     const std::vector<uint32_t>& prompt,
@@ -579,6 +816,8 @@ int run_decode_once(
     int64_t eos_token,
     bool test_fork,
     bool test_reseed,
+    const std::string* snapshot_dir,  // --test-snapshot: the rank-0 cache directory
+    uint32_t world_size,
     int64_t stop_token,
     const SpuleSamplingParams& base_sparams,
     std::vector<uint32_t>& out_tokens,
@@ -640,6 +879,14 @@ int run_decode_once(
     }
 
     if (test_reseed && run_reseed_check(engine, sess, std::min<uint32_t>(24u, max_tokens)) != 0) {
+        spule_session_destroy(sess);
+        return 1;
+    }
+
+    std::vector<uint32_t> snapshot_tokens;
+    if (snapshot_dir != nullptr &&
+        run_snapshot_check(engine, sess, prompt, sparams, std::min<uint32_t>(8u, max_tokens), *snapshot_dir,
+                           world_size, snapshot_tokens) != 0) {
         spule_session_destroy(sess);
         return 1;
     }
@@ -733,6 +980,16 @@ int run_decode_once(
         }
         std::printf("fork-check: %s (%zu/%zu tokens matched)\n",
                     ok ? "PASS" : "FAIL", ok ? cmp : 0u, cmp);
+        if (!ok) return 1;
+    }
+    if (snapshot_dir != nullptr) {
+        // The parent may stop at EOS early; compare what both produced.
+        const size_t cmp = std::min(snapshot_tokens.size(), out_tokens.size());
+        size_t matched = 0;
+        while (matched < cmp && snapshot_tokens[matched] == out_tokens[matched]) ++matched;
+        const bool ok = cmp > 0 && matched == cmp;
+        std::printf("snapshot-check: %s (%zu/%zu tokens of the loaded session match the parent)\n",
+                    ok ? "PASS" : "FAIL", matched, cmp);
         if (!ok) return 1;
     }
     return 0;
@@ -846,6 +1103,10 @@ int run_model(const RunModelOptions& opt) {
         images.push_back(im);
     }
 
+    if (opt.test_snapshot && (opt.disk_cache_dir.empty() || !images.empty() || opt.prefix_cache_len > 0)) {
+        std::fprintf(stderr, "--test-snapshot needs --disk-cache-dir and a text prompt without --prefix-cache-len\n");
+        return 2;
+    }
     if (opt.verify_mtp && opt.mtp_drafts > 0 && opt.temperature > 0.0f) {
         std::fprintf(stderr, "--verify-mtp compares greedy outputs; drop --temperature\n");
         return 2;
@@ -865,6 +1126,7 @@ int run_model(const RunModelOptions& opt) {
             cfg.enable_mtp = drafts > 0 ? 1u : 0u;
             cfg.enable_vision = enable_vision ? 1u : 0u;
             cfg.mtp_drafts = drafts;
+            cfg.disk_cache_dir = opt.disk_cache_dir.empty() ? nullptr : opt.disk_cache_dir.c_str();
             const SpuleStatus wst = spule_run_worker(&cfg);
             if (wst != SPULE_OK) {
                 std::fprintf(stderr, "spule_run_worker failed: %s\n", spule_status_str(wst));
@@ -910,6 +1172,7 @@ int run_model(const RunModelOptions& opt) {
         cfg.enable_mtp = drafts > 0 ? 1u : 0u;
         cfg.enable_vision = enable_vision ? 1u : 0u;
         cfg.mtp_drafts = drafts;
+        cfg.disk_cache_dir = opt.disk_cache_dir.empty() ? nullptr : opt.disk_cache_dir.c_str();
 
         const auto tl0 = Clock::now();
         SpuleEngine* engine = nullptr;
@@ -939,7 +1202,9 @@ int run_model(const RunModelOptions& opt) {
             uint32_t decode_steps = 0;
             rc = run_decode_once(
                 engine, prompt, images, opt.max_tokens, opt.prefix_cache_len, opt.eos_token,
-                test_fork && rep == 0, test_reseed && rep == 0, stop_token, sparams, out_toks,
+                test_fork && rep == 0, test_reseed && rep == 0,
+                opt.test_snapshot && rep == 0 ? &opt.disk_cache_dir : nullptr, opt.world_size, stop_token,
+                sparams, out_toks,
                 stats, wall_dec_ms, decode_steps);
             if (rc != 0) break;
             // Later repeats run on sessions made from recycled buffers: same tokens.
@@ -1107,6 +1372,10 @@ int main(int argc, char** argv) {
             run_opt.test_reseed = true;
         } else if (std::strcmp(argv[i], "--test-stop") == 0) {
             run_opt.test_stop = true;
+        } else if (std::strcmp(argv[i], "--test-snapshot") == 0) {
+            run_opt.test_snapshot = true;
+        } else if (std::strcmp(argv[i], "--disk-cache-dir") == 0 && i + 1 < argc) {
+            run_opt.disk_cache_dir = argv[++i];
         } else if (std::strcmp(argv[i], "--enable-vision") == 0) {
             run_opt.enable_vision = true;
         } else if (std::strcmp(argv[i], "--image-ppm") == 0 && i + 1 < argc) {

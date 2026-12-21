@@ -61,6 +61,17 @@ public:
                                  std::string& err);
     SpuleStatus recv_reply(std::string& err);
 
+    // Snapshot RPCs, split phase like the compute ops: send, do the local part, recv_reply().
+    // SaveSession: the worker captures its shard of the session under the same key and nonce.
+    SpuleStatus send_save_session(uint64_t sid, const uint8_t* key, uint64_t nonce, std::string& err);
+    // LoadSession: the worker loads its file, which must carry rank 0's nonce, positions and flags.
+    SpuleStatus send_load_session(uint64_t sid,
+                                  const uint8_t* key,
+                                  const models::NemoChonkEngine::SnapshotInfo& rank0,
+                                  std::string& err);
+    // PruneSnapshots: the worker deletes its snapshot files whose key is not in keys[0..n).
+    SpuleStatus send_prune_snapshots(const uint8_t* keys, size_t n, std::string& err);
+
 private:
     void apply_rpc_timeouts() noexcept;
 

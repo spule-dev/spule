@@ -48,14 +48,18 @@ enum class ControlOp : uint32_t {
     Close = 7u,
     PrefillMultimodal = 8u,
     ReserveSession = 9u,  // grow a session's KV caches to arg0 rows before a compute op
+    SaveSession = 10u,    // arg0 nonce, payload the snapshot key
+    LoadSession = 11u,    // payload WireLoadSession
+    PruneSnapshots = 12u, // arg0 key count, payload the keys to keep
 };
 
 // Bump with every change to the control wire format (an opcode, a header or payload
 // layout): it is part of the TP fingerprint, so ranks that speak different formats
 // refuse each other at the handshake instead of failing on the first request that differs.
-constexpr uint32_t kControlWireVersion = 2u;
+constexpr uint32_t kControlWireVersion = 3u;
 
 constexpr size_t kMaxTpImages = 64u;
+constexpr uint64_t kMaxPruneKeys = 1u << 20;
 constexpr uint64_t kMaxTpMultimodalBytes = 256ull * 1024ull * 1024ull;
 
 struct WireImageDesc {
@@ -65,6 +69,16 @@ struct WireImageDesc {
     uint32_t rgb_bytes_len = 0u;
 };
 static_assert(sizeof(WireImageDesc) == 16, "WireImageDesc size mismatch");
+
+struct WireLoadSession {
+    uint8_t key[spule::engine::kSnapshotKeyBytes];
+    uint64_t nonce = 0u;
+    uint32_t pos = 0u;
+    uint32_t mtp_pos = 0u;
+    uint32_t flags = 0u;
+    uint32_t reserved = 0u;
+};
+static_assert(sizeof(WireLoadSession) == 56, "WireLoadSession size mismatch");
 
 struct ControlMsgHeader {
     uint32_t magic = kCtrlReqMagic;
@@ -399,6 +413,75 @@ void TpControlLeader::send_close() noexcept {
     broken_ = true;
 }
 
+SpuleStatus TpControlLeader::send_save_session(uint64_t sid,
+                                               const uint8_t* key,
+                                               uint64_t nonce,
+                                               std::string& err) {
+    if (is_broken()) {
+        err = "TP control channel is broken";
+        return SPULE_ERR_RDMA;
+    }
+    ControlMsgHeader hdr{};
+    hdr.op = static_cast<uint32_t>(ControlOp::SaveSession);
+    hdr.sid = sid;
+    hdr.arg0 = nonce;
+    hdr.payload_bytes = static_cast<uint32_t>(spule::engine::kSnapshotKeyBytes);
+    if (!send_all_ctrl(fd_, &hdr, sizeof(hdr)) || !send_all_ctrl(fd_, key, spule::engine::kSnapshotKeyBytes)) {
+        mark_broken();
+        err = "failed to send SaveSession to TP worker";
+        return SPULE_ERR_RDMA;
+    }
+    return SPULE_OK;
+}
+
+SpuleStatus TpControlLeader::send_load_session(uint64_t sid,
+                                               const uint8_t* key,
+                                               const models::NemoChonkEngine::SnapshotInfo& rank0,
+                                               std::string& err) {
+    if (is_broken()) {
+        err = "TP control channel is broken";
+        return SPULE_ERR_RDMA;
+    }
+    WireLoadSession req{};
+    std::memcpy(req.key, key, spule::engine::kSnapshotKeyBytes);
+    req.nonce = rank0.nonce;
+    req.pos = rank0.pos;
+    req.mtp_pos = rank0.mtp_pos;
+    req.flags = rank0.flags;
+    ControlMsgHeader hdr{};
+    hdr.op = static_cast<uint32_t>(ControlOp::LoadSession);
+    hdr.sid = sid;
+    hdr.payload_bytes = static_cast<uint32_t>(sizeof(req));
+    if (!send_all_ctrl(fd_, &hdr, sizeof(hdr)) || !send_all_ctrl(fd_, &req, sizeof(req))) {
+        mark_broken();
+        err = "failed to send LoadSession to TP worker";
+        return SPULE_ERR_RDMA;
+    }
+    return SPULE_OK;
+}
+
+SpuleStatus TpControlLeader::send_prune_snapshots(const uint8_t* keys, size_t n, std::string& err) {
+    if (is_broken()) {
+        err = "TP control channel is broken";
+        return SPULE_ERR_RDMA;
+    }
+    if (n > kMaxPruneKeys) {
+        err = "too many snapshot keys to keep";
+        return SPULE_ERR_INVALID_ARG;
+    }
+    ControlMsgHeader hdr{};
+    hdr.op = static_cast<uint32_t>(ControlOp::PruneSnapshots);
+    hdr.arg0 = n;
+    hdr.payload_bytes = static_cast<uint32_t>(n * spule::engine::kSnapshotKeyBytes);
+    if (!send_all_ctrl(fd_, &hdr, sizeof(hdr)) ||
+        (n > 0u && !send_all_ctrl(fd_, keys, n * spule::engine::kSnapshotKeyBytes))) {
+        mark_broken();
+        err = "failed to send PruneSnapshots to TP worker";
+        return SPULE_ERR_RDMA;
+    }
+    return SPULE_OK;
+}
+
 SpuleStatus TpControlLeader::send_prefill(
     uint64_t sid,
     const uint32_t* tokens,
@@ -612,6 +695,8 @@ SpuleStatus run_tp_worker_loop(
             }
             engine.sync_stream();
             sessions.clear();
+            // Snapshot files are complete on disk once the leader sees the reply.
+            engine.drain_snapshots();
             (void)send_reply(SPULE_OK);
             return SPULE_OK;
         }
@@ -669,6 +754,56 @@ SpuleStatus run_tp_worker_loop(
                     sessions.erase(it);
                 }
                 st = SPULE_OK;
+                break;
+            }
+            case ControlOp::SaveSession: {
+                uint8_t key[spule::engine::kSnapshotKeyBytes];
+                if (hdr.payload_bytes != sizeof(key) || !recv_all_ctrl(control_fd, key, sizeof(key))) {
+                    err = "TP SaveSession payload mismatch";
+                    return SPULE_ERR_RDMA;
+                }
+                auto it = sessions.find(hdr.sid);
+                if (it == sessions.end() || !it->second) {
+                    st = SPULE_ERR_INVALID_ARG;
+                    op_err = "unknown session id in SaveSession";
+                } else {
+                    st = engine.save_snapshot(*it->second, key, hdr.arg0, nullptr, 0u, nullptr, op_err);
+                }
+                break;
+            }
+            case ControlOp::LoadSession: {
+                WireLoadSession req{};
+                if (hdr.payload_bytes != sizeof(req) || !recv_all_ctrl(control_fd, &req, sizeof(req))) {
+                    err = "TP LoadSession payload mismatch";
+                    return SPULE_ERR_RDMA;
+                }
+                auto it = sessions.find(hdr.sid);
+                if (it == sessions.end() || !it->second) {
+                    st = SPULE_ERR_INVALID_ARG;
+                    op_err = "unknown session id in LoadSession";
+                } else {
+                    models::NemoChonkEngine::SnapshotExpect expect;
+                    expect.check_peer = true;
+                    expect.peer.nonce = req.nonce;
+                    expect.peer.pos = req.pos;
+                    expect.peer.mtp_pos = req.mtp_pos;
+                    expect.peer.flags = req.flags;
+                    st = engine.load_snapshot(*it->second, req.key, expect, op_err);
+                }
+                break;
+            }
+            case ControlOp::PruneSnapshots: {
+                const uint64_t n = hdr.arg0;
+                if (n > kMaxPruneKeys || hdr.payload_bytes != n * spule::engine::kSnapshotKeyBytes) {
+                    err = "TP PruneSnapshots payload mismatch";
+                    return SPULE_ERR_RDMA;
+                }
+                std::vector<uint8_t> keys(static_cast<size_t>(n) * spule::engine::kSnapshotKeyBytes);
+                if (!keys.empty() && !recv_all_ctrl(control_fd, keys.data(), keys.size())) {
+                    err = "TP PruneSnapshots payload receive failed";
+                    return SPULE_ERR_RDMA;
+                }
+                st = engine.prune_snapshots(keys.data(), static_cast<size_t>(n), op_err);
                 break;
             }
             case ControlOp::Prefill: {

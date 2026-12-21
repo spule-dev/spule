@@ -1,14 +1,14 @@
 // Copyright 2026 spule-dev
 // SPDX-License-Identifier: Apache-2.0
 
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::fmt;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
 
 pub const SPULE_API_VERSION_MAJOR: u32 = 0;
-pub const SPULE_API_VERSION_MINOR: u32 = 2;
+pub const SPULE_API_VERSION_MINOR: u32 = 3;
 pub const SPULE_API_VERSION_PATCH: u32 = 0;
 pub const SPULE_API_VERSION: u32 =
     (SPULE_API_VERSION_MAJOR << 16) | (SPULE_API_VERSION_MINOR << 8) | SPULE_API_VERSION_PATCH;
@@ -21,6 +21,12 @@ pub const SPULE_SAMPLING_FLAG_RESEED: u32 = 0x1;
 
 /// Capacity of `SpuleSamplingParams::stop_tokens`.
 pub const SPULE_MAX_STOP_TOKENS: usize = 6;
+
+/// Length of a session snapshot key.
+pub const SPULE_SNAPSHOT_KEY_BYTES: usize = 32;
+
+/// A session snapshot key (the caller's hash of the history).
+pub type SnapshotKey = [u8; SPULE_SNAPSHOT_KEY_BYTES];
 
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +42,7 @@ pub enum Status {
     ContextFull = -8,
     NotImplemented = -9,
     Internal = -10,
+    NotFound = -11,
 }
 
 impl Status {
@@ -52,6 +59,7 @@ impl Status {
             -8 => Status::ContextFull,
             -9 => Status::NotImplemented,
             -10 => Status::Internal,
+            -11 => Status::NotFound,
             _ => Status::Internal,
         }
     }
@@ -132,6 +140,7 @@ pub struct SpuleEngineConfig {
     pub enable_vision: u8,
     pub reserved_flags: u8,
     pub mtp_drafts: u32,
+    pub disk_cache_dir: *const c_char,
     pub reserved: [u32; 4],
 }
 
@@ -242,6 +251,29 @@ extern "C" {
     pub fn spule_session_reset(session: *mut SpuleSession) -> i32;
     pub fn spule_session_destroy(session: *mut SpuleSession);
 
+    pub fn spule_session_save(
+        session: *const SpuleSession,
+        key: *const u8,
+        meta: *const c_void,
+        meta_len: usize,
+        file_bytes: *mut u64,
+    ) -> i32;
+    pub fn spule_session_load_into(
+        session: *mut SpuleSession,
+        key: *const u8,
+        meta: *const c_void,
+        meta_len: usize,
+    ) -> i32;
+    pub fn spule_snapshot_meta(
+        engine: *mut SpuleEngine,
+        key: *const u8,
+        meta: *mut c_void,
+        meta_cap: usize,
+        meta_len: *mut usize,
+        file_bytes: *mut u64,
+    ) -> i32;
+    pub fn spule_snapshot_prune(engine: *mut SpuleEngine, keep_keys: *const u8, n_keep: usize) -> i32;
+
     pub fn spule_prefill(
         session: *mut SpuleSession,
         tokens: *const u32,
@@ -304,6 +336,8 @@ pub struct EngineConfig {
     pub enable_mtp: bool,
     pub enable_vision: bool,
     pub mtp_drafts: u32,
+    /// Directory for session snapshots on this rank; None turns them off.
+    pub disk_cache_dir: Option<String>,
 }
 
 impl EngineConfig {
@@ -319,6 +353,7 @@ impl EngineConfig {
             enable_mtp: false,
             enable_vision: false,
             mtp_drafts: 0,
+            disk_cache_dir: None,
         }
     }
 }
@@ -425,6 +460,7 @@ impl Engine {
         cfg: &EngineConfig,
         model_c: &CString,
         peer_c: Option<&CString>,
+        cache_c: Option<&CString>,
     ) -> SpuleEngineConfig {
         // Size and version come from these bindings, not from the library's own initializer,
         // so that spule_open can tell when the two do not match.
@@ -442,18 +478,24 @@ impl Engine {
             enable_vision: u8::from(cfg.enable_vision),
             reserved_flags: 0,
             mtp_drafts: cfg.mtp_drafts,
+            disk_cache_dir: cache_c.map_or(ptr::null(), |s| s.as_ptr()),
             reserved: [0; 4],
+        }
+    }
+
+    fn optional_c_string(value: &Option<String>) -> Result<Option<CString>, Status> {
+        match value {
+            Some(v) => Ok(Some(CString::new(v.as_str()).map_err(|_| Status::InvalidArg)?)),
+            None => Ok(None),
         }
     }
 
     pub fn open(cfg: &EngineConfig) -> Result<Self, Status> {
         let model_c = CString::new(cfg.model_path.as_str()).map_err(|_| Status::InvalidArg)?;
-        let peer_c = match &cfg.rdma_peer {
-            Some(peer) => Some(CString::new(peer.as_str()).map_err(|_| Status::InvalidArg)?),
-            None => None,
-        };
+        let peer_c = Self::optional_c_string(&cfg.rdma_peer)?;
+        let cache_c = Self::optional_c_string(&cfg.disk_cache_dir)?;
 
-        let raw = Self::build_raw_config(cfg, &model_c, peer_c.as_ref());
+        let raw = Self::build_raw_config(cfg, &model_c, peer_c.as_ref(), cache_c.as_ref());
 
         let mut out: *mut SpuleEngine = ptr::null_mut();
         Status::from_raw(unsafe { spule_open(&raw, &mut out) }).into_result()?;
@@ -465,12 +507,10 @@ impl Engine {
 
     pub fn run_worker(cfg: &EngineConfig) -> Result<(), Status> {
         let model_c = CString::new(cfg.model_path.as_str()).map_err(|_| Status::InvalidArg)?;
-        let peer_c = match &cfg.rdma_peer {
-            Some(peer) => Some(CString::new(peer.as_str()).map_err(|_| Status::InvalidArg)?),
-            None => None,
-        };
+        let peer_c = Self::optional_c_string(&cfg.rdma_peer)?;
+        let cache_c = Self::optional_c_string(&cfg.disk_cache_dir)?;
 
-        let raw = Self::build_raw_config(cfg, &model_c, peer_c.as_ref());
+        let raw = Self::build_raw_config(cfg, &model_c, peer_c.as_ref(), cache_c.as_ref());
 
         Status::from_raw(unsafe { spule_run_worker(&raw) }).into_result()
     }
@@ -507,6 +547,42 @@ impl Engine {
         })
     }
 
+    /// Meta bytes and file size of the snapshot `key` in rank 0's directory.
+    pub fn snapshot_meta(&self, key: &SnapshotKey) -> Result<(Vec<u8>, u64), Status> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut meta = vec![0u8; 4096];
+        loop {
+            let mut len = 0usize;
+            let mut file_bytes = 0u64;
+            let st = Status::from_raw(unsafe {
+                spule_snapshot_meta(
+                    guard.ptr.as_ptr(),
+                    key.as_ptr(),
+                    meta.as_mut_ptr().cast(),
+                    meta.len(),
+                    &mut len,
+                    &mut file_bytes,
+                )
+            });
+            if st == Status::InvalidArg && len > meta.len() {
+                meta.resize(len, 0);
+                continue;
+            }
+            st.into_result()?;
+            meta.truncate(len);
+            return Ok((meta, file_bytes));
+        }
+    }
+
+    /// Deletes on every rank the snapshot files whose key is not in `keep`.
+    pub fn prune_snapshots(&self, keep: &[SnapshotKey]) -> Result<(), Status> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<u8> = keep.iter().flatten().copied().collect();
+        let keys_ptr = if keys.is_empty() { ptr::null() } else { keys.as_ptr() };
+        Status::from_raw(unsafe { spule_snapshot_prune(guard.ptr.as_ptr(), keys_ptr, keep.len()) })
+            .into_result()
+    }
+
     pub fn fork_session(&self, src: &Session) -> Result<Session, Status> {
         if !Arc::ptr_eq(&self.inner, &src.engine) {
             return Err(Status::InvalidArg);
@@ -533,6 +609,30 @@ pub struct Session {
 unsafe impl Send for Session {}
 
 impl Session {
+    /// Writes this session's state as snapshot `key` (in the background); returns the size of
+    /// rank 0's file.
+    pub fn save(&self, key: &SnapshotKey, meta: &[u8]) -> Result<u64, Status> {
+        let _guard = self.engine.lock().unwrap_or_else(|e| e.into_inner());
+        let mut file_bytes = 0u64;
+        let meta_ptr = if meta.is_empty() { ptr::null() } else { meta.as_ptr().cast() };
+        Status::from_raw(unsafe {
+            spule_session_save(self.ptr.as_ptr(), key.as_ptr(), meta_ptr, meta.len(), &mut file_bytes)
+        })
+        .into_result()?;
+        Ok(file_bytes)
+    }
+
+    /// Replaces this session's state with snapshot `key`, whose stored meta must equal `meta`.
+    /// On a failure other than Hip, Rdma or Internal the session is empty afterwards.
+    pub fn load_into(&mut self, key: &SnapshotKey, meta: &[u8]) -> Result<(), Status> {
+        let _guard = self.engine.lock().unwrap_or_else(|e| e.into_inner());
+        let meta_ptr = if meta.is_empty() { ptr::null() } else { meta.as_ptr().cast() };
+        Status::from_raw(unsafe {
+            spule_session_load_into(self.ptr.as_ptr(), key.as_ptr(), meta_ptr, meta.len())
+        })
+        .into_result()
+    }
+
     pub fn reset(&mut self) -> Result<(), Status> {
         let _guard = self.engine.lock().unwrap_or_else(|e| e.into_inner());
         Status::from_raw(unsafe { spule_session_reset(self.ptr.as_ptr()) }).into_result()
@@ -660,7 +760,9 @@ mod tests {
         assert_eq!(cfg.struct_size as usize, std::mem::size_of::<SpuleEngineConfig>());
         assert_eq!(cfg.api_version, SPULE_API_VERSION);
         assert_eq!(std::mem::size_of::<SpuleDeviceInfo>(), 232);
-        assert_eq!(std::mem::size_of::<SpuleEngineConfig>(), 72);
+        assert_eq!(std::mem::size_of::<SpuleEngineConfig>(), 80);
+        assert_eq!(std::mem::offset_of!(SpuleEngineConfig, disk_cache_dir), 56);
+        assert_eq!(std::mem::offset_of!(SpuleEngineConfig, reserved), 64);
         assert_eq!(std::mem::size_of::<SpuleEngineInfo>(), 256);
         assert_eq!(std::mem::size_of::<SpuleSamplingParams>(), 64);
         assert_eq!(std::mem::size_of::<SpuleDecodeStats>(), 40);
@@ -685,12 +787,36 @@ mod tests {
     fn raw_config_carries_the_bindings_abi() {
         let cfg = EngineConfig::new("/models/nemo");
         let model_c = CString::new(cfg.model_path.as_str()).unwrap();
-        let raw = Engine::build_raw_config(&cfg, &model_c, None);
+        let raw = Engine::build_raw_config(&cfg, &model_c, None, None);
         assert_eq!(raw.api_version, SPULE_API_VERSION);
         assert_eq!(raw.struct_size as usize, std::mem::size_of::<SpuleEngineConfig>());
         assert_eq!(raw.reserved_flags, 0);
         assert_eq!(raw.reserved, [0; 4]);
         assert!(raw.rdma_peer.is_null());
+        assert!(raw.disk_cache_dir.is_null());
+        assert!(SpuleEngineConfig::default().disk_cache_dir.is_null());
+
+        let cache_c = CString::new("/var/cache/spule").unwrap();
+        let raw = Engine::build_raw_config(&cfg, &model_c, None, Some(&cache_c));
+        assert_eq!(raw.disk_cache_dir, cache_c.as_ptr());
+        assert_eq!(Status::from_raw(-11), Status::NotFound);
+        assert_eq!(Status::NotFound.as_str(), "not found");
+    }
+
+    #[test]
+    fn stub_has_no_snapshots() {
+        let engine = Engine::open(&EngineConfig::new("stub://m0")).expect("open stub://m0");
+        let mut s = engine.create_session().expect("create session");
+        let key = [7u8; SPULE_SNAPSHOT_KEY_BYTES];
+        assert_eq!(s.save(&key, b"meta"), Err(Status::NotImplemented));
+        assert_eq!(s.load_into(&key, b""), Err(Status::NotImplemented));
+        assert_eq!(engine.snapshot_meta(&key).err(), Some(Status::NotImplemented));
+        assert_eq!(engine.prune_snapshots(&[key]), Err(Status::NotImplemented));
+        assert_eq!(engine.prune_snapshots(&[]), Err(Status::NotImplemented));
+
+        let mut cfg = EngineConfig::new("stub://m0");
+        cfg.disk_cache_dir = Some("bad\0dir".into());
+        assert_eq!(Engine::open(&cfg).err(), Some(Status::InvalidArg));
     }
 
     #[test]
