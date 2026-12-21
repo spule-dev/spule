@@ -17,6 +17,7 @@
 
 #include "kernels/comm_ops.hpp"
 #include "kernels/common_ops.hpp"
+#include "kernels/exl3_embed.hpp"
 #include "kernels/gdp.hpp"
 #include "kernels/mqa_indexer.hpp"
 
@@ -2606,6 +2607,199 @@ bool test_min_p_candidates() {
     std::printf("PASS min_p sampling candidates (8 rows, small vocabularies, cap overflow, args)\n");
     return true;
 }
+
+// NemoChonk-Flash shapes (M7.2): BF16 token embedding at D=5632, BF16 hyper-connection streams at
+// D=5632 (6 float4 per thread) against the FP32 path, and the lightning indexer with 8 heads.
+bool test_flash_shapes() {
+    uint64_t rng = 0x5A5A0F0F12345678ull;
+    auto f32_to_bf16 = [](float f) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, 4);
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        return static_cast<uint16_t>(u >> 16);
+    };
+    auto bf16_to_f32 = [](uint16_t h) -> float {
+        uint32_t u = static_cast<uint32_t>(h) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+
+    // (a) BF16 embedding lookup, exact, including an out-of-range id (reads zeros).
+    {
+        const uint32_t V = 64, D = 5632;
+        std::vector<uint16_t> table(static_cast<size_t>(V) * D);
+        for (auto& v : table) v = f32_to_bf16(rand_f32(rng, -2.0f, 2.0f));
+        spule::loader::TensorView tv;
+        tv.name = "embed_tokens.weight";
+        tv.dtype = spule::loader::DType::BF16;
+        tv.shape = {static_cast<int64_t>(V), static_cast<int64_t>(D)};
+        tv.data = reinterpret_cast<const uint8_t*>(table.data());
+        tv.nbytes = table.size() * sizeof(uint16_t);
+        Exl3EmbedGpu emb;
+        std::string err;
+        CHECK(upload_bf16_embed(tv, V, D, nullptr, emb, err));
+        const std::vector<uint32_t> ids = {0u, 63u, 5u, 64u, 17u};
+        DevBuf<uint32_t> d_ids;
+        DevBuf<float> d_out;
+        CHECK(d_ids.upload(ids) && d_out.alloc(ids.size() * D));
+        HIP_OK(launch_exl3_embed_lookup(emb, d_ids.ptr, static_cast<uint32_t>(ids.size()), d_out.ptr, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        std::vector<float> got;
+        CHECK(d_out.download(got));
+        for (size_t t = 0; t < ids.size(); ++t) {
+            for (uint32_t c = 0; c < D; ++c) {
+                const float want = ids[t] < V ? bf16_to_f32(table[static_cast<size_t>(ids[t]) * D + c]) : 0.0f;
+                CHECK(got[t * D + c] == want);
+            }
+        }
+        tv.shape[1] = 5630;  // wrong shape is refused
+        CHECK(!upload_bf16_embed(tv, V, D, nullptr, emb, err));
+        CHECK(emb.d_bf16 != nullptr);  // a refused table leaves the loaded embedding in place
+        std::printf("  flash_bf16_embed (V=64, D=5632, out-of-range id): exact\n");
+    }
+
+    // (b) BF16 HC streams at D=5632 against the FP32 streams (generic path above 4096).
+    {
+        const int N = 33;
+        const int D = 5632;
+        const float eps = 1e-5f;
+        std::vector<float> h_x(static_cast<size_t>(N) * D), h_upd(static_cast<size_t>(N) * D);
+        std::vector<float> h_rw0(3), h_rw1(3), h_ww(3), h_mix(9), h_n0(D), h_n1(D);
+        for (auto& v : h_x) v = rand_f32(rng, -1.0f, 1.0f);
+        for (auto& v : h_upd) v = rand_f32(rng, -0.5f, 0.5f);
+        for (auto& v : h_rw0) v = rand_f32(rng, 0.1f, 0.8f);
+        for (auto& v : h_rw1) v = rand_f32(rng, 0.1f, 0.8f);
+        for (auto& v : h_ww) v = rand_f32(rng, 0.1f, 0.8f);
+        for (auto& v : h_mix) v = rand_f32(rng, -0.3f, 0.6f);
+        for (auto& v : h_n0) v = rand_f32(rng, 0.5f, 1.5f);
+        for (auto& v : h_n1) v = rand_f32(rng, 0.5f, 1.5f);
+        DevBuf<float> d_x, d_upd, d_s32, d_rw0, d_rw1, d_ww, d_mix, d_n0, d_n1;
+        DevBuf<float> d_o0_ref, d_o1_ref, d_o0_got, d_o1_got;
+        DevBuf<uint16_t> d_s16;
+        CHECK(d_x.upload(h_x) && d_upd.upload(h_upd) && d_s32.alloc(static_cast<size_t>(N) * 3u * D) &&
+              d_s16.alloc(static_cast<size_t>(N) * 3u * D) && d_rw0.upload(h_rw0) && d_rw1.upload(h_rw1) &&
+              d_ww.upload(h_ww) && d_mix.upload(h_mix) && d_n0.upload(h_n0) && d_n1.upload(h_n1) &&
+              d_o0_ref.alloc(h_x.size()) && d_o1_ref.alloc(h_x.size()) &&
+              d_o0_got.alloc(h_x.size()) && d_o1_got.alloc(h_x.size()));
+        CHECK(launch_hc_init_streams(d_x.ptr, d_s32.ptr, N, D, nullptr) &&
+              launch_hc_init_streams_bf16(d_x.ptr, d_s16.ptr, N, D, nullptr));
+        std::vector<float> r0, r1, g0, g1;
+        CHECK(launch_hc_read_rmsnorm(d_s32.ptr, d_rw0.ptr, d_n0.ptr, d_o0_ref.ptr, N, D, eps, nullptr) &&
+              launch_hc_read_rmsnorm_bf16(d_s16.ptr, d_rw0.ptr, d_n0.ptr, d_o0_got.ptr, N, D, eps, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        CHECK(d_o0_ref.download(r0) && d_o0_got.download(g0));
+        CHECK(compare_vec(g0, r0).finite && compare_vec(g0, r0).cos > 0.9999);
+        CHECK(launch_hc_read_rmsnorm_pair(d_s32.ptr, d_rw0.ptr, d_n0.ptr, d_o0_ref.ptr,
+                                          d_rw1.ptr, d_n1.ptr, d_o1_ref.ptr, N, D, eps, nullptr) &&
+              launch_hc_read_rmsnorm_pair_bf16(d_s16.ptr, d_rw0.ptr, d_n0.ptr, d_o0_got.ptr,
+                                               d_rw1.ptr, d_n1.ptr, d_o1_got.ptr, N, D, eps, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        CHECK(d_o0_ref.download(r0) && d_o1_ref.download(r1) && d_o0_got.download(g0) && d_o1_got.download(g1));
+        CHECK(compare_vec(g0, r0).cos > 0.9999 && compare_vec(g1, r1).cos > 0.9999);
+        CHECK(launch_hc_write_read_rmsnorm(d_s32.ptr, d_mix.ptr, d_ww.ptr, d_upd.ptr,
+                                           d_rw0.ptr, d_n0.ptr, d_o0_ref.ptr, N, D, eps, nullptr) &&
+              launch_hc_write_read_rmsnorm_bf16(d_s16.ptr, d_mix.ptr, d_ww.ptr, d_upd.ptr,
+                                                d_rw0.ptr, d_n0.ptr, d_o0_got.ptr, N, D, eps, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        CHECK(d_o0_ref.download(r0) && d_o0_got.download(g0));
+        CHECK(compare_vec(g0, r0).cos > 0.9999);
+        CHECK(launch_hc_write_read_rmsnorm_pair(d_s32.ptr, d_mix.ptr, d_ww.ptr, d_upd.ptr,
+                                                d_rw0.ptr, d_n0.ptr, d_o0_ref.ptr,
+                                                d_rw1.ptr, d_n1.ptr, d_o1_ref.ptr, N, D, eps, nullptr) &&
+              launch_hc_write_read_rmsnorm_pair_bf16(d_s16.ptr, d_mix.ptr, d_ww.ptr, d_upd.ptr,
+                                                     d_rw0.ptr, d_n0.ptr, d_o0_got.ptr,
+                                                     d_rw1.ptr, d_n1.ptr, d_o1_got.ptr, N, D, eps, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        CHECK(d_o0_ref.download(r0) && d_o1_ref.download(r1) && d_o0_got.download(g0) && d_o1_got.download(g1));
+        const Metrics m0 = compare_vec(g0, r0);
+        const Metrics m1 = compare_vec(g1, r1);
+        CHECK(m0.finite && m0.cos > 0.9999 && m1.finite && m1.cos > 0.9999);
+        // Cosine misses a uniform scale error (e.g. a lost k>=4 partial sum in the RMS): bound the
+        // absolute error too, and compare the written-back streams directly (slots k=4/5).
+        CHECK(m0.max_abs < 5e-2 && m1.max_abs < 5e-2);
+        {
+            std::vector<float> s32;
+            std::vector<uint16_t> s16;
+            CHECK(d_s32.download(s32) && d_s16.download(s16));
+            std::vector<float> s16f(s16.size());
+            for (size_t i = 0; i < s16.size(); ++i) s16f[i] = bf16_to_f32(s16[i]);
+            const Metrics ms = compare_vec(s16f, s32);
+            CHECK(ms.finite && ms.cos > 0.9999 && ms.max_abs < 5e-2);
+        }
+        CHECK(!launch_hc_read_rmsnorm_bf16(d_s16.ptr, d_rw0.ptr, d_n0.ptr, d_o0_got.ptr, 1, 6152, eps, nullptr));
+        std::printf("  flash_hc_bf16_streams (N=33, D=5632): cos0=%.8f cos1=%.8f\n", m0.cos, m1.cos);
+    }
+
+    // (c) Lightning indexer with 8 heads (Flash), F16 and FP8 key caches, against the CPU.
+    {
+        const int heads = 8, dim = 128, kv_len = 300;
+        std::vector<float> h_ik(static_cast<size_t>(kv_len) * dim);
+        for (auto& x : h_ik) x = rand_f32(rng, -1.0f, 1.0f);
+        DevBuf<float> d_ik;
+        DevBuf<uint16_t> d_ikc16;
+        DevBuf<uint8_t> d_ikc8;
+        CHECK(d_ik.upload(h_ik) && d_ikc16.alloc(static_cast<size_t>(kv_len) * dim) &&
+              d_ikc8.alloc(static_cast<size_t>(kv_len) * kFp8IdxRowBytes));
+        CHECK(launch_idx_cache_append_fp16(d_ik.ptr, d_ikc16.ptr, 0, kv_len, dim, nullptr) &&
+              launch_idx_cache_append_fp8(d_ik.ptr, d_ikc8.ptr, 0, kv_len, dim, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        std::vector<uint16_t> raw16;
+        std::vector<uint8_t> raw8;
+        CHECK(d_ikc16.download(raw16) && d_ikc8.download(raw8));
+        std::vector<float> k16(raw16.size());
+        for (size_t i = 0; i < raw16.size(); ++i) k16[i] = f16_bits_to_f32(raw16[i]);
+        const std::vector<float> k8 = cpu_dequant_idx_fp8(raw8, kv_len);
+        for (int nt : {1, 3, 8}) {
+            const int pos0 = kv_len - nt;
+            std::vector<float> h_q(static_cast<size_t>(nt) * heads * dim), h_w(static_cast<size_t>(nt) * heads);
+            for (auto& x : h_q) x = rand_f32(rng, -0.8f, 0.8f);
+            for (auto& x : h_w) x = rand_f32(rng, 0.2f, 1.5f);
+            DevBuf<float> d_q, d_w, d_sc;
+            CHECK(d_q.upload(h_q) && d_w.upload(h_w) && d_sc.alloc(static_cast<size_t>(nt) * kv_len));
+            const double scale = 1.0 / std::sqrt(static_cast<double>(heads * dim));
+            for (int fp8 = 0; fp8 < 2; ++fp8) {
+                const std::vector<float>& keys = fp8 ? k8 : k16;
+                // heads=8 takes the generic kernel either way (tiled/WMMA paths are heads==4 only, M7.3).
+                for (bool tiled : {false, true}) {
+                    const bool ok = fp8
+                        ? launch_indexer_scores_fp8(d_q.ptr, d_w.ptr, d_ikc8.ptr, d_sc.ptr, pos0, nt, heads, dim,
+                                                    kv_len, nullptr, tiled)
+                        : launch_indexer_scores(d_q.ptr, d_w.ptr, d_ikc16.ptr, d_sc.ptr, pos0, nt, heads, dim,
+                                                kv_len, nullptr, tiled);
+                    CHECK(ok);
+                    HIP_OK(hipDeviceSynchronize());
+                    std::vector<float> got;
+                    CHECK(d_sc.download(got));
+                    double max_diff = 0.0;
+                    for (int t = 0; t < nt; ++t) {
+                        for (int j = 0; j <= pos0 + t; ++j) {
+                            double total = 0.0;
+                            for (int h = 0; h < heads; ++h) {
+                                double dot = 0.0;
+                                for (int d = 0; d < dim; ++d) {
+                                    dot += static_cast<double>(h_q[(static_cast<size_t>(t) * heads + h) * dim + d]) *
+                                           keys[static_cast<size_t>(j) * dim + d];
+                                }
+                                if (dot > 0.0) total += dot * (h_w[static_cast<size_t>(t) * heads + h] * scale);
+                            }
+                            const float g = got[static_cast<size_t>(t) * kv_len + j];
+                            CHECK(std::isfinite(g));
+                            max_diff = std::max(max_diff, std::fabs(static_cast<double>(g) - total));
+                        }
+                        for (int j = pos0 + t + 1; j < kv_len; ++j) {
+                            CHECK(got[static_cast<size_t>(t) * kv_len + j] == -FLT_MAX);  // causal mask
+                        }
+                    }
+                    CHECK(max_diff < 1e-3);
+                }
+            }
+        }
+        std::printf("  flash_indexer_8_heads (F16 + FP8, N=1/3/8, generic kernel, causal mask): ok\n");
+    }
+    std::printf("PASS flash shapes (BF16 embed, BF16 HC at D=5632, 8-head indexer)\n");
+    return true;
+}
 }  // namespace
 
 int main() {
@@ -2618,6 +2812,7 @@ int main() {
     if (!test_review_regressions()) return 1;
     if (!test_rdma_stream_launch_validation()) return 1;
     if (!test_min_p_candidates()) return 1;
+    if (!test_flash_shapes()) return 1;
     std::printf("ALL NEMOCHONK OPS TESTS PASSED\n");
     return 0;
 }

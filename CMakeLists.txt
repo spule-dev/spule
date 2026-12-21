@@ -242,6 +242,15 @@ if(SPULE_BUILD_TESTS)
   add_test(NAME flash_dialect COMMAND spule_test_flash_dialect)
   set_tests_properties(flash_dialect PROPERTIES LABELS cpu)
 
+  add_executable(spule_test_fp8_scale tests/cpu/test_fp8_scale.cpp)
+  target_include_directories(spule_test_fp8_scale
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/core"
+  )
+  target_compile_options(spule_test_fp8_scale PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME fp8_scale COMMAND spule_test_fp8_scale)
+  set_tests_properties(fp8_scale PROPERTIES LABELS cpu)
+
   add_executable(spule_test_sampling_speculative tests/cpu/test_sampling_speculative.cpp)
   target_include_directories(spule_test_sampling_speculative
     PRIVATE
@@ -302,6 +311,7 @@ if(SPULE_BUILD_TESTS)
   target_include_directories(spule_test_nemochonk_ops
     PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/core"
+      "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/include"
   )
   target_link_libraries(spule_test_nemochonk_ops PRIVATE spule_core)
   target_compile_options(spule_test_nemochonk_ops PRIVATE -O3 -ffp-contract=off -Wno-unused-command-line-argument)

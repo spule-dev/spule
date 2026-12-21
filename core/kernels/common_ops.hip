@@ -625,7 +625,7 @@ __global__ void hc_read_rmsnorm_kernel(const float* __restrict__ streams,
     }
 }
 
-template <bool StreamsBf16>
+template <bool StreamsBf16, int kVec = 4>
 __global__ void hc_read_rmsnorm_vec4_kernel(const void* __restrict__ streams_raw,
                                             const float* __restrict__ hc_w,
                                             const float* __restrict__ norm_w,
@@ -640,10 +640,10 @@ __global__ void hc_read_rmsnorm_vec4_kernel(const void* __restrict__ streams_raw
     const auto* nw = reinterpret_cast<const float4*>(norm_w);
     auto* dst4 = reinterpret_cast<float4*>(out + static_cast<std::size_t>(t) * d);
 
-    float4 vals[4];
+    float4 vals[kVec];
     float ss = 0.0f;
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < kVec; ++k) {
         const int i = static_cast<int>(threadIdx.x) + k * 256;
         if (i < d4) {
             float4 a, b, c;
@@ -672,7 +672,7 @@ __global__ void hc_read_rmsnorm_vec4_kernel(const void* __restrict__ streams_raw
     __shared__ float s_wave[8];
     const float inv_rms = rsqrtf(block_sum_256(ss, s_wave) / static_cast<float>(d) + eps);
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < kVec; ++k) {
         const int i = static_cast<int>(threadIdx.x) + k * 256;
         if (i < d4) {
             const float4 v = vals[k];
@@ -685,7 +685,7 @@ __global__ void hc_read_rmsnorm_vec4_kernel(const void* __restrict__ streams_raw
     }
 }
 
-template <bool StreamsBf16>
+template <bool StreamsBf16, int kVec = 4>
 __global__ void hc_read_rmsnorm_pair_kernel(const void* __restrict__ streams_raw,
                                             const float* __restrict__ hc_w_a,
                                             const float* __restrict__ norm_w_a,
@@ -707,12 +707,12 @@ __global__ void hc_read_rmsnorm_pair_kernel(const void* __restrict__ streams_raw
     auto* dsta = reinterpret_cast<float4*>(out_a + static_cast<std::size_t>(t) * d);
     auto* dstb = reinterpret_cast<float4*>(out_b + static_cast<std::size_t>(t) * d);
 
-    float4 va[4];
-    float4 vb[4];
+    float4 va[kVec];
+    float4 vb[kVec];
     float ssa = 0.0f;
     float ssb = 0.0f;
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < kVec; ++k) {
         const int i = static_cast<int>(threadIdx.x) + k * 256;
         if (i < d4) {
             float4 x0, x1, x2;
@@ -750,7 +750,7 @@ __global__ void hc_read_rmsnorm_pair_kernel(const void* __restrict__ streams_raw
     const float inv_a = rsqrtf(block_sum_256(ssa, s_wave_a) / static_cast<float>(d) + eps);
     const float inv_b = rsqrtf(block_sum_256(ssb, s_wave_b) / static_cast<float>(d) + eps);
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < kVec; ++k) {
         const int i = static_cast<int>(threadIdx.x) + k * 256;
         if (i < d4) {
             const float4 a = va[k];
@@ -840,7 +840,7 @@ __global__ void hc_write_kernel(float* __restrict__ streams,
     st[2 * d + i] = m20 * s0 + m21 * s1 + m22 * s2 + w2 * u;
 }
 
-template <bool StreamsBf16>
+template <bool StreamsBf16, int kVec = 4>
 __global__ void hc_write_read_rmsnorm_kernel(void* __restrict__ streams_raw,
                                              const float* __restrict__ mix,
                                              const float* __restrict__ hc_write_w,
@@ -866,10 +866,10 @@ __global__ void hc_write_read_rmsnorm_kernel(void* __restrict__ streams_raw,
     const auto* nw = reinterpret_cast<const float4*>(norm_w);
     auto* dst4 = reinterpret_cast<float4*>(out + static_cast<std::size_t>(t) * d);
 
-    float4 vals[4];
+    float4 vals[kVec];
     float ss = 0.0f;
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < kVec; ++k) {
         const int i = static_cast<int>(threadIdx.x) + k * 256;
         if (i < d4) {
             float4 s0, s1, s2;
@@ -925,7 +925,7 @@ __global__ void hc_write_read_rmsnorm_kernel(void* __restrict__ streams_raw,
     __shared__ float s_wave[8];
     const float inv_rms = rsqrtf(block_sum_256(ss, s_wave) / static_cast<float>(d) + eps);
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < kVec; ++k) {
         const int i = static_cast<int>(threadIdx.x) + k * 256;
         if (i < d4) {
             const float4 v = vals[k];
@@ -938,7 +938,7 @@ __global__ void hc_write_read_rmsnorm_kernel(void* __restrict__ streams_raw,
     }
 }
 
-template <bool StreamsBf16>
+template <bool StreamsBf16, int kVec = 4>
 __global__ void hc_write_read_rmsnorm_pair_kernel(
     void* __restrict__ streams_raw,
     const float* __restrict__ mix,
@@ -971,12 +971,12 @@ __global__ void hc_write_read_rmsnorm_pair_kernel(
     auto* dsta = reinterpret_cast<float4*>(out_a + static_cast<std::size_t>(t) * d);
     auto* dstb = reinterpret_cast<float4*>(out_b + static_cast<std::size_t>(t) * d);
 
-    float4 va[4];
-    float4 vb[4];
+    float4 va[kVec];
+    float4 vb[kVec];
     float ssa = 0.0f;
     float ssb = 0.0f;
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < kVec; ++k) {
         const int i = static_cast<int>(threadIdx.x) + k * 256;
         if (i < d4) {
             float4 s0, s1, s2;
@@ -1041,7 +1041,7 @@ __global__ void hc_write_read_rmsnorm_pair_kernel(
     const float inv_a = rsqrtf(block_sum_256(ssa, s_wave_a) / static_cast<float>(d) + eps);
     const float inv_b = rsqrtf(block_sum_256(ssb, s_wave_b) / static_cast<float>(d) + eps);
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < kVec; ++k) {
         const int i = static_cast<int>(threadIdx.x) + k * 256;
         if (i < d4) {
             const float4 a = va[k];
@@ -2242,7 +2242,7 @@ bool launch_hc_init_streams_bf16(const float* x,
                                  int d,
                                  hipStream_t stream) {
     if (n_tokens <= 0) return true;
-    if (d <= 0 || (d & 7) != 0 || d > 4096 || !ptr_aligned_16(x) || !ptr_aligned_16(streams_bf16)) {
+    if (d <= 0 || (d & 7) != 0 || d > kHcBf16MaxHidden || !ptr_aligned_16(x) || !ptr_aligned_16(streams_bf16)) {
         return false;
     }
     const int d4 = d >> 2;
@@ -2267,11 +2267,13 @@ bool launch_hc_read_rmsnorm_bf16(const uint16_t* streams_bf16,
                                  float eps,
                                  hipStream_t stream) {
     if (n_tokens <= 0) return true;
-    if (d <= 0 || (d & 7) != 0 || d > 4096 || !hc_w || !ptr_aligned_16(streams_bf16) ||
+    if (d <= 0 || (d & 7) != 0 || d > kHcBf16MaxHidden || !hc_w || !ptr_aligned_16(streams_bf16) ||
         !ptr_aligned_16(norm_w) || !ptr_aligned_16(out)) {
         return false;
     }
-    hipLaunchKernelGGL((hc_read_rmsnorm_vec4_kernel<true>),
+    // Up to 4096 the 4-vector instance (unchanged); up to 6144 (NemoChonk-Flash D=5632) 6 per thread.
+    const auto kern = (d <= 4096) ? hc_read_rmsnorm_vec4_kernel<true> : hc_read_rmsnorm_vec4_kernel<true, 6>;
+    hipLaunchKernelGGL(kern,
                        dim3(n_tokens),
                        dim3(256),
                        0,
@@ -2298,13 +2300,15 @@ bool launch_hc_read_rmsnorm_pair_bf16(const uint16_t* streams_bf16,
                                       float eps,
                                       hipStream_t stream) {
     if (n_tokens <= 0) return true;
-    if (d <= 0 || (d & 7) != 0 || d > 4096 || !hc_w_a || !hc_w_b ||
+    if (d <= 0 || (d & 7) != 0 || d > kHcBf16MaxHidden || !hc_w_a || !hc_w_b ||
         !ptr_aligned_16(streams_bf16) ||
         !ptr_aligned_16(norm_w_a) || !ptr_aligned_16(norm_w_b) ||
         !ptr_aligned_16(out_a) || !ptr_aligned_16(out_b)) {
         return false;
     }
-    hipLaunchKernelGGL((hc_read_rmsnorm_pair_kernel<true>),
+    // Up to 4096 the 4-vector instance (unchanged); up to 6144 (NemoChonk-Flash D=5632) 6 per thread.
+    const auto kern = (d <= 4096) ? hc_read_rmsnorm_pair_kernel<true> : hc_read_rmsnorm_pair_kernel<true, 6>;
+    hipLaunchKernelGGL(kern,
                        dim3(n_tokens),
                        dim3(256),
                        0,
@@ -2334,12 +2338,14 @@ bool launch_hc_write_read_rmsnorm_bf16(uint16_t* streams_bf16,
                                        float eps,
                                        hipStream_t stream) {
     if (n_tokens <= 0) return true;
-    if (d <= 0 || (d & 7) != 0 || d > 4096 || !mix_3x3 || !hc_write_w || !hc_read_w ||
+    if (d <= 0 || (d & 7) != 0 || d > kHcBf16MaxHidden || !mix_3x3 || !hc_write_w || !hc_read_w ||
         !ptr_aligned_16(streams_bf16) ||
         !ptr_aligned_16(update) || !ptr_aligned_16(norm_w) || !ptr_aligned_16(out)) {
         return false;
     }
-    hipLaunchKernelGGL((hc_write_read_rmsnorm_kernel<true>),
+    // Up to 4096 the 4-vector instance (unchanged); up to 6144 (NemoChonk-Flash D=5632) 6 per thread.
+    const auto kern = (d <= 4096) ? hc_write_read_rmsnorm_kernel<true> : hc_write_read_rmsnorm_kernel<true, 6>;
+    hipLaunchKernelGGL(kern,
                        dim3(n_tokens),
                        dim3(256),
                        0,
@@ -2372,13 +2378,15 @@ bool launch_hc_write_read_rmsnorm_pair_bf16(uint16_t* streams_bf16,
                                             float eps,
                                             hipStream_t stream) {
     if (n_tokens <= 0) return true;
-    if (d <= 0 || (d & 7) != 0 || d > 4096 || !mix_3x3 || !hc_write_w ||
+    if (d <= 0 || (d & 7) != 0 || d > kHcBf16MaxHidden || !mix_3x3 || !hc_write_w ||
         !hc_read_w_a || !hc_read_w_b || !ptr_aligned_16(streams_bf16) ||
         !ptr_aligned_16(update) || !ptr_aligned_16(norm_w_a) || !ptr_aligned_16(norm_w_b) ||
         !ptr_aligned_16(out_a) || !ptr_aligned_16(out_b)) {
         return false;
     }
-    hipLaunchKernelGGL((hc_write_read_rmsnorm_pair_kernel<true>),
+    // Up to 4096 the 4-vector instance (unchanged); up to 6144 (NemoChonk-Flash D=5632) 6 per thread.
+    const auto kern = (d <= 4096) ? hc_write_read_rmsnorm_pair_kernel<true> : hc_write_read_rmsnorm_pair_kernel<true, 6>;
+    hipLaunchKernelGGL(kern,
                        dim3(n_tokens),
                        dim3(256),
                        0,

@@ -759,8 +759,8 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         return SPULE_ERR_IO;
     }
     // mistral_large5 = NemoChonk-Flash in the Mistral-native layout (renamed to the NemoChonk names at
-    // archive open). Its config parses here; the weight formats it adds (BF16 embedding, EXL3 indexer
-    // wq_b, MXFP4/BF16 MTP, F16 vision) are rejected below with a clear error until they are wired.
+    // archive open). Its BF16 embedding and EXL3 indexer wq_b load below; the MTP drafter (M7.5) and
+    // the F16 vision tower (M7.6) are rejected with a clear error until they are wired.
     if (cfg_.model_type != "nemochonk" && cfg_.model_type != "nemochonk_text" &&
         cfg_.model_type != "mistral_large5") {
         err = "unsupported model_type for NemoChonkEngine: " + cfg_.model_type;
@@ -983,6 +983,22 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
     bool drop_pagecache = cfg_.dialect == loader::ConfigDialect::MistralLarge5;
     if (const char* env_drop = std::getenv("SPULE_LOAD_DROP_PAGECACHE"); env_drop && env_drop[0]) {
         drop_pagecache = env_flag_true("SPULE_LOAD_DROP_PAGECACHE");
+    }
+    if (cfg_.dialect == loader::ConfigDialect::MistralLarge5) {
+        // The engine keeps the indexer-K cache in the same format as the KV cache (both follow the
+        // caller's kv_fp8); a checkpoint that asks for different formats cannot be honoured.
+        if (cfg_.dsa_fp8_specified && cfg_.dsa_fp8_indexer != cfg_.dsa_fp8_kv_cache) {
+            err = "mistral_large5: dsa_fp8_indexer != dsa_fp8_kv_cache is not supported";
+            return SPULE_ERR_UNSUPPORTED_MODEL;
+        }
+        if (expect_mtp && archive.find("mtp.fc.trellis") == nullptr) {
+            err = "mistral_large5: the MTP drafter needs the EXL3-requantized MTP layer (M7.5); load with enable_mtp=0";
+            return SPULE_ERR_UNSUPPORTED_MODEL;
+        }
+        if (cfg_.has_vision && cfg.enable_vision != 0u) {
+            err = "mistral_large5: the F16 vision tower is not wired yet (M7.6); load with enable_vision=0";
+            return SPULE_ERR_UNSUPPORTED_MODEL;
+        }
     }
     loader::Exl3ModelInventory inv;
     if (!loader::build_exl3_inventory(archive, inv, err)) {
@@ -1428,7 +1444,9 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
                upload_f32_vec(pfx + ".mixer.indexer_q_input_norm.bias", D, w.idx_q_in_norm_b) &&
                upload_f32_vec(pfx + ".mixer.indexer_k_norm.weight", idx_d, w.idx_k_norm_w) &&
                upload_f32_vec(pfx + ".mixer.indexer_k_norm.bias", idx_d, w.idx_k_norm_b) &&
-               upload_f16_mat(pfx + ".mixer.indexer_wq_b.weight", idx_h * idx_d, D, w.idx_wq_b_f16) &&
+               (dense_map.count(pfx + ".mixer.indexer_wq_b") > 0
+                    ? prepare_dense(pfx + ".mixer.indexer_wq_b", w.idx_wq_b, shard_rep)
+                    : upload_f16_mat(pfx + ".mixer.indexer_wq_b.weight", idx_h * idx_d, D, w.idx_wq_b_f16)) &&
                upload_f16_mat(pfx + ".mixer.indexer_wk.weight", idx_d, D, w.idx_wk_f16) &&
                upload_f16_mat(pfx + ".mixer.indexer_weights_proj.weight", idx_h, D, w.idx_wproj_f16);
     };
@@ -1489,16 +1507,30 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
             break;
         }
     }
-    if (!emb_spec) {
-        err = cfg_.dialect == loader::ConfigDialect::MistralLarge5
-                  ? "mistral_large5: BF16 token embedding is not supported yet (M7.2)"
-                  : "missing quantized embedding model.language_model.embed_tokens";
+    if (emb_spec) {
+        if (!kernels::upload_exl3_embed(*emb_spec, stream_, embed_, err)) {
+            return SPULE_ERR_HIP;
+        }
+        weight_bytes_ += emb_spec->trellis->nbytes + emb_spec->signs->nbytes;
+    } else if (cfg_.dialect == loader::ConfigDialect::MistralLarge5) {
+        // NemoChonk-Flash keeps the token embedding in BF16 (replicated on every rank, 2.75 GiB).
+        const loader::TensorView* table = archive.find("model.language_model.embed_tokens.weight");
+        if (table == nullptr) {
+            err = "missing token embedding model.language_model.embed_tokens.weight";
+            return SPULE_ERR_UNSUPPORTED_MODEL;
+        }
+        if (!kernels::validate_bf16_embed(*table, cfg_.vocab_size, cfg_.hidden_size, err)) {
+            return SPULE_ERR_UNSUPPORTED_MODEL;
+        }
+        if (!kernels::upload_bf16_embed(*table, cfg_.vocab_size, cfg_.hidden_size, stream_, embed_, err)) {
+            return SPULE_ERR_HIP;
+        }
+        weight_bytes_ += table->nbytes;
+        if (drop_pagecache) archive.release_pages(*table);
+    } else {
+        err = "missing quantized embedding model.language_model.embed_tokens";
         return SPULE_ERR_UNSUPPORTED_MODEL;
     }
-    if (!kernels::upload_exl3_embed(*emb_spec, stream_, embed_, err)) {
-        return SPULE_ERR_HIP;
-    }
-    weight_bytes_ += emb_spec->trellis->nbytes + emb_spec->signs->nbytes;
 
     if (!upload_hc_reader("model.language_model.wide_residual_readout.read_logit", d_final_read_w_) ||
         !upload_f32_vec("model.language_model.norm.weight", cfg_.hidden_size, d_final_norm_)) {
@@ -1613,6 +1645,10 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
     // 3. Optional single-stream MTP layer (mtp.layers.0).
     mtp_dense_bytes_ = 0;
     mtp_routed_per_tok_bytes_ = 0;
+    if (expect_mtp && cfg_.dialect == loader::ConfigDialect::MistralLarge5 && dense_map.count("mtp.fc") == 0) {
+        err = "mistral_large5: mtp.fc is not an EXL3 linear the inventory accepts; load with enable_mtp=0";
+        return SPULE_ERR_UNSUPPORTED_MODEL;
+    }
     if (expect_mtp && dense_map.count("mtp.fc") > 0) {
         const uint64_t wb_before_mtp = weight_bytes_;
         const std::string mpfx = "mtp.layers.0";
@@ -1876,7 +1912,8 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
                 if (!query_ws(L.mqa.q_proj, d_cur_, d_mqa_q_, r, Di, q_mqa) ||
                     !query_ws(L.mqa.k_proj, d_cur_, d_mqa_k_, r, Di, kv_mqa) ||
                     !query_ws(L.mqa.v_proj, d_cur_, d_mqa_v_, r, Di, kv_mqa) ||
-                    !query_ws(L.mqa.o_proj, d_mqa_out_, d_upd_, r, q_mqa, Di)) {
+                    !query_ws(L.mqa.o_proj, d_mqa_out_, d_upd_, r, q_mqa, Di) ||
+                    !query_ws(L.mqa.idx_wq_b, d_tmp_d_, d_idx_q_, r, Di, static_cast<int>(cfg_.dsa_n_heads * cfg_.dsa_head_dim))) {
                     return false;
                 }
             }
@@ -1899,7 +1936,8 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
                 !query_ws(mtp_.mqa.q_proj, d_cur_, d_mqa_q_, r, Di, q_mqa) ||
                 !query_ws(mtp_.mqa.k_proj, d_cur_, d_mqa_k_, r, Di, kv_mqa) ||
                 !query_ws(mtp_.mqa.v_proj, d_cur_, d_mqa_v_, r, Di, kv_mqa) ||
-                !query_ws(mtp_.mqa.o_proj, d_mqa_out_, d_upd_, r, q_mqa, Di)) {
+                !query_ws(mtp_.mqa.o_proj, d_mqa_out_, d_upd_, r, q_mqa, Di) ||
+                !query_ws(mtp_.mqa.idx_wq_b, d_tmp_d_, d_idx_q_, r, Di, static_cast<int>(cfg_.dsa_n_heads * cfg_.dsa_head_dim))) {
                 return false;
             }
             if (mtp_.is_moe) {
@@ -1988,6 +2026,19 @@ bool NemoChonkEngine::ensure_idx_scores_cap(size_t need_floats, std::string& err
     d_idx_scores_ = static_cast<float*>(raw);
     idx_scores_cap_floats_ = need_floats;
     pool_bytes_ += bytes;
+    return true;
+}
+
+bool NemoChonkEngine::run_idx_q_proj(const MqaLayerWeights& w, int rows, std::string& err) {
+    const int D = static_cast<int>(cfg_.hidden_size);
+    const int out = static_cast<int>(cfg_.dsa_n_heads * cfg_.dsa_head_dim);
+    if (w.idx_wq_b) {
+        return run_dense_exl3(w.idx_wq_b, d_tmp_d_, d_idx_q_, rows, D, out, err);
+    }
+    if (!kernels::launch_f16_linear(w.idx_wq_b_f16, d_tmp_d_, d_idx_q_, rows, D, out, false, stream_)) {
+        err = "indexer q projection (F16) failed";
+        return false;
+    }
     return true;
 }
 
@@ -2962,7 +3013,8 @@ bool NemoChonkEngine::ensure_decode_plans(int n_tokens, bool all_logits, std::st
             if (!ensure_plan(L.mqa.q_proj, d_cur_, d_mqa_q_, n_tokens, D, q_mqa, 0.0f, aux_ok) ||
                 !ensure_plan(L.mqa.k_proj, d_cur_, d_mqa_k_, n_tokens, D, kv_mqa) ||
                 !ensure_plan(L.mqa.v_proj, d_cur_, d_mqa_v_, n_tokens, D, kv_mqa) ||
-                !ensure_plan(L.mqa.o_proj, d_mqa_out_, d_upd_, n_tokens, q_mqa, D)) {
+                !ensure_plan(L.mqa.o_proj, d_mqa_out_, d_upd_, n_tokens, q_mqa, D) ||
+                !ensure_plan(L.mqa.idx_wq_b, d_tmp_d_, d_idx_q_, n_tokens, D, static_cast<int>(cfg_.dsa_n_heads * cfg_.dsa_head_dim))) {
                 return false;
             }
         }
@@ -3010,7 +3062,9 @@ bool NemoChonkEngine::ensure_decode_plans(int n_tokens, bool all_logits, std::st
             !ensure_plan(mtp_.mqa.q_proj, d_cur_, d_mqa_q_, 1, D, q_mqa, 0.0f, aux_ok) ||
             !ensure_plan(mtp_.mqa.k_proj, d_cur_, d_mqa_k_, 1, D, kv_mqa) ||
             !ensure_plan(mtp_.mqa.v_proj, d_cur_, d_mqa_v_, 1, D, kv_mqa) ||
-            !ensure_plan(mtp_.mqa.o_proj, d_mqa_out_, d_upd_, 1, q_mqa, D)) {
+            !ensure_plan(mtp_.mqa.o_proj, d_mqa_out_, d_upd_, 1, q_mqa, D) ||
+            !ensure_plan(mtp_.mqa.idx_wq_b, d_tmp_d_, d_idx_q_, 1, D,
+                         static_cast<int>(cfg_.dsa_n_heads * cfg_.dsa_head_dim))) {
             return false;
         }
         if (mtp_.is_moe) {
@@ -3600,13 +3654,19 @@ bool NemoChonkEngine::run_mqa_block(
     if (sparse_n > 0) {
         const float* sx = d_x + static_cast<size_t>(dense_n) * D;
         if (!kernels::launch_layernorm(sx, w.idx_q_in_norm_w, w.idx_q_in_norm_b, d_tmp_d_,
-                                       sparse_n, D, dsa_eps, stream_) ||
-            !kernels::launch_f16_linear(w.idx_wq_b_f16, d_tmp_d_, d_idx_q_,
-                                        sparse_n, D, idx_h * idx_d, false, stream_) ||
-            !kernels::launch_f16_linear(w.idx_wproj_f16, sx, d_idx_w_,
+                                       sparse_n, D, dsa_eps, stream_)) {
+            prof_end();
+            err = "DSA indexer Q layernorm failed";
+            return false;
+        }
+        if (!run_idx_q_proj(w, sparse_n, err)) {
+            prof_end();
+            return false;
+        }
+        if (!kernels::launch_f16_linear(w.idx_wproj_f16, sx, d_idx_w_,
                                         sparse_n, D, idx_h, false, stream_)) {
             prof_end();
-            err = "DSA indexer Q/weight projections failed";
+            err = "DSA indexer weight projection failed";
             return false;
         }
         if (static_cast<size_t>(stride) > idx_scores_cap_floats_) {
@@ -4220,7 +4280,7 @@ bool NemoChonkEngine::forward_trunk_chunk(
     const float clamp_scale = static_cast<float>(cfg_.squared_relu_tanh_clamp_scale);
     const int pos0 = static_cast<int>(session.pos);
 
-    const bool use_bf16_streams = (n_tokens > kMaxVerifyTokens) && ((D & 7) == 0) && (D <= 4096);
+    const bool use_bf16_streams = (n_tokens > kMaxVerifyTokens) && ((D & 7) == 0) && (D <= kernels::kHcBf16MaxHidden);
     uint16_t* d_streams_bf16 = reinterpret_cast<uint16_t*>(d_streams_);
 
     if (!trunk_prologue(host_tokens, n_tokens, use_bf16_streams, img_spans, n_img_spans,
@@ -4527,7 +4587,7 @@ bool NemoChonkEngine::alloc_chunk_scratch(size_t N, std::string& err) {
     const size_t mqa_kv_dim = static_cast<size_t>(cfg_.num_key_value_heads) * cfg_.head_dim;
     const size_t max_ff = std::max(local_n_ff_, local_moe_h_);
 
-    const bool bf16_streams_ok = ((D & 7u) == 0u) && (D <= 4096u);
+    const bool bf16_streams_ok = ((D & 7u) == 0u) && (D <= static_cast<uint32_t>(kernels::kHcBf16MaxHidden));
     const size_t streams_floats = bf16_streams_ok
         ? std::max<size_t>((N * 3u * D + 1u) / 2u, static_cast<size_t>(kMaxVerifyTokens) * 3u * D)
         : (N * 3u * D);
@@ -4718,7 +4778,7 @@ bool NemoChonkEngine::dmb_advance(DmbMicro& m, NemoChonkSession& session, std::s
     const int latent = static_cast<int>(cfg_.moe_expert_latent_dim);
     const int n = m.n;
     const size_t rows_d = static_cast<size_t>(n) * static_cast<size_t>(D);
-    const bool use_bf16_streams = (n > kMaxVerifyTokens) && ((D & 7) == 0) && (D <= 4096);
+    const bool use_bf16_streams = (n > kMaxVerifyTokens) && ((D & 7) == 0) && (D <= kernels::kHcBf16MaxHidden);
     uint16_t* d_streams_bf16 = reinterpret_cast<uint16_t*>(d_streams_);
     hipEvent_t ev_own = ev_dmb_step_[m.is_b ? 1 : 0];
     hipEvent_t ev_other = ev_dmb_step_[m.is_b ? 0 : 1];
@@ -4932,7 +4992,7 @@ bool NemoChonkEngine::forward_trunk_dmb(NemoChonkSession& session,
             }
             prologue_tokens = nullptr;
         }
-        const bool use_bf16_streams = (m.n > kMaxVerifyTokens) && ((D & 7) == 0) && (D <= 4096);
+        const bool use_bf16_streams = (m.n > kMaxVerifyTokens) && ((D & 7) == 0) && (D <= kernels::kHcBf16MaxHidden);
         if (!trunk_prologue(prologue_tokens, m.n, use_bf16_streams, img_spans, n_img_spans,
                             chunk_off + static_cast<size_t>(m.row0), err) ||
             !dmb_advance(m, session, err)) {
@@ -5204,12 +5264,14 @@ bool NemoChonkEngine::forward_mtp_greedy(
     const int32_t* topk_ptr = nullptr;
     if (stride > mtp_topk) {
         if (!kernels::launch_layernorm(d_cur_, mtp_.mqa.idx_q_in_norm_w, mtp_.mqa.idx_q_in_norm_b,
-                                       d_tmp_d_, 1, D, dsa_eps, stream_) ||
-            !kernels::launch_f16_linear(mtp_.mqa.idx_wq_b_f16, d_tmp_d_, d_idx_q_,
-                                        1, D, idx_h * idx_d, false, stream_) ||
-            !kernels::launch_f16_linear(mtp_.mqa.idx_wproj_f16, d_cur_, d_idx_w_,
+                                       d_tmp_d_, 1, D, dsa_eps, stream_)) {
+            err = "MTP DSA indexer Q layernorm failed";
+            return finish(false);
+        }
+        if (!run_idx_q_proj(mtp_.mqa, 1, err)) return finish(false);
+        if (!kernels::launch_f16_linear(mtp_.mqa.idx_wproj_f16, d_cur_, d_idx_w_,
                                         1, D, idx_h, false, stream_)) {
-            err = "MTP DSA indexer Q/weight projections failed";
+            err = "MTP DSA indexer weight projection failed";
             return finish(false);
         }
         if (static_cast<size_t>(stride) > idx_scores_cap_floats_) {

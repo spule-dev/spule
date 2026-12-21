@@ -41,6 +41,7 @@ struct MqaLayerWeights {
     float* idx_k_norm_w = nullptr;
     float* idx_k_norm_b = nullptr;
     uint16_t* idx_wq_b_f16 = nullptr;
+    strix_weights idx_wq_b = nullptr;  // EXL3 (NemoChonk-Flash), replicated; set instead of idx_wq_b_f16
     uint16_t* idx_wk_f16 = nullptr;
     uint16_t* idx_wproj_f16 = nullptr;
 };
@@ -383,6 +384,9 @@ private:
                         bool allow_plan = true,
                         float beta = 0.0f,
                         bool on_aux = false);
+
+    // Indexer query projection [rows, D] (d_tmp_d_) -> [rows, heads * head_dim] (d_idx_q_), F16 or EXL3.
+    bool run_idx_q_proj(const MqaLayerWeights& w, int rows, std::string& err);
 
     bool all_reduce_pair_checked(float* a,
                                  size_t na,

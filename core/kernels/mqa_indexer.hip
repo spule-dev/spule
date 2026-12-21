@@ -5,6 +5,7 @@
 // Copyright (c) 2026 NemoChonk Gufo Extension Contributors).
 
 #include "kernels/mqa_indexer.hpp"
+#include "kernels/fp8_scale.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -22,7 +23,7 @@ namespace {
 
 constexpr int kMqaDim = 256;
 constexpr int kMqaElemPerLane = kMqaDim / 32;  // 8
-constexpr float kFp8E4m3Max = 448.0f;
+constexpr float kFp8E4m3Max = kFp8E4m3MaxValue;  // fp8_scale.hpp
 constexpr float kFp8IdxAmaxFloor = 1e-10f;
 
 __device__ __forceinline__ float wave32_sum(float v) {
@@ -1188,12 +1189,7 @@ __device__ __forceinline__ void ue8m0_from_amax(float amax,
                                                 float amax_floor,
                                                 float* scale_out,
                                                 float* qscale_out) {
-    const float a = fmaxf(amax, amax_floor);
-    const float raw = a * (1.0f / kFp8E4m3Max);
-    const std::uint32_t sbits = (__float_as_uint(raw) + 0x007FFFFFu) & 0x7F800000u;
-    const float sc = __uint_as_float(sbits);
-    *scale_out = sc;
-    *qscale_out = (sc == 0.0f) ? 0.0f : (1.0f / sc);
+    ue8m0_scale_from_amax(amax, amax_floor, scale_out, qscale_out);
 }
 
 __device__ __forceinline__ std::uint8_t f32_to_e4m3_byte(float x) {
