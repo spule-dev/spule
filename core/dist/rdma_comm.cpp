@@ -510,6 +510,7 @@ public:
         wire_bf16_ = cfg.wire_bf16 && !env_flag_enabled("SPULE_RDMA_FP32", false);
         use_doorbell_ = !cfg.force_host_sync && !env_flag_enabled("SPULE_RDMA_HOST_SYNC", false);
         use_stream_ = env_flag_enabled("SPULE_RDMA_STREAM", true);
+        doorbell_send_wait_ = env_flag_enabled("SPULE_RDMA_SEND_WAIT", false);
 
         std::string dev_override = cfg.device_override;
         if (dev_override.empty()) {
@@ -1332,6 +1333,8 @@ public:
         stat_ar_first_ns_.store(0u, std::memory_order_relaxed);
         stat_ar_gpu_ns_.store(0u, std::memory_order_relaxed);
         stat_ar_net_ns_.store(0u, std::memory_order_relaxed);
+        stat_ar_recv_ns_.store(0u, std::memory_order_relaxed);
+        stat_ar_send_ns_.store(0u, std::memory_order_relaxed);
         stat_hc_calls_.store(0u, std::memory_order_relaxed);
         stat_hc_ns_.store(0u, std::memory_order_relaxed);
     }
@@ -1348,6 +1351,10 @@ public:
             static_cast<double>(stat_ar_gpu_ns_.load(std::memory_order_relaxed)) / 1e6;
         s.all_reduce_net_ms =
             static_cast<double>(stat_ar_net_ns_.load(std::memory_order_relaxed)) / 1e6;
+        s.all_reduce_recv_ms =
+            static_cast<double>(stat_ar_recv_ns_.load(std::memory_order_relaxed)) / 1e6;
+        s.all_reduce_send_ms =
+            static_cast<double>(stat_ar_send_ns_.load(std::memory_order_relaxed)) / 1e6;
         s.host_collective_calls = stat_hc_calls_.load(std::memory_order_relaxed);
         s.host_collective_ms =
             static_cast<double>(stat_hc_ns_.load(std::memory_order_relaxed)) / 1e6;
@@ -1742,6 +1749,7 @@ private:
         uint64_t send_hi = 0ull;
         uint64_t recv_hi = 0ull;
         uint64_t last_active_ns = now_ns();
+        uint64_t t_req[kRingSlots] = {};  // request time per ring slot, for the send-time stat
         constexpr uint64_t kSpinWindowNs = 50ull * 1000000ull;  // stay hot 50 ms after last op
 
         while (!stop_proxy_.load(std::memory_order_acquire) &&
@@ -1759,6 +1767,7 @@ private:
             }
 
             const uint64_t t0 = now_ns();
+            t_req[static_cast<uint32_t>(req) & kRingMask] = t0;
             const uint32_t op_kind = __atomic_load_n(&doorbell_host_->op_kind, __ATOMIC_RELAXED);
             const uint32_t n_elems = __atomic_load_n(&doorbell_host_->n_elems, __ATOMIC_RELAXED);
             const size_t bytes = static_cast<size_t>(n_elems) * ((op_kind == 0u) ? 2u : 4u);
@@ -1800,8 +1809,14 @@ private:
             }
 
             const uint64_t deadline = t0 + static_cast<uint64_t>(timeout_ms_) * 1000000ull;
+            // The GPU packs request req + 1 into the slot that request req + 1 - kRingSlots used, so
+            // its write must have completed before done_seq = req is published. The write of req
+            // itself may still be in flight: the peer's data is all this request needs.
+            const uint64_t send_need =
+                doorbell_send_wait_ ? req : ((req >= kRingSlots - 1u) ? req - (kRingSlots - 1u) : 0ull);
             bool ok = true;
-            while (send_hi < req || recv_hi < req) {
+            bool recv_noted = (recv_hi >= req);
+            while (send_hi < send_need || recv_hi < req) {
                 if (stop_proxy_.load(std::memory_order_acquire) ||
                     failed_.load(std::memory_order_acquire)) {
                     ok = false;
@@ -1834,6 +1849,9 @@ private:
                             break;
                         }
                         send_hi = wc.wr_id;
+                        stat_ar_send_ns_.fetch_add(
+                            now_ns() - t_req[static_cast<uint32_t>(send_hi) & kRingMask],
+                            std::memory_order_relaxed);
                     } else if (wc.opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
                         const uint32_t got_imm = ntohl(wc.imm_data);
                         const uint32_t exp_imm = static_cast<uint32_t>(recv_hi + 1ull);
@@ -1861,7 +1879,11 @@ private:
                     }
                 }
                 if (!ok) break;
-                if (send_hi < req || recv_hi < req) {
+                if (!recv_noted && recv_hi >= req) {
+                    recv_noted = true;
+                    stat_ar_recv_ns_.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+                }
+                if (send_hi < send_need || recv_hi < req) {
                     if (now_ns() >= deadline) {
                         std::fprintf(stderr,
                                      "spule rdma[rank=%u]: doorbell timeout req=%llu send_hi=%llu recv_hi=%llu\n",
@@ -1986,6 +2008,10 @@ private:
     uint32_t num_rails_ = 1u;
     bool wire_bf16_ = true;
     bool use_doorbell_ = true;
+    // Doorbell AllReduce: hold done_seq until this rank's own RDMA write has completed (the old
+    // behaviour, one extra ACK round trip per call). By default only the peer's data and the
+    // completion of the write that last used the next ring slot are waited for.
+    bool doorbell_send_wait_ = false;
     std::string dev_name_;
     int gid_index_[kMaxRails] = {-1, -1};
 
@@ -2029,6 +2055,8 @@ private:
     std::atomic<uint64_t> stat_ar_first_ns_{0};
     std::atomic<uint64_t> stat_ar_gpu_ns_{0};
     std::atomic<uint64_t> stat_ar_net_ns_{0};
+    std::atomic<uint64_t> stat_ar_recv_ns_{0};
+    std::atomic<uint64_t> stat_ar_send_ns_{0};
     std::atomic<uint64_t> stat_hc_calls_{0};
     std::atomic<uint64_t> stat_hc_ns_{0};
 };

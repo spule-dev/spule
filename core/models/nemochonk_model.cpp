@@ -567,13 +567,15 @@ void NemoChonkEngine::telem_print_and_reset() {
         const auto cs = comm_->stats();
         std::printf(
             "telemetry[tp=%u rank=%u %s wire=%s]: eff_bw_agg=%.1fGB/s "
-            "ar_calls=%llu (%.1f/st) ar_wait=%.2fms/st ar_KB=%.1fKB/st "
-            "hc_calls=%llu hc_ms=%.2fms/st\n",
+            "ar_calls=%llu (%.1f/st) ar_wait=%.2fms/st (recv=%.1fus send=%.1fus per call) "
+            "ar_KB=%.1fKB/st hc_calls=%llu hc_ms=%.2fms/st\n",
             tp_size_, tp_rank_, comm_->backend_name(), rdma_wire_bf16_ ? "bf16" : "fp32",
             eff_bw * static_cast<double>(tp_size_),
             static_cast<unsigned long long>(cs.all_reduce_calls),
             static_cast<double>(cs.all_reduce_calls) / steps,
             cs.all_reduce_wait_ms / steps,
+            cs.all_reduce_calls ? cs.all_reduce_recv_ms * 1000.0 / static_cast<double>(cs.all_reduce_calls) : 0.0,
+            cs.all_reduce_calls ? cs.all_reduce_send_ms * 1000.0 / static_cast<double>(cs.all_reduce_calls) : 0.0,
             static_cast<double>(cs.all_reduce_bytes) / (steps * 1024.0),
             static_cast<unsigned long long>(cs.host_collective_calls),
             cs.host_collective_ms / steps);
