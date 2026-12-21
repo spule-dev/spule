@@ -8,6 +8,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "loader/exl3_loader.hpp"
@@ -15,6 +16,7 @@
 #include "loader/hf_config.hpp"
 #include "loader/json_lite.hpp"
 #include "loader/safetensors_mmap.hpp"
+#include "loader/staged_upload.hpp"
 
 #define SPULE_CHECK(expr)                                                         \
     do {                                                                          \
@@ -227,6 +229,67 @@ int main() {
     SPULE_CHECK(archive.shard_count() == 2);
     const size_t expected_total = 2 * 4 + 2 + 2 + 8 * 2 * 4;
     SPULE_CHECK(archive.tensors().size() == expected_total);
+
+    // read_mapped(): ranges inside a mapped shard come back through pread() (counted in rchar),
+    // byte-identical to the mapping; other host memory is copied.
+    {
+        auto rchar = []() -> long long {
+            std::ifstream io("/proc/self/io");
+            std::string key;
+            long long v = -1;
+            while (io >> key >> v) {
+                if (key == "rchar:") return v;
+            }
+            return -1;
+        };
+        const auto* emb_t = archive.find("model.language_model.embed_tokens.trellis");
+        SPULE_CHECK(emb_t != nullptr && emb_t->nbytes == 16u * 1164u * 2u);
+        const size_t offs[3] = {0, 1, 4093};
+        for (size_t off : offs) {
+            const size_t n = emb_t->nbytes - off - 3;
+            std::vector<uint8_t> got(n, 0);
+            const long long before = rchar();
+            SPULE_CHECK(spule::loader::read_mapped(got.data(), emb_t->data + off, n, err));
+            const long long after = rchar();
+            SPULE_CHECK(std::memcmp(got.data(), emb_t->data + off, n) == 0);
+            SPULE_CHECK(before < 0 || after - before >= static_cast<long long>(n));
+        }
+        std::vector<uint8_t> heap(100, 0x5A), dst(100, 0);
+        SPULE_CHECK(spule::loader::read_mapped(dst.data(), heap.data(), heap.size(), err));
+        SPULE_CHECK(dst == heap);
+
+        // Two engines may load at the same time in one process (the in-process TP=2 tests): each
+        // loading thread must get its own uploader (bounce slots, span buffer, pinned scratch,
+        // release()), and read_mapped() must stay correct while two threads read concurrently.
+        // Constructing an uploader makes no HIP call.
+        spule::loader::StagedUploader* up_main = &spule::loader::staged_uploader();
+        SPULE_CHECK(up_main == &spule::loader::staged_uploader());
+        spule::loader::StagedUploader* up_thread[2] = {nullptr, nullptr};
+        bool reads_ok[2] = {false, false};
+        {
+            std::vector<std::thread> threads;
+            for (int t = 0; t < 2; ++t) {
+                threads.emplace_back([&, t]() {
+                    up_thread[t] = &spule::loader::staged_uploader();
+                    bool ok = up_thread[t] == &spule::loader::staged_uploader();
+                    std::string terr;
+                    for (int it = 0; it < 64 && ok; ++it) {
+                        const size_t off = static_cast<size_t>((it * 37 + t * 11) % 512);
+                        const size_t n = emb_t->nbytes - off - static_cast<size_t>(it % 7);
+                        std::vector<uint8_t> got(n, 0);
+                        ok = spule::loader::read_mapped(got.data(), emb_t->data + off, n, terr) &&
+                             std::memcmp(got.data(), emb_t->data + off, n) == 0;
+                    }
+                    reads_ok[t] = ok;
+                });
+            }
+            for (auto& th : threads) th.join();
+        }
+        SPULE_CHECK(reads_ok[0] && reads_ok[1]);
+        SPULE_CHECK(up_thread[0] != nullptr && up_thread[1] != nullptr);
+        SPULE_CHECK(up_thread[0] != up_thread[1]);
+        SPULE_CHECK(up_thread[0] != up_main && up_thread[1] != up_main);
+    }
 
     spule::loader::Exl3ModelInventory inv;
     SPULE_CHECK(spule::loader::build_exl3_inventory(archive, inv, err));

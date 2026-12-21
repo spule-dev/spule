@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace spule::loader {
 
@@ -47,14 +48,23 @@ private:
     int next_ = 0;
     void* scratch_ = nullptr;
     size_t scratch_bytes_ = 0;
+    std::vector<unsigned char> span_;  // a strided source range, read whole before packing its rows
 };
 
-// Asks the kernel to read [p, p + bytes) of a mapped file ahead (MADV_WILLNEED). Without it, a copy
-// out of a cold mapping faults page by page: a sliced (column-shard) read defeats the readahead and
-// the load runs at ≈ 30 MB/s instead of disk speed.
-void prefetch_mapped(const void* p, size_t bytes) noexcept;
+// Bulk reads out of the mapped checkpoint use pread() on the file instead of page faults on the
+// mapping. A cold load that faulted the mapping in page by page (after the kernel gave up on mmap
+// readahead) ran at ≈ 30 MB/s on one node; large reads do not depend on that heuristic.
+// The archive registers each shard's mapping and descriptor; both must stay valid until
+// unregister_mapped_file().
+void register_mapped_file(const void* base, size_t bytes, int fd) noexcept;
+void unregister_mapped_file(const void* base) noexcept;
+// dst <- src[0, bytes): pread() when src lies in a registered mapping, memcpy otherwise. False only
+// when a read fails or ends early (err says where). Thread-safe across archives; an archive must
+// not be closed while another thread reads out of it.
+bool read_mapped(void* dst, const void* src, size_t bytes, std::string& err);
 
-// The loader's uploader (loading is single-threaded per process).
+// The calling thread's uploader. Each thread gets its own, so engines may load concurrently
+// in one process (one load per thread); an uploader itself is not thread-safe.
 StagedUploader& staged_uploader();
 
 }  // namespace spule::loader

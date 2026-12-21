@@ -16,6 +16,7 @@
 #include <set>
 
 #include "loader/json_lite.hpp"
+#include "loader/staged_upload.hpp"
 #include "loader/tensor_name_map.hpp"
 
 namespace spule::loader {
@@ -164,6 +165,7 @@ void SafetensorsArchive::close() noexcept {
     owned_.clear();
     for (auto& shard : shards_) {
         if (shard.base != nullptr && shard.file_size > 0) {
+            unregister_mapped_file(shard.base);
             ::munmap(const_cast<uint8_t*>(shard.base), shard.file_size);
         }
         if (shard.fd >= 0) {
@@ -231,6 +233,8 @@ bool SafetensorsArchive::map_shard(const std::string& path,
     shards_.push_back(std::move(shard));
     guard.mapped = MAP_FAILED;
     guard.len = 0;
+    // Bulk reads (staged uploads) use pread() on this descriptor instead of faulting the mapping.
+    register_mapped_file(shards_.back().base, file_size, shards_.back().fd);
     total_mapped_bytes_ += static_cast<uint64_t>(file_size);
 
     const uint8_t* base = shards_.back().base;

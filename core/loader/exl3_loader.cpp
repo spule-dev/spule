@@ -513,11 +513,19 @@ bool prepare_dense_exl3_linear(
         trellis_bytes = static_cast<uint64_t>(n_ti) * static_cast<uint64_t>(local_row_bytes);
         trellis_buf.resize(static_cast<size_t>(trellis_bytes));
         const size_t col_byte_off = static_cast<size_t>(shard.rank) * local_row_bytes;
-        for (size_t ti = 0; ti < n_ti; ++ti) {
-            std::memcpy(
-                trellis_buf.data() + ti * local_row_bytes,
-                spec.trellis->data + ti * full_row_bytes + col_byte_off,
-                local_row_bytes);
+        // Read whole row groups (sequential, ≤ 64 MiB at a time) and keep this rank's columns.
+        const size_t rows_per_read = std::max<size_t>(1u, (size_t{64} << 20) / full_row_bytes);
+        std::vector<uint8_t> rows_buf(std::min(n_ti, rows_per_read) * full_row_bytes);
+        for (size_t t0 = 0; t0 < n_ti; t0 += rows_per_read) {
+            const size_t nr = std::min(rows_per_read, n_ti - t0);
+            if (!read_mapped(rows_buf.data(), spec.trellis->data + t0 * full_row_bytes, nr * full_row_bytes, err)) {
+                err = spec.prefix + ": " + err;
+                return false;
+            }
+            for (size_t ti = 0; ti < nr; ++ti) {
+                std::memcpy(trellis_buf.data() + (t0 + ti) * local_row_bytes,
+                            rows_buf.data() + ti * full_row_bytes + col_byte_off, local_row_bytes);
+            }
         }
         trellis_ptr = trellis_buf.data();
         svh_bytes = static_cast<uint64_t>(local_out) * sizeof(uint16_t);
@@ -552,16 +560,22 @@ bool prepare_dense_exl3_linear(
         const uint64_t staged = trellis_bytes + suh_bytes + svh_bytes + bias_region.bytes;
         auto* pin = static_cast<uint8_t*>(staged_uploader().pinned_scratch(static_cast<size_t>(staged), err));
         if (pin == nullptr) return false;
-        prefetch_mapped(trellis_ptr, static_cast<size_t>(trellis_bytes));
-        std::memcpy(pin, trellis_ptr, static_cast<size_t>(trellis_bytes));
+        // read_mapped: pread() out of the checkpoint file, memcpy for host buffers built above.
+        if (!read_mapped(pin, trellis_ptr, static_cast<size_t>(trellis_bytes), err) ||
+            !read_mapped(pin + trellis_bytes, suh_ptr, static_cast<size_t>(suh_bytes), err) ||
+            !read_mapped(pin + trellis_bytes + suh_bytes, svh_ptr, static_cast<size_t>(svh_bytes), err)) {
+            err = spec.prefix + ": " + err;
+            return false;
+        }
         trellis_ptr = pin;
-        std::memcpy(pin + trellis_bytes, suh_ptr, static_cast<size_t>(suh_bytes));
         suh_ptr = pin + trellis_bytes;
-        std::memcpy(pin + trellis_bytes + suh_bytes, svh_ptr, static_cast<size_t>(svh_bytes));
         svh_ptr = pin + trellis_bytes + suh_bytes;
         if (bias_region.bytes > 0) {
             uint8_t* b = pin + trellis_bytes + suh_bytes + svh_bytes;
-            std::memcpy(b, bias_region.data, static_cast<size_t>(bias_region.bytes));
+            if (!read_mapped(b, bias_region.data, static_cast<size_t>(bias_region.bytes), err)) {
+                err = spec.prefix + ": " + err;
+                return false;
+            }
             bias_region.data = b;
         }
     }

@@ -216,13 +216,14 @@ if(SPULE_BUILD_TESTS)
   add_test(NAME abi_contract COMMAND spule_test_abi_contract)
   set_tests_properties(abi_contract PROPERTIES LABELS cpu)
 
+  find_package(Threads REQUIRED)
   add_executable(spule_test_loader_synthetic tests/cpu/test_loader_synthetic.cpp)
   target_include_directories(spule_test_loader_synthetic
     PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/core"
       "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/include"
   )
-  target_link_libraries(spule_test_loader_synthetic PRIVATE spule_core)
+  target_link_libraries(spule_test_loader_synthetic PRIVATE spule_core Threads::Threads)
   target_compile_options(spule_test_loader_synthetic PRIVATE -Wall -Wextra -Wpedantic)
   set_target_properties(spule_test_loader_synthetic PROPERTIES
     BUILD_RPATH "${_spule_rpath}"
