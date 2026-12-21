@@ -567,15 +567,15 @@ void NemoChonkEngine::telem_print_and_reset() {
         const auto cs = comm_->stats();
         std::printf(
             "telemetry[tp=%u rank=%u %s wire=%s]: eff_bw_agg=%.1fGB/s "
-            "ar_calls=%llu (%.1f/st) ar_wait=%.2fms/st (recv=%.1fus send=%.1fus per call) "
+            "ar_calls=%llu (%.1f/st) ar_wait=%.2fms/st (doorbell recv=%.1fus send<=%.1fus per call) "
             "ar_KB=%.1fKB/st hc_calls=%llu hc_ms=%.2fms/st\n",
             tp_size_, tp_rank_, comm_->backend_name(), rdma_wire_bf16_ ? "bf16" : "fp32",
             eff_bw * static_cast<double>(tp_size_),
             static_cast<unsigned long long>(cs.all_reduce_calls),
             static_cast<double>(cs.all_reduce_calls) / steps,
             cs.all_reduce_wait_ms / steps,
-            cs.all_reduce_calls ? cs.all_reduce_recv_ms * 1000.0 / static_cast<double>(cs.all_reduce_calls) : 0.0,
-            cs.all_reduce_calls ? cs.all_reduce_send_ms * 1000.0 / static_cast<double>(cs.all_reduce_calls) : 0.0,
+            cs.all_reduce_doorbell_calls ? cs.all_reduce_recv_ms * 1000.0 / static_cast<double>(cs.all_reduce_doorbell_calls) : 0.0,
+            cs.all_reduce_doorbell_calls ? cs.all_reduce_send_ms * 1000.0 / static_cast<double>(cs.all_reduce_doorbell_calls) : 0.0,
             static_cast<double>(cs.all_reduce_bytes) / (steps * 1024.0),
             static_cast<unsigned long long>(cs.host_collective_calls),
             cs.host_collective_ms / steps);
@@ -5069,6 +5069,10 @@ bool NemoChonkEngine::forward_mtp_greedy(
     };
 
     // The previous user of h_pin_ synchronized the stream, so the slot is free.
+    if (h_pin_ == nullptr) {
+        err = "MTP greedy: pinned staging not allocated";
+        return finish(false);
+    }
     h_pin_->token = token;
     if (hipMemcpyAsync(d_tokens_, &h_pin_->token, sizeof(uint32_t),
                        hipMemcpyHostToDevice, stream_) != hipSuccess) {
@@ -5243,14 +5247,23 @@ bool NemoChonkEngine::read_argmax_conf_batch(
     };
     ShardArgmax mine[kMaxVerifyTokens];
     ShardArgmax gathered[2 * kMaxVerifyTokens];
+    // Desync tripwire: both ranks must be at the same gather with the same row count. With local
+    // MTP decisions a divergence would otherwise surface only as a doorbell timeout.
+    const uint32_t tag = 0xA5000000u | (static_cast<uint32_t>(n_rows) << 16) |
+                         static_cast<uint32_t>(argmax_gather_seq_++ & 0xFFFFu);
     for (int i = 0; i < n_rows; ++i) {
         const uint32_t lid = static_cast<uint32_t>(std::max<int32_t>(0, local_ids[i]));
-        mine[i] = ShardArgmax{vocab_offset_ + lid, local_max[i], local_sum[i], 0u};
+        mine[i] = ShardArgmax{vocab_offset_ + lid, local_max[i], local_sum[i], tag};
     }
     const SpuleStatus st = comm_->all_gather_host(
         mine, gathered, static_cast<size_t>(n_rows) * sizeof(ShardArgmax));
     if (st != SPULE_OK) {
         err = "distributed argmax all_gather_host failed";
+        return false;
+    }
+    if (gathered[0].pad != tag || gathered[n_rows].pad != tag) {
+        err = "TP rank desync at distributed argmax (rank0 tag=" + std::to_string(gathered[0].pad) +
+              ", rank1 tag=" + std::to_string(gathered[n_rows].pad) + ")";
         return false;
     }
     for (int i = 0; i < n_rows; ++i) {
@@ -7147,12 +7160,19 @@ SpuleStatus NemoChonkEngine::decode_step(
 
     // TP: every rank gets the same merged arg-max and confidence, so with equal cost parameters
     // each rank reaches the same keep/more decision without a per-draft broadcast. Checked once.
+    // The decision must only read rank-identical host data such as the gathered shard stats:
+    // "replicated" device tensors differ in the last bits (bf16 wire AllReduce adds own fp32 to
+    // the peer's bf16), so a local decision on them could split the ranks.
     if (mtp_adaptive_ && tp_size_ > 1u && mtp_local_decision_ < 0) {
         struct CostSig {
             float row_cost[kMaxVerifyTokens];
             float step_cost;
             float gamma;
             uint32_t flags;
+            // Results of the math the decision runs on (exp in the arg-max merge, pow in the cost
+            // model), from runtime inputs: different builds or libm on the two nodes show up here.
+            float canary_exp;
+            float canary_pow;
             uint32_t pad;
         };
         CostSig mine{};
@@ -7160,15 +7180,23 @@ SpuleStatus NemoChonkEngine::decode_step(
         mine.step_cost = mtp_cost_.step_cost;
         mine.gamma = mtp_cost_.gamma;
         const char* bc = std::getenv("SPULE_MTP_DECISION_BCAST");
-        const bool force_bcast = bc != nullptr && bc[0] != '\0' && bc[0] != '0';
+        const bool force_bcast = bc != nullptr && bc[0] != '\0' && std::strcmp(bc, "0") != 0 &&
+                                 std::strcmp(bc, "false") != 0 && std::strcmp(bc, "FALSE") != 0;
         mine.flags = (q1s_head_.ready() ? 1u : 0u) | (force_bcast ? 2u : 0u);
+        volatile float canary_in = 0.8317f;
+        const float cin = canary_in;
+        mine.canary_exp = std::exp(-cin * 7.3f);
+        mine.canary_pow = std::pow(cin, mtp_cost_.gamma);
         CostSig all[2] = {};
-        if (tp_size_ != 2u || comm_->all_gather_host(&mine, all, sizeof(CostSig)) != SPULE_OK) {
+        if (tp_size_ != 2u) {
+            mtp_local_decision_ = 0;
+        } else if (comm_->all_gather_host(&mine, all, sizeof(CostSig)) != SPULE_OK) {
             err = "TP adaptive MTP cost parameter check failed";
             return fail_hip();
+        } else {
+            const bool same = std::memcmp(&all[0], &all[1], sizeof(CostSig)) == 0;
+            mtp_local_decision_ = (same && !force_bcast) ? 1 : 0;
         }
-        const bool same = std::memcmp(&all[0], &all[1], sizeof(CostSig)) == 0;
-        mtp_local_decision_ = (same && !force_bcast) ? 1 : 0;
     }
     const bool decide_local = tp_size_ <= 1u || mtp_local_decision_ == 1;
 

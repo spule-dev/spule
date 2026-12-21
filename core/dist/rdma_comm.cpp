@@ -1334,6 +1334,7 @@ public:
         stat_ar_gpu_ns_.store(0u, std::memory_order_relaxed);
         stat_ar_net_ns_.store(0u, std::memory_order_relaxed);
         stat_ar_recv_ns_.store(0u, std::memory_order_relaxed);
+        stat_ar_db_calls_.store(0u, std::memory_order_relaxed);
         stat_ar_send_ns_.store(0u, std::memory_order_relaxed);
         stat_hc_calls_.store(0u, std::memory_order_relaxed);
         stat_hc_ns_.store(0u, std::memory_order_relaxed);
@@ -1342,6 +1343,7 @@ public:
     CommStats stats() const noexcept override {
         CommStats s{};
         s.all_reduce_calls = stat_ar_calls_.load(std::memory_order_relaxed);
+        s.all_reduce_doorbell_calls = stat_ar_db_calls_.load(std::memory_order_relaxed);
         s.all_reduce_bytes = stat_ar_bytes_.load(std::memory_order_relaxed);
         s.all_reduce_wait_ms =
             static_cast<double>(stat_ar_wait_ns_.load(std::memory_order_relaxed)) / 1e6;
@@ -1751,11 +1753,71 @@ private:
         uint64_t last_active_ns = now_ns();
         uint64_t t_req[kRingSlots] = {};  // request time per ring slot, for the send-time stat
         constexpr uint64_t kSpinWindowNs = 50ull * 1000000ull;  // stay hot 50 ms after last op
+        // Drain up to 4 doorbell completions. `req` is only used in error messages.
+        auto poll_cq = [&](uint64_t req) -> bool {
+            ibv_wc wcs[4];
+            const int n = ibv_poll_cq(cq_doorbell_, 4, wcs);
+            if (n < 0) {
+                std::fprintf(stderr, "spule rdma[rank=%u]: doorbell ibv_poll_cq failed\n", rank_);
+                return false;
+            }
+            for (int i = 0; i < n; ++i) {
+                const ibv_wc& wc = wcs[i];
+                if (wc.status != IBV_WC_SUCCESS) {
+                    std::fprintf(stderr,
+                                 "spule rdma[rank=%u]: doorbell wc error status=%d (%s) opcode=%d\n",
+                                 rank_, static_cast<int>(wc.status), ibv_wc_status_str(wc.status),
+                                 static_cast<int>(wc.opcode));
+                    return false;
+                }
+                if (wc.opcode == IBV_WC_RDMA_WRITE) {
+                    if (wc.wr_id != send_hi + 1ull) {
+                        std::fprintf(stderr,
+                                     "spule rdma[rank=%u]: doorbell send wr_id=%llu exp=%llu\n",
+                                     rank_, static_cast<unsigned long long>(wc.wr_id),
+                                     static_cast<unsigned long long>(send_hi + 1ull));
+                        return false;
+                    }
+                    send_hi = wc.wr_id;
+                    stat_ar_send_ns_.fetch_add(
+                        now_ns() - t_req[static_cast<uint32_t>(send_hi) & kRingMask],
+                        std::memory_order_relaxed);
+                } else if (wc.opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
+                    const uint32_t got_imm = ntohl(wc.imm_data);
+                    const uint32_t exp_imm = static_cast<uint32_t>(recv_hi + 1ull);
+                    if (!(wc.wc_flags & IBV_WC_WITH_IMM) || got_imm != exp_imm) {
+                        std::fprintf(stderr,
+                                     "spule rdma[rank=%u]: doorbell recv imm=%u exp=%u req=%llu\n",
+                                     rank_, got_imm, exp_imm,
+                                     static_cast<unsigned long long>(req));
+                        return false;
+                    }
+                    ++recv_hi;
+                    if (!post_empty_recv(qp_doorbell_, recv_hi)) {
+                        std::fprintf(stderr,
+                                     "spule rdma[rank=%u]: doorbell repost recv failed\n",
+                                     rank_);
+                        return false;
+                    }
+                } else {
+                    std::fprintf(stderr, "spule rdma[rank=%u]: doorbell unexpected wc opcode=%d\n",
+                                 rank_, static_cast<int>(wc.opcode));
+                    return false;
+                }
+            }
+            return true;
+        };
 
         while (!stop_proxy_.load(std::memory_order_acquire) &&
                !failed_.load(std::memory_order_acquire)) {
             const uint64_t req = __atomic_load_n(&doorbell_host_->req_seq, __ATOMIC_ACQUIRE);
             if (req <= last_seq) {
+                // Collect our own outstanding write completions while idle: a failed write shows
+                // up now instead of a few requests later, and the send-time stat stays honest.
+                if (send_hi < last_seq && !poll_cq(last_seq)) {
+                    abort_doorbell();
+                    break;
+                }
                 if (now_ns() - last_active_ns > kSpinWindowNs) {
                     std::this_thread::sleep_for(std::chrono::microseconds(50));
                 } else {
@@ -1812,6 +1874,8 @@ private:
             // The GPU packs request req + 1 into the slot that request req + 1 - kRingSlots used, so
             // its write must have completed before done_seq = req is published. The write of req
             // itself may still be in flight: the peer's data is all this request needs.
+            // This relies on doorbell kernels running one at a time (kernel req + 1 packs only after
+            // done_seq >= req), which the GPU counter scheme in comm_ops.hip requires anyway.
             const uint64_t send_need =
                 doorbell_send_wait_ ? req : ((req >= kRingSlots - 1u) ? req - (kRingSlots - 1u) : 0ull);
             bool ok = true;
@@ -1822,77 +1886,22 @@ private:
                     ok = false;
                     break;
                 }
-                ibv_wc wcs[4];
-                const int n = ibv_poll_cq(cq_doorbell_, 4, wcs);
-                if (n < 0) {
-                    std::fprintf(stderr, "spule rdma[rank=%u]: doorbell ibv_poll_cq failed\n", rank_);
+                if (!poll_cq(req)) {
                     ok = false;
                     break;
                 }
-                for (int i = 0; i < n; ++i) {
-                    const ibv_wc& wc = wcs[i];
-                    if (wc.status != IBV_WC_SUCCESS) {
-                        std::fprintf(stderr,
-                                     "spule rdma[rank=%u]: doorbell wc error status=%d (%s) opcode=%d\n",
-                                     rank_, static_cast<int>(wc.status), ibv_wc_status_str(wc.status),
-                                     static_cast<int>(wc.opcode));
-                        ok = false;
-                        break;
-                    }
-                    if (wc.opcode == IBV_WC_RDMA_WRITE) {
-                        if (wc.wr_id != send_hi + 1ull) {
-                            std::fprintf(stderr,
-                                         "spule rdma[rank=%u]: doorbell send wr_id=%llu exp=%llu\n",
-                                         rank_, static_cast<unsigned long long>(wc.wr_id),
-                                         static_cast<unsigned long long>(send_hi + 1ull));
-                            ok = false;
-                            break;
-                        }
-                        send_hi = wc.wr_id;
-                        stat_ar_send_ns_.fetch_add(
-                            now_ns() - t_req[static_cast<uint32_t>(send_hi) & kRingMask],
-                            std::memory_order_relaxed);
-                    } else if (wc.opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
-                        const uint32_t got_imm = ntohl(wc.imm_data);
-                        const uint32_t exp_imm = static_cast<uint32_t>(recv_hi + 1ull);
-                        if (!(wc.wc_flags & IBV_WC_WITH_IMM) || got_imm != exp_imm) {
-                            std::fprintf(stderr,
-                                         "spule rdma[rank=%u]: doorbell recv imm=%u exp=%u req=%llu\n",
-                                         rank_, got_imm, exp_imm,
-                                         static_cast<unsigned long long>(req));
-                            ok = false;
-                            break;
-                        }
-                        ++recv_hi;
-                        if (!post_empty_recv(qp_doorbell_, recv_hi)) {
-                            std::fprintf(stderr,
-                                         "spule rdma[rank=%u]: doorbell repost recv failed\n",
-                                         rank_);
-                            ok = false;
-                            break;
-                        }
-                    } else {
-                        std::fprintf(stderr, "spule rdma[rank=%u]: doorbell unexpected wc opcode=%d\n",
-                                     rank_, static_cast<int>(wc.opcode));
-                        ok = false;
-                        break;
-                    }
-                }
-                if (!ok) break;
                 if (!recv_noted && recv_hi >= req) {
                     recv_noted = true;
                     stat_ar_recv_ns_.fetch_add(now_ns() - t0, std::memory_order_relaxed);
                 }
-                if (send_hi < send_need || recv_hi < req) {
-                    if (now_ns() >= deadline) {
-                        std::fprintf(stderr,
-                                     "spule rdma[rank=%u]: doorbell timeout req=%llu send_hi=%llu recv_hi=%llu\n",
-                                     rank_, static_cast<unsigned long long>(req),
-                                     static_cast<unsigned long long>(send_hi),
-                                     static_cast<unsigned long long>(recv_hi));
-                        ok = false;
-                        break;
-                    }
+                if ((send_hi < send_need || recv_hi < req) && now_ns() >= deadline) {
+                    std::fprintf(stderr,
+                                 "spule rdma[rank=%u]: doorbell timeout req=%llu send_hi=%llu recv_hi=%llu\n",
+                                 rank_, static_cast<unsigned long long>(req),
+                                 static_cast<unsigned long long>(send_hi),
+                                 static_cast<unsigned long long>(recv_hi));
+                    ok = false;
+                    break;
                 }
             }
 
@@ -1907,8 +1916,18 @@ private:
             const uint64_t t1 = now_ns();
             last_active_ns = t1;
             stat_ar_calls_.fetch_add(1u, std::memory_order_relaxed);
+            stat_ar_db_calls_.fetch_add(1u, std::memory_order_relaxed);
             stat_ar_bytes_.fetch_add(bytes, std::memory_order_relaxed);
             stat_ar_wait_ns_.fetch_add(t1 - t0, std::memory_order_relaxed);
+        }
+
+        // On a clean stop, let our last writes complete before shutdown() destroys the QP, so the
+        // peer's final AllReduce is not cut off.
+        if (!failed_.load(std::memory_order_acquire)) {
+            const uint64_t drain_deadline = now_ns() + 200ull * 1000000ull;
+            while (send_hi < last_seq && now_ns() < drain_deadline) {
+                if (!poll_cq(last_seq)) break;
+            }
         }
     }
 
@@ -2055,6 +2074,7 @@ private:
     std::atomic<uint64_t> stat_ar_first_ns_{0};
     std::atomic<uint64_t> stat_ar_gpu_ns_{0};
     std::atomic<uint64_t> stat_ar_net_ns_{0};
+    std::atomic<uint64_t> stat_ar_db_calls_{0};
     std::atomic<uint64_t> stat_ar_recv_ns_{0};
     std::atomic<uint64_t> stat_ar_send_ns_{0};
     std::atomic<uint64_t> stat_hc_calls_{0};

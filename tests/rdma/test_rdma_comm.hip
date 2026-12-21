@@ -537,8 +537,8 @@ int main(int argc, char** argv) {
                     "BENCH %-24s wire=%7zuB | graph_p50=%6.2f us  p95=%6.2f us  proxy_mean=%6.2f us "
                     "(recv %6.2f send %6.2f)  72x=%5.2f ms\n",
                     b.label, wire_bytes, p50, p95, proxy_us,
-                    st.all_reduce_calls ? st.all_reduce_recv_ms * 1000.0 / st.all_reduce_calls : 0.0,
-                    st.all_reduce_calls ? st.all_reduce_send_ms * 1000.0 / st.all_reduce_calls : 0.0,
+                    st.all_reduce_doorbell_calls ? st.all_reduce_recv_ms * 1000.0 / st.all_reduce_doorbell_calls : 0.0,
+                    st.all_reduce_doorbell_calls ? st.all_reduce_send_ms * 1000.0 / st.all_reduce_doorbell_calls : 0.0,
                     p50 * 72.0 / 1000.0);
             }
         } else {

@@ -22,9 +22,11 @@ struct CommStats {
     double all_reduce_first_ms = 0.0;
     double all_reduce_gpu_ms = 0.0;
     double all_reduce_net_ms = 0.0;
-    // GPU-doorbell path: time from the request until the peer's data arrived and until this
-    // rank's own RDMA write completed (summed over calls). Without SPULE_RDMA_SEND_WAIT the
-    // proxy often reads a write's completion only during a later request, so send overstates.
+    // GPU-doorbell path: number of doorbell calls, and the time from the request until the peer's
+    // data arrived and until this rank's own RDMA write completed (summed over doorbell calls).
+    // Without SPULE_RDMA_SEND_WAIT the proxy reads write completions between requests, so send
+    // is an upper bound.
+    uint64_t all_reduce_doorbell_calls = 0;
     double all_reduce_recv_ms = 0.0;
     double all_reduce_send_ms = 0.0;
     uint64_t host_collective_calls = 0;

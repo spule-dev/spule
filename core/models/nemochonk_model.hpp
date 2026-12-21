@@ -837,6 +837,8 @@ private:
     // TP adaptive MTP: -1 not checked yet, 0 rank 0 decides and broadcasts, 1 every rank decides
     // the same from the gathered arg-max (checked once: equal cost parameters on all ranks).
     int mtp_local_decision_ = -1;
+    // Counts distributed arg-max gathers; both ranks tag their shard stats with it.
+    uint32_t argmax_gather_seq_ = 0;
     bool use_gdp_group_ = true;
     bool use_prologue_fusion_ = true;
     // Completion counters for prologue launches, per weights, indexed by rows (1..4).
@@ -938,7 +940,8 @@ private:
     float* d_logits_ = nullptr;
     kernels::ArgmaxScratch argmax_scratch_{};
     // Pinned host staging for the per-draft token upload and the arg-max read-back: pageable
-    // copies go through a runtime bounce buffer. Every user synchronizes the stream before reuse.
+    // copies go through a runtime bounce buffer. Every user (or its caller's failure path)
+    // syncs the stream before reuse.
     struct PinnedArgmax {
         uint32_t token;
         int32_t ids[kMaxVerifyTokens];
