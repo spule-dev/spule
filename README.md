@@ -11,7 +11,7 @@
 
 `spule` runs Hugging Face **EXL3** (`exllamav3` safetensors) checkpoints natively on AMD Strix Halo unified memory — with zero Python, PyTorch, CUDA, GGUF, or `hipBLAS` runtime dependencies.
 
-It targets both **single-box setups (`TP=1`)** and **2-node clusters (`TP=2`)** connected over USB4 RDMA (`libibverbs` / `donnerkeule`).
+It targets both **single-box setups (`TP=1`)** and **2-node clusters (`TP=2`)** connected over USB4 RDMA (`libibverbs` / [`donnerkeule`](https://github.com/neuhaus/donnerkeule)).
 
 ## Highlights
 
@@ -19,9 +19,10 @@ It targets both **single-box setups (`TP=1`)** and **2-node clusters (`TP=2`)** 
 - **NemoChonk-Nano-95B-A7B end-to-end:** Full hybrid trunk (32× Gated DeltaProduct + 8× Sparse MQA/DSA + 28× Latent MoE + 3-stream Hyper-Connections), **1M context**, **Pixtral Vision**, and **embedded MTP** speculative decoding.
 - **Native FP8 KV & on-demand growth:** FP8 KV + DSA indexer cache (`~5.8 KiB/tok` total across all 9 attention/MTP layers) grows dynamically in 8,192-token granules, keeping session forks around `~7 ms` even at `max_context=1048576`.
 - **Fast sampled & greedy MTP:** Device-side `min_p` filtering and exact speculative sampling for `temperature > 0` (matching official model-card defaults without dropping MTP).
+- **Adaptive MTP depth:** Each decode step picks its draft count from the draft confidence and a per-row verify cost table calibrated for `TP=1` and `TP=2`. On `TP=2` both ranks reach the same decision locally, without a per-draft broadcast.
 - **Two-tier prefix cache:** In-memory snapshots (with fine-grained tail snapshots and zero-cost post-decode `take`) backed by an optional persistent NVMe disk cache (`--disk-cache-dir`, CRC-32C, synchronized across TP=2 ranks).
 - **OpenAI-compatible server:** `spule serve` provides `/v1/chat/completions` (SSE streaming, tool calls, `reasoning_content`, `reasoning_effort`, base64 image inputs, client cancellation), `/v1/models`, and `/health`.
-- **2-node USB4 RDMA (`TP=2`):** Direct `libibverbs` collectives (`AllReduce`, `AllGather`, barrier) without Ray, RCCL, or Python overhead.
+- **2-node USB4 RDMA (`TP=2`):** Direct `libibverbs` collectives (`AllReduce`, `AllGather`, barrier) without Ray, RCCL, or Python overhead. Decode AllReduces run as GPU-doorbell kernels inside HIP graphs, served by a CPU proxy thread.
 
 ---
 
@@ -32,7 +33,7 @@ It targets both **single-box setups (`TP=1`)** and **2-node clusters (`TP=2`)** 
 - **Hardware / OS:** Linux x86-64 with AMD Strix Halo (`gfx1151`, RDNA 3.5 UMA)
 - **Build tools:** CMake `>= 3.24`, Ninja, C++20 compiler, Rust stable toolchain (`rustup`)
 - **ROCm:** ROCm 10.1 (`/opt/rocm/core-10.1`, recommended) or ROCm 7.2.4 (`/opt/rocm-7.2.4`)
-- **Optional (for `TP=2`):** `libibverbs-dev` + USB4 RDMA kernel driver (`donnerkeule` / `thunderbolt_ibverbs`)
+- **Optional (for `TP=2`):** `libibverbs-dev` + USB4 RDMA kernel driver ([`donnerkeule`](https://github.com/neuhaus/donnerkeule) / `thunderbolt_ibverbs`)
 
 On Ubuntu/Debian:
 
@@ -137,14 +138,34 @@ spule serve \
   --disk-cache-max-gb 64
 ```
 
-> With `--world-size 2`, both nodes must run the same build and matching model/context/MTP/vision flags (validated at handshake). Stop the leader first on shutdown so in-memory cache entries flush cleanly to disk.
+> With `--world-size 2`, both nodes must run the same build and matching model/context/MTP/vision flags (validated at handshake). Stop the leader first on shutdown so in-memory cache entries flush cleanly to disk. A new build discards the disk-cache snapshots of the previous one on first start.
+
+#### USB4 RDMA driver setup (`TP=2`)
+
+`TP=2` needs the [`donnerkeule`](https://github.com/neuhaus/donnerkeule) USB4 RDMA driver (`thunderbolt_ibverbs`) on both nodes; follow its README for installation and the dummy RoCE netdev (`tbv0` below). `spule` is measured in the driver's native framed mode (`dmabuf_verbs=0`, lower small-message latency).
+
+Both nodes must load the module with the **same `dmabuf_verbs` value**. Otherwise the driver handshake fails: the kernel log shows `peer dmabuf_verbs=1 does not match local dmabuf_verbs=0`, followed by `native HELLO ... -110`, and `spule` reports `ibv_get_device_list returned no RDMA devices`.
+
+A common cause is udev: as soon as the peer node offers its USB4 services, udev auto-loads `thunderbolt_ibverbs` with the default `dmabuf_verbs=1`, ahead of your own `modprobe`. To keep the mode under your control, on **both** nodes:
+
+```bash
+# Stop udev from auto-loading the module:
+echo "blacklist thunderbolt_ibverbs" | sudo tee /etc/modprobe.d/thunderbolt-ibverbs-blacklist.conf
+
+# Load it explicitly with the same options on both nodes (tbv0 = dummy RoCE netdev):
+sudo modprobe thunderbolt_ibverbs roce_netdev=tbv0 dmabuf_verbs=0
+```
+
+Check that `ibv_devices` lists the `usb4_rdma*` devices on both nodes before starting the worker.
 
 ---
 
 <details>
 <summary><strong>Benchmarks (NemoChonk-Nano-95B-A7B <code>sc_4.12bpw</code>, 1M context, Strix Halo <code>gfx1151</code>)</strong></summary>
 
-Measured end-to-end over HTTP SSE (`spule serve`, ROCm 10.1, `max_context=1048576`, `kv_fp8=true`, `mtp_drafts=3`, Vision enabled, 12 cache slots).
+Measured end-to-end over HTTP SSE on `main` @ `461d7d7` (M5.9) (`spule serve`, ROCm 10.1, `max_context=1048576`, `kv_fp8=true`, `mtp_drafts=3`, Vision enabled, 12 cache slots; `TP=2` with the driver in native framed mode). Single runs; sampled runs (`temperature=1.0`) vary by a few percent from run to run.
+
+**M5.9 vs. M5.8 (`cc63317`), `TP=2`:** In a same-prompt A/B on one `TP=2` test server (live flags, both builds run alternately, two runs each), greedy decode improved by +1.7 % to +7.5 % (`warm_32k` 100.2 → 107.7 tok/s, `cold_8k` 94.5 → 98.2 tok/s), and the sampled 8-workload mean improved by +3.9 % (80.6 → 83.7 tok/s). TTFT and prefill are unchanged. No `TP=1` A/B was measured for M5.9.
 
 #### Official model-card defaults (`temperature=1.0`, `top_p=1.0`, `min_p=0.005`, `reasoning_effort=high`)
 
