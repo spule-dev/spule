@@ -123,8 +123,10 @@ struct SessionGraphSet {
     std::vector<hipGraphExec_t> segs;
 };
 
+// Adaptive MTP depth, in units of a one-row decode step: row_cost[n] is the extra verify cost of
+// n+1 rows over n rows (n = 1..7, [0] unused), step_cost one draft call.
 struct MtpCostParams {
-    float row_cost = 0.16f;
+    float row_cost[8] = {0.0f, 0.16f, 0.16f, 0.16f, 0.16f, 0.16f, 0.16f, 0.16f};
     float step_cost = 0.11f;
     float gamma = 1.3f;
 };

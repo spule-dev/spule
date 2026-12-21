@@ -831,7 +831,20 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         return false;
     };
     mtp_cost_ = MtpCostParams{};
-    (void)parse_env_float("SPULE_MTP_ROW_COST", false, mtp_cost_.row_cost);
+    // Measured verify cost per row (M5.9.0, HIP graphs, NemoChonk Nano): rows 5..8 leave the
+    // fused 1..4-row GEMV paths, so the fifth row costs about twice as much. SPULE_MTP_COST_LEGACY
+    // keeps the old flat 0.16 for A/B runs.
+    const bool cost_legacy = env_flag_true("SPULE_MTP_COST_LEGACY");
+    if (!cost_legacy) {
+        static constexpr float kRowTp1[8] = {0.0f, 0.14f, 0.13f, 0.12f, 0.22f, 0.10f, 0.10f, 0.10f};
+        static constexpr float kRowTp2[8] = {0.0f, 0.11f, 0.12f, 0.12f, 0.27f, 0.10f, 0.10f, 0.10f};
+        const float* tab = (tp_size_ > 1u) ? kRowTp2 : kRowTp1;
+        for (int n = 1; n < 8; ++n) mtp_cost_.row_cost[n] = tab[n];
+    }
+    float row_cost_all = 0.0f;
+    if (parse_env_float("SPULE_MTP_ROW_COST", false, row_cost_all)) {
+        for (int n = 1; n < 8; ++n) mtp_cost_.row_cost[n] = row_cost_all;
+    }
     const bool step_cost_overridden =
         parse_env_float("SPULE_MTP_STEP_COST", true, mtp_cost_.step_cost);
     (void)parse_env_float("SPULE_MTP_GAMMA", false, mtp_cost_.gamma);
@@ -1597,7 +1610,8 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         if (kernels::build_exl3_q1s_head(lm_head_, stream_, q1s_head_, q1s_err, &q1s_oom)) {
             pool_bytes_ += q1s_head_.q1s_bytes + q1s_head_.scratch_bytes;
             if (!step_cost_overridden) {
-                mtp_cost_.step_cost = 0.065f;
+                // One Q1s-head draft call: 1.53 ms of a 25.2 ms step (TP=1), 1.39 of 19.1 (TP=2).
+                mtp_cost_.step_cost = cost_legacy ? 0.065f : ((tp_size_ > 1u) ? 0.073f : 0.061f);
             }
         } else if (!q1s_err.empty()) {
             err = q1s_err;
@@ -7096,20 +7110,24 @@ SpuleStatus NemoChonkEngine::decode_step(
         return SPULE_OK;
     }
 
-    auto mtp_cost_keep = [](const MtpCostParams& cfg, float conf, MtpCostState* st) noexcept {
+    // Draft j (0-based) grows the verify batch from j+1 to j+2 rows.
+    auto mtp_cost_keep = [](const MtpCostParams& cfg, float conf, uint32_t j,
+                            MtpCostState* st) noexcept {
         st->c += cfg.step_cost;
-        if (!(std::isfinite(conf) && conf >= 0.0f && conf <= 1.0f)) return false;
+        if (!(std::isfinite(conf) && conf >= 0.0f && conf <= 1.0f) || j + 1u >= 8u) return false;
+        const float row = cfg.row_cost[j + 1u];
         const float p_next = st->p * std::pow(conf, cfg.gamma);
-        if (!((st->e + p_next) * st->c > st->e * (st->c + cfg.row_cost))) return false;
+        if (!((st->e + p_next) * st->c > st->e * (st->c + row))) return false;
         st->e += p_next;
         st->p = p_next;
-        st->c += cfg.row_cost;
+        st->c += row;
         return true;
     };
-    auto mtp_cost_more = [](const MtpCostParams& cfg, float conf, const MtpCostState& st) noexcept {
-        if (!(std::isfinite(conf) && conf >= 0.0f && conf <= 1.0f)) return false;
+    auto mtp_cost_more = [](const MtpCostParams& cfg, float conf, uint32_t j,
+                            const MtpCostState& st) noexcept {
+        if (!(std::isfinite(conf) && conf >= 0.0f && conf <= 1.0f) || j + 2u >= 8u) return false;
         const float p_next = st.p * std::pow(conf, cfg.gamma);
-        return (st.e + p_next) * st.c > st.e * (st.c + cfg.row_cost + cfg.step_cost);
+        return (st.e + p_next) * st.c > st.e * (st.c + cfg.row_cost[j + 2u] + cfg.step_cost);
     };
 
     // Speculative greedy MTP path (with optional confidence-gated adaptive depth).
@@ -7140,9 +7158,9 @@ SpuleStatus NemoChonkEngine::decode_step(
         if (mtp_adaptive_) {
             uint8_t decision = 0u;
             if (tp_size_ <= 1u || tp_rank_ == 0u) {
-                const bool keep = mtp_cost_keep(mtp_cost_, draft_prob, &cost_st);
+                const bool keep = mtp_cost_keep(mtp_cost_, draft_prob, j, &cost_st);
                 const bool more = keep && (j + 1u < max_k) &&
-                                  mtp_cost_more(mtp_cost_, draft_prob, cost_st);
+                                  mtp_cost_more(mtp_cost_, draft_prob, j, cost_st);
                 decision = static_cast<uint8_t>((keep ? 1u : 0u) | (more ? 2u : 0u));
             }
             if (tp_size_ > 1u && comm_->broadcast_host(&decision, 1u, 0u) != SPULE_OK) {
