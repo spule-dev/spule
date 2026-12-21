@@ -349,6 +349,10 @@ void exl3_forward(const Exl3& w, const float* X, int T, float* Y, Pool* pool) {
         float* r = &xr[static_cast<size_t>(t) * I];
         for (int i = 0; i < I; ++i) r[i] = X[static_cast<size_t>(t) * I + i] * half_at(w.suh, i);
         for (int b = 0; b < I; b += 128) hadamard128(r + b);
+        static const bool f16_in = std::getenv("FLASHREF_F16_IN") != nullptr;  // debug: FP16 rotated input
+        if (f16_in) {
+            for (int i = 0; i < I; ++i) r[i] = host_half(f32_to_f16_bits(r[i]));
+        }
     }
     const int n_tiles = N / 16;
     const int i_tiles = I / 16;
@@ -712,6 +716,27 @@ struct RunOptions {
     int kv = -1;        // 1 FP8 KV cache, 0 FP16, -1 auto (FP8 in run, engine's in replay)
     bool with_inputs = false;  // also write the replay inputs the engine dumps (s0, in, sc, fin, ids, rw)
 };
+
+bool parse_tokens(const std::string& s, std::vector<uint32_t>& out) {
+    out.clear();
+    std::string cur;
+    for (char ch : s + ",") {
+        if (ch >= '0' && ch <= '9') {
+            cur.push_back(ch);
+        } else if (ch == ',' || ch == ' ' || ch == '\n' || ch == '\t' || ch == '\r') {
+            if (!cur.empty()) {
+                errno = 0;
+                const unsigned long v = std::strtoul(cur.c_str(), nullptr, 10);
+                if (errno != 0 || v > 0xFFFFFFFFul) return false;
+                out.push_back(static_cast<uint32_t>(v));
+                cur.clear();
+            }
+        } else {
+            return false;
+        }
+    }
+    return !out.empty();
+}
 
 class Reference {
 public:
@@ -1208,6 +1233,11 @@ bool Reference::moe_ffn(const std::string& pfx, const Rows& ffn_in, const Rows& 
             std::memcpy(&xe[static_cast<size_t>(i) * L], &lat_in[static_cast<size_t>(t) * L], static_cast<size_t>(L) * sizeof(float));
         }
         exl3_forward(w1, xe.data(), n, h.data(), nullptr);
+        if (std::getenv("FLASHREF_PROBE_ROWS") != nullptr) {  // pre-activation range per expert
+            float mx = 0.0f;
+            for (float hv : h) mx = std::max(mx, std::fabs(hv));
+            if (mx > 60000.0f) std::printf("probe %s expert %d: |w1 x| max %.4g\n", f.c_str(), e, mx);
+        }
         for (float& hv : h) hv = clamped_relu_sqr(hv, c);
         exl3_forward(w2, h.data(), n, oe.data(), nullptr);
         for (int i = 0; i < n; ++i) {
@@ -1229,6 +1259,11 @@ bool Reference::moe_ffn(const std::string& pfx, const Rows& ffn_in, const Rows& 
             const float* src = &slot_out[(static_cast<size_t>(t) * topk + s) * L];
             for (int i = 0; i < L; ++i) dst[i] += wv * src[i];
         }
+        if (std::getenv("FLASHREF_LATENT_RMS") != nullptr) {  // debug: latent rms before the norm
+            double ss = 0.0;
+            for (int i = 0; i < L; ++i) ss += static_cast<double>(dst[i]) * dst[i];
+            std::printf("latent %s row %d rms %.3e\n", f.c_str(), t, std::sqrt(ss / L));
+        }
         rmsnorm_row(dst, rnorm.data(), dst, L, eps_);
     }
     Rows routed, shared;
@@ -1238,6 +1273,82 @@ bool Reference::moe_ffn(const std::string& pfx, const Rows& ffn_in, const Rows& 
     }
     out.resize(routed.size());
     for (size_t i = 0; i < out.size(); ++i) out[i] = routed[i] + shared[i];
+    // Debug probe (FLASHREF_PROBE_ROWS=t,t,...): for each listed row, the FFN output with one routed
+    // slot left out at a time ([top_k, D] in probe.<layer>.t<row>), to find a lost expert contribution.
+    if (const char* pr = std::getenv("FLASHREF_PROBE_ROWS"); pr != nullptr && pr[0] != '\0') {
+        std::vector<uint32_t> rows;
+        if (parse_tokens(pr, rows)) {
+            const std::string tag = "probe." + pfx.substr(pfx.rfind('.') + 1);
+            for (uint32_t tr : rows) {
+                const int t = static_cast<int>(tr);
+                if (t >= T_) continue;
+                std::printf("probe %s row %d:", f.c_str(), t);
+                for (int s2 = 0; s2 < topk; ++s2) {
+                    const float* src = &slot_out[(static_cast<size_t>(t) * topk + s2) * L];
+                    double mx = 0.0, nn = 0.0;
+                    for (int i = 0; i < L; ++i) {
+                        mx = std::max(mx, static_cast<double>(std::fabs(src[i])));
+                        nn += static_cast<double>(src[i]) * src[i];
+                    }
+                    std::printf(" [e%d w%.3f max %.3g norm %.3g]", ids[static_cast<size_t>(t) * topk + s2],
+                                wts[static_cast<size_t>(t) * topk + s2], mx, std::sqrt(nn));
+                }
+                std::printf("\n");
+                Rows lv(static_cast<size_t>(topk) * L, 0.0f), up;
+                for (int drop = 0; drop < topk; ++drop) {
+                    float* dst = &lv[static_cast<size_t>(drop) * L];
+                    for (int s2 = 0; s2 < topk; ++s2) {
+                        if (s2 == drop) continue;
+                        const float wv = wts[static_cast<size_t>(t) * topk + s2];
+                        const float* src = &slot_out[(static_cast<size_t>(t) * topk + s2) * L];
+                        for (int i = 0; i < L; ++i) dst[i] += wv * src[i];
+                    }
+                    rmsnorm_row(dst, rnorm.data(), dst, L, eps_);
+                }
+                const int saved_t = T_;
+                T_ = topk;
+                const bool ok = linear(f + ".routed_expert_up_proj", lv, L, up, D_, err);
+                T_ = saved_t;
+                if (!ok) return false;
+                for (int drop = 0; drop < topk; ++drop) {
+                    for (int i = 0; i < D_; ++i) up[static_cast<size_t>(drop) * D_ + i] += shared[static_cast<size_t>(t) * D_ + i];
+                }
+                (void)write_dump(opt_.out_dir, tag + ".t" + std::to_string(t), up.data(), topk, D_, 0, 0);
+                // Swap probe: slot k's expert evaluated on every token's latent input t2 ([top_k * T, D]).
+                Rows sw(static_cast<size_t>(topk) * T_ * L, 0.0f);
+                for (int k = 0; k < topk; ++k) {
+                    const int e = ids[static_cast<size_t>(t) * topk + k];
+                    const std::string ep = f + ".experts." + std::to_string(e);
+                    Exl3 w1, w2;
+                    if (!load_exl3(a_, ep + ".w1", w1, err) || !load_exl3(a_, ep + ".w2", w2, err)) return false;
+                    Rows h(static_cast<size_t>(T_) * Hx), oe(static_cast<size_t>(T_) * L);
+                    exl3_forward(w1, lat_in.data(), T_, h.data(), &pool_);
+                    for (float& hv : h) hv = clamped_relu_sqr(hv, c);
+                    exl3_forward(w2, h.data(), T_, oe.data(), &pool_);
+                    for (int t2 = 0; t2 < T_; ++t2) {
+                        float* dst = &sw[(static_cast<size_t>(k) * T_ + t2) * L];
+                        for (int s2 = 0; s2 < topk; ++s2) {
+                            const float wv = wts[static_cast<size_t>(t) * topk + s2];
+                            const float* src = s2 == k ? &oe[static_cast<size_t>(t2) * L]
+                                                       : &slot_out[(static_cast<size_t>(t) * topk + s2) * L];
+                            for (int i = 0; i < L; ++i) dst[i] += wv * src[i];
+                        }
+                        rmsnorm_row(dst, rnorm.data(), dst, L, eps_);
+                    }
+                }
+                Rows swu;
+                const int saved_t2 = T_;
+                T_ = topk * saved_t2;
+                const bool ok2 = linear(f + ".routed_expert_up_proj", sw, L, swu, D_, err);
+                T_ = saved_t2;
+                if (!ok2) return false;
+                for (size_t q = 0; q < static_cast<size_t>(topk) * T_; ++q) {
+                    for (int i = 0; i < D_; ++i) swu[q * D_ + i] += shared[static_cast<size_t>(t) * D_ + i];
+                }
+                (void)write_dump(opt_.out_dir, tag + ".swap.t" + std::to_string(t), swu.data(), topk * T_, D_, 0, 0);
+            }
+        }
+    }
     return true;
 }
 
@@ -1544,6 +1655,7 @@ bool Reference::replay(const EngineDump& eng, int b0, int b1, bool b1_explicit, 
         auto record = [&](const char* part, const Rows& ref, const Rows& got, int cols) {
             const Diff df = rel_diff(ref, got, T_, cols);
             d[part] = df;
+            if (opt_.with_inputs) (void)write_dump(opt_.out_dir, b + "." + part, ref.data(), T_, cols, 0, 0);
             if (tsv != nullptr) std::fprintf(tsv, "%d\t%s\t%.6e\t%.6e\n", il, part, df.rel, df.max_row);
             if (!(df.rel <= tol)) pass = false;  // NaN fails
         };
@@ -1644,26 +1756,6 @@ bool Reference::replay(const EngineDump& eng, int b0, int b1, bool b1_explicit, 
 // on the logits (top-1 and KL): the hidden states drift between two correct implementations once a
 // near-tie MoE routing decision flips, so their relative errors are reported for information and
 // a per-block verdict comes from `replay`, which feeds every block the engine's own inputs.
-bool parse_tokens(const std::string& s, std::vector<uint32_t>& out) {
-    out.clear();
-    std::string cur;
-    for (char ch : s + ",") {
-        if (ch >= '0' && ch <= '9') {
-            cur.push_back(ch);
-        } else if (ch == ',' || ch == ' ' || ch == '\n' || ch == '\t' || ch == '\r') {
-            if (!cur.empty()) {
-                errno = 0;
-                const unsigned long v = std::strtoul(cur.c_str(), nullptr, 10);
-                if (errno != 0 || v > 0xFFFFFFFFul) return false;
-                out.push_back(static_cast<uint32_t>(v));
-                cur.clear();
-            }
-        } else {
-            return false;
-        }
-    }
-    return !out.empty();
-}
 
 int run_compare(const std::string& ref_dir, const std::string& eng_root, double kl_tol, double margin_tol) {
     const std::vector<DumpEntry> ref = read_index(ref_dir);
@@ -2048,7 +2140,7 @@ int run_main(int argc, char** argv, bool replay) {
             std::ostringstream ss;
             ss << ifs.rdbuf();
             tokens_csv = ss.str();
-        } else if (!replay && a == "--with-inputs") {
+        } else if (a == "--with-inputs") {  // replay: also write the reference parts
             o.with_inputs = true;
         } else if (a == "--max-blocks" && has) {
             o.max_blocks = std::atoi(argv[++i]);

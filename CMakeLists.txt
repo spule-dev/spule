@@ -151,6 +151,7 @@ add_library(spule_core STATIC
   core/loader/tensor_name_map.cpp
   core/loader/exl3_loader.cpp
   core/loader/expert_bank_packer.cpp
+  core/loader/staged_upload.cpp
   core/models/nemochonk_model.cpp
   core/models/nemochonk_vision.cpp
 )

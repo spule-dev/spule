@@ -3,6 +3,8 @@
 
 #include "loader/exl3_loader.hpp"
 
+#include "loader/staged_upload.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -540,6 +542,27 @@ bool prepare_dense_exl3_linear(
             }
             bias_region.data = bias_f32.data();
             bias_region.bytes = static_cast<uint64_t>(bias_f32.size() * sizeof(float));
+        }
+    }
+
+    // Hand the runtime pinned copies of the parts, not the mapped checkpoint: HIP would pin the
+    // mapped pages for the upload and the loader could not drop them afterwards (staged_upload.hpp).
+    // strix_weights_prepare_parts synchronizes before it returns, so the scratch can be reused.
+    {
+        const uint64_t staged = trellis_bytes + suh_bytes + svh_bytes + bias_region.bytes;
+        auto* pin = static_cast<uint8_t*>(staged_uploader().pinned_scratch(static_cast<size_t>(staged), err));
+        if (pin == nullptr) return false;
+        prefetch_mapped(trellis_ptr, static_cast<size_t>(trellis_bytes));
+        std::memcpy(pin, trellis_ptr, static_cast<size_t>(trellis_bytes));
+        trellis_ptr = pin;
+        std::memcpy(pin + trellis_bytes, suh_ptr, static_cast<size_t>(suh_bytes));
+        suh_ptr = pin + trellis_bytes;
+        std::memcpy(pin + trellis_bytes + suh_bytes, svh_ptr, static_cast<size_t>(svh_bytes));
+        svh_ptr = pin + trellis_bytes + suh_bytes;
+        if (bias_region.bytes > 0) {
+            uint8_t* b = pin + trellis_bytes + suh_bytes + svh_bytes;
+            std::memcpy(b, bias_region.data, static_cast<size_t>(bias_region.bytes));
+            bias_region.data = b;
         }
     }
 

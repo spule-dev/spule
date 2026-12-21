@@ -27,6 +27,7 @@
 #include "loader/exl3_loader.hpp"
 #include "loader/model_archive.hpp"
 #include "loader/safetensors_mmap.hpp"
+#include "loader/staged_upload.hpp"
 
 namespace spule::models {
 
@@ -729,6 +730,10 @@ bool NemoChonkEngine::alloc_mqa_cache(MqaCacheBuf& c, size_t rows, std::string& 
 SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
                                   std::string& err,
                                   dist::Comm* comm) {
+    // The pinned upload bounce buffers live only while loading (on every return path).
+    struct StagedUploadRelease {
+        ~StagedUploadRelease() { loader::staged_uploader().release(); }
+    } staged_upload_release;
     if (comm == nullptr) {
         owned_noop_comm_ = dist::make_noop_comm();
         comm_ = owned_noop_comm_.get();
@@ -1245,9 +1250,8 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         }
         if (!alloc_dev(d_out, expected, true, err)) return false;
         if (tv.dtype == loader::DType::F16) {
-            if (hipMemcpyAsync(d_out, tv.data, expected * sizeof(uint16_t),
-                               hipMemcpyHostToDevice, stream_) != hipSuccess) {
-                err = "H2D copy failed for " + name;
+            if (!loader::staged_uploader().copy(d_out, tv.data, expected * sizeof(uint16_t), stream_, err)) {
+                err = "H2D copy failed for " + name + ": " + err;
                 return false;
             }
             return true;
@@ -1331,10 +1335,9 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
                                size_t off_elems, size_t loc_elems, uint16_t* dst,
                                const std::string& nm) -> bool {
             if (tv.dtype == loader::DType::F16) {
-                if (hipMemcpyAsync(dst, tv.data + off_elems * sizeof(uint16_t),
-                                   loc_elems * sizeof(uint16_t),
-                                   hipMemcpyHostToDevice, stream_) != hipSuccess) {
-                    err = "H2D copy failed for " + nm;
+                if (!loader::staged_uploader().copy(dst, tv.data + off_elems * sizeof(uint16_t),
+                                                    loc_elems * sizeof(uint16_t), stream_, err)) {
+                    err = "H2D copy failed for " + nm + ": " + err;
                     return false;
                 }
                 return true;

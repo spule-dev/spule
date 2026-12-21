@@ -3,6 +3,8 @@
 
 #include "kernels/exl3_embed.hpp"
 
+#include "loader/staged_upload.hpp"
+
 #include <hip/hip_fp16.h>
 
 #include <cmath>
@@ -351,12 +353,17 @@ bool upload_bf16_embed(
     out.release();
     const size_t bytes = static_cast<size_t>(vocab_size) * hidden_size * sizeof(uint16_t);
     hipError_t rc = hipMalloc(&out.d_bf16, bytes);
-    if (rc == hipSuccess) rc = hipMemcpyAsync(out.d_bf16, table.data, bytes, hipMemcpyHostToDevice, stream);
+    // Through the pinned bounce buffers, so the mapped table can be dropped afterwards.
+    std::string up_err;
+    if (rc == hipSuccess &&
+        !loader::staged_uploader().copy(out.d_bf16, table.data, bytes, stream, up_err)) {
+        rc = hipErrorUnknown;
+    }
     if (rc == hipSuccess) rc = hipStreamSynchronize(stream);
     if (rc != hipSuccess) {
         (void)hipStreamSynchronize(stream);
         out.release();
-        err = std::string("upload_bf16_embed: ") + hipGetErrorString(rc);
+        err = std::string("upload_bf16_embed: ") + (up_err.empty() ? hipGetErrorString(rc) : up_err);
         return false;
     }
     out.vocab_size = vocab_size;

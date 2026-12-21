@@ -24,7 +24,9 @@ constexpr uint32_t kCtrlReqMagic = 0x53504354u;  // "SPCT"
 constexpr uint32_t kCtrlRepMagic = 0x53504352u;  // "SPCR"
 constexpr uint8_t kLoadStatusOk = 0x5Au;
 constexpr uint8_t kLoadStatusFail = 0xEEu;
-constexpr uint32_t kLoadReadyTimeoutSec = 300u;
+// Ranks finish loading at different times (page cache, swap, disk): NemoChonk-Flash takes 9-16 min
+// per rank, and minutes of skew between the ranks are normal.
+constexpr uint32_t kLoadReadyTimeoutSec = 900u;
 
 void set_ctrl_timeout_sec(int fd, uint32_t sec) noexcept {
     if (fd < 0) return;

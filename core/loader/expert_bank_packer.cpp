@@ -3,6 +3,8 @@
 
 #include "loader/expert_bank_packer.hpp"
 
+#include "loader/staged_upload.hpp"
+
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -279,26 +281,30 @@ bool pack_expert_bank_to_gpu(
         const Exl3LinearSpec& ex = group.experts[e];
         const ExpertDescriptor& desc = layout.descriptors[e];
 
+        // All copies out of the mapped checkpoint go through the pinned bounce buffers, so the
+        // loader can drop the pages afterwards (staged_upload.hpp).
+        StagedUploader& up = staged_uploader();
+        auto fail_up = [&](const char* what) {
+            (void)hipStreamSynchronize(stream);
+            out.release();
+            err = std::string(what) + ": " + err;
+            return false;
+        };
         if (!do_shard) {
-            rc = hipMemcpyAsync(
-                out.d_trellis + desc.trellis_byte_offset,
-                ex.trellis->data,
-                ex.trellis->nbytes,
-                hipMemcpyHostToDevice,
-                stream);
-            if (rc != hipSuccess) return fail_hip("hipMemcpyAsync(trellis)", rc);
+            if (!up.copy(out.d_trellis + desc.trellis_byte_offset, ex.trellis->data, ex.trellis->nbytes,
+                         stream, err)) {
+                return fail_up("trellis");
+            }
         } else if (shard.mode == ShardMode::RowParallel) {
             const size_t shard_bytes = ex.trellis->nbytes / shard.world_size;
-            rc = hipMemcpyAsync(
-                out.d_trellis + desc.trellis_byte_offset,
-                ex.trellis->data + static_cast<size_t>(shard.rank) * shard_bytes,
-                shard_bytes,
-                hipMemcpyHostToDevice,
-                stream);
-            if (rc != hipSuccess) return fail_hip("hipMemcpyAsync(trellis row-shard)", rc);
+            if (!up.copy(out.d_trellis + desc.trellis_byte_offset,
+                         ex.trellis->data + static_cast<size_t>(shard.rank) * shard_bytes, shard_bytes, stream,
+                         err)) {
+                return fail_up("trellis row-shard");
+            }
         } else if (shard.mode == ShardMode::ColumnParallel) {
-            // ColumnParallel: slice columns [rank * local_N/16 .. (rank+1) * local_N/16) directly
-            // from mmap into contiguous GPU trellis buffer via 2D DMA without host bounce buffer.
+            // ColumnParallel: slice columns [rank * local_N/16 .. (rank+1) * local_N/16) into the
+            // contiguous GPU trellis buffer with a 2D copy.
             const size_t spitch =
                 static_cast<size_t>(ex.output_dim / 16u) * static_cast<size_t>(ex.bits * 16u) *
                 sizeof(uint16_t);
@@ -306,16 +312,11 @@ bool pack_expert_bank_to_gpu(
                 static_cast<size_t>(layout.output_dim / 16u) * static_cast<size_t>(ex.bits * 16u) *
                 sizeof(uint16_t);
             const size_t height = static_cast<size_t>(ex.input_dim / 16u);
-            rc = hipMemcpy2DAsync(
-                out.d_trellis + desc.trellis_byte_offset,
-                dpitch,
-                ex.trellis->data + static_cast<size_t>(shard.rank) * dpitch,
-                spitch,
-                dpitch,
-                height,
-                hipMemcpyHostToDevice,
-                stream);
-            if (rc != hipSuccess) return fail_hip("hipMemcpy2DAsync(trellis col-shard)", rc);
+            if (!up.copy_2d(out.d_trellis + desc.trellis_byte_offset, dpitch,
+                            ex.trellis->data + static_cast<size_t>(shard.rank) * dpitch, spitch, dpitch, height,
+                            stream, err)) {
+                return fail_up("trellis col-shard");
+            }
         } else {
             (void)hipStreamSynchronize(stream);
             out.release();
@@ -323,21 +324,14 @@ bool pack_expert_bank_to_gpu(
             return false;
         }
 
-        rc = hipMemcpyAsync(
-            out.d_suh + desc.suh_elem_offset,
-            ex.suh->data + suh_off_bytes,
-            local_suh_bytes,
-            hipMemcpyHostToDevice,
-            stream);
-        if (rc != hipSuccess) return fail_hip("hipMemcpyAsync(suh)", rc);
-
-        rc = hipMemcpyAsync(
-            out.d_svh + desc.svh_elem_offset,
-            ex.svh->data + svh_off_bytes,
-            local_svh_bytes,
-            hipMemcpyHostToDevice,
-            stream);
-        if (rc != hipSuccess) return fail_hip("hipMemcpyAsync(svh)", rc);
+        if (!up.copy(out.d_suh + desc.suh_elem_offset, ex.suh->data + suh_off_bytes, local_suh_bytes, stream,
+                     err)) {
+            return fail_up("suh");
+        }
+        if (!up.copy(out.d_svh + desc.svh_elem_offset, ex.svh->data + svh_off_bytes, local_svh_bytes, stream,
+                     err)) {
+            return fail_up("svh");
+        }
     }
 
     rc = hipMemcpyAsync(
