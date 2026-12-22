@@ -298,6 +298,7 @@ spule/
 |---|---:|---|
 | `--host` / `--port` | `127.0.0.1` / `8102` | Bind address and port (loopback by default) |
 | `--served-model-name` | derived from dir | Model ID returned by `/v1/models` |
+| `--model-alias` | none | Extra model ID `/v1/models` also lists (repeatable), e.g. a fixed name clients keep when the model behind the server changes |
 | `--max-context` | `32768` | Maximum context length (grows on demand up to this limit) |
 | `--mtp-drafts` | `3` | MTP draft tokens per decode step (`0` disables MTP) |
 | `--kv-fp16` | off (`FP8`) | Use FP16 KV/indexer cache instead of native FP8 |

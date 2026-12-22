@@ -262,8 +262,9 @@ uint64_t compute_tp_model_fingerprint(
     // sequence; a dump on one node only would hang. The paths differ per node, so only presence.
     mix_env_present(h, "SPULE_DUMP_DIR");
     // The 64 KiB fused GEMV selects other kernels for the replicated EXL3 indexer: a per-node
-    // difference would make the ranks' top-k diverge.
-    mix_env_str(h, "SPULE_FUSED_BOTH_LDS64");
+    // difference would make the ranks' top-k diverge. Hashed as the engine resolves it (default
+    // on for Flash), so "1" and "true", or unset and the explicit default, still pair.
+    mix_env_flag(h, "SPULE_FUSED_BOTH_LDS64", mcfg.dialect == loader::ConfigDialect::MistralLarge5);
     return h;
 }
 

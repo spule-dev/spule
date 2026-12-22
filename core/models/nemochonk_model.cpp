@@ -1015,7 +1015,7 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
             return SPULE_ERR_UNSUPPORTED_MODEL;
         }
         if (expect_mtp && archive.find(kFlashMtpExl3Marker) == nullptr) {
-            err = "mistral_large5: the MTP drafter needs the EXL3-requantized MTP layer (M7.5: spule_exl3_quant "
+            err = "mistral_large5: the MTP drafter needs the EXL3-requantized MTP layer (spule_exl3_quant "
                   "merge, then list the merged file in spule-model.json extra_sources with include_prefixes "
                   "[\"mtp_layers.\"]); load with enable_mtp=0";
             return SPULE_ERR_UNSUPPORTED_MODEL;

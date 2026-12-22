@@ -7,7 +7,9 @@
 // H a block Hadamard-128 (orthonormal), Wq in 16×16 tiles whose 256 values are mul1 codebook
 // entries of the 16-bit states of a tail-biting bit-shift trellis (K bits per step).
 // The encoder follows the QTIP / EXL3 scheme: incoherence processing, then a Viterbi search per
-// tile for the bit stream whose decoded values are closest (MSE) to the target tile.
+// tile for the bit stream whose decoded values are closest (MSE) to the target tile. EXL3 format,
+// mul1 codebook and trellis: turboderp-org/exllamav3 (MIT), see NOTICE; this is an independent
+// implementation of that scheme.
 #pragma once
 
 #include <cstddef>

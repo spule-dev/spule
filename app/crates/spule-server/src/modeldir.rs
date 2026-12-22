@@ -116,7 +116,14 @@ pub fn read_vision_config(dir: &Path) -> Option<VisionConfig> {
         None => {
             let params_name = read_json(&dir.join("spule-model.json"))
                 .and_then(|m| m.get("params").and_then(Json::as_str).map(str::to_owned))
-                .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains(".."))
+                // Same rule as the core's manifest: relative, no "." or ".." component, no '\\'.
+                .filter(|n| {
+                    !n.is_empty()
+                        && !n.starts_with('/')
+                        && !n.contains('\\')
+                        && !n.contains('\0')
+                        && n.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+                })
                 .unwrap_or_else(|| "params.json".to_owned());
             let params = read_json(&dir.join(params_name))?;
             let enc = params.get("vision_encoder")?.as_object()?.clone();

@@ -311,7 +311,7 @@ pub fn run(args: ServeArgs) -> Result<(), String> {
         .unwrap_or_else(|| args.engine.model_name(&files.name));
     let mut aliases: Vec<String> = Vec::new();
     for a in &args.model_aliases {
-        if a.is_empty() || a.chars().any(char::is_whitespace) {
+        if a.is_empty() || a.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(format!("invalid --model-alias '{a}'"));
         }
         if *a != name && !aliases.contains(a) {

@@ -20,7 +20,8 @@ Third-party notices and format references:
 
 - turboderp-org/exllamav3 (MIT License)
   https://github.com/turboderp-org/exllamav3
-  EXL3 quantization format and trellis/QTIP specification.
+  EXL3 quantization format and trellis/QTIP specification; the EXL3 encoder in
+  tools/exl3_quant/ is an independent implementation of that scheme.
 
 - nemochonk-gufo-extension (MIT License)
   Copyright (c) 2026 NemoChonk Gufo Extension Contributors

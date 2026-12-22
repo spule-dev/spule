@@ -18,10 +18,11 @@
 namespace spule::exl3q {
 
 // One kernel launch must stay far below amdgpu's lockup timeout: on this APU compute shares the
-// gfx ring with the desktop, and a multi-second dispatch resets the GPU (and took M1 down). The
-// encoder therefore launches a unit's tiles in chunks: the first launch encodes one tile per block
-// and is timed, the later ones hold as many whole rounds of `blocks` tiles as fit into
-// kLaunchTargetMs. A launch that still takes longer than kLaunchLimitMs stops the encode.
+// gfx ring with the desktop, and a multi-second dispatch resets the GPU (and can take the node
+// down). The encoder therefore launches a unit's tiles in chunks: the first launch encodes one
+// tile per block and is timed, the later ones hold as many whole rounds of `blocks` tiles as fit
+// into kLaunchTargetMs. That sizing is the protection; kLaunchLimitMs is only checked after a
+// launch has finished and stops the encode when the timing estimate was badly off.
 constexpr double kLaunchTargetMs = 200.0;
 constexpr double kLaunchLimitMs = 1000.0;
 

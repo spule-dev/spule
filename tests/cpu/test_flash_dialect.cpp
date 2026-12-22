@@ -534,11 +534,20 @@ int test_tp_fingerprint_env() {
     SPULE_CHECK(dump_a != base);
     SPULE_CHECK(dump_a == dump_b);
     unsetenv("SPULE_DUMP_DIR");
+    // Hashed as resolved: NemoChonk defaults to off, so "0" pairs with unset; "1" pairs with "true".
     setenv("SPULE_FUSED_BOTH_LDS64", "0", 1);
     const uint64_t lds0 = spule::dist::compute_tp_model_fingerprint(cfg, mcfg);
     setenv("SPULE_FUSED_BOTH_LDS64", "1", 1);
     const uint64_t lds1 = spule::dist::compute_tp_model_fingerprint(cfg, mcfg);
-    SPULE_CHECK(lds0 != base && lds1 != base && lds0 != lds1);
+    setenv("SPULE_FUSED_BOTH_LDS64", "true", 1);
+    const uint64_t lds_true = spule::dist::compute_tp_model_fingerprint(cfg, mcfg);
+    SPULE_CHECK(lds0 == base && lds1 != base && lds_true == lds1);
+    // Flash defaults to on: unset pairs with "1".
+    spule::loader::HfModelConfig flash = mcfg;
+    flash.dialect = spule::loader::ConfigDialect::MistralLarge5;
+    const uint64_t flash_on = spule::dist::compute_tp_model_fingerprint(cfg, flash);
+    unsetenv("SPULE_FUSED_BOTH_LDS64");
+    SPULE_CHECK(flash_on == spule::dist::compute_tp_model_fingerprint(cfg, flash));
     unsetenv("SPULE_FUSED_BOTH_LDS64");
     SPULE_CHECK(base == spule::dist::compute_tp_model_fingerprint(cfg, mcfg));
     return 0;

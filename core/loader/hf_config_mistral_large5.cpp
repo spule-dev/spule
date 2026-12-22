@@ -339,6 +339,11 @@ bool parse_mistral_large5(const std::filesystem::path& root,
         err = "config.json: mtp_depth and mtp.depth disagree";
         return false;
     }
+    // The engine runs the MTP indexer with the trunk's indexer shape.
+    if (o.mtp_dsa_n_heads != o.dsa_n_heads || o.mtp_dsa_head_dim != o.dsa_head_dim) {
+        err = "config.json: mtp.dsa n_heads/head_dim differ from index_n_heads/index_head_dim (unsupported)";
+        return false;
+    }
     // The Flash MTP layer has no shortcut MoE (no shortcut_moe_* tensors under mtp_layers.*).
     o.mtp_shortcut_moe = false;
 
