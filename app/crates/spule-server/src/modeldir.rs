@@ -105,15 +105,20 @@ pub fn load_serving_files_with_model_dir(
 
 /// Reads Pixtral vision geometry and special token IDs from `config.json` (and
 /// optional `preprocessor_config.json`), returning `None` for text-only models.
-/// A Mistral-native checkpoint has no `vision_config` there; its `params.json`
-/// `vision_encoder` block carries the same keys and is used instead.
+/// A Mistral-native checkpoint has no `vision_config` there; its params file
+/// (`params.json`, or the one `spule-model.json` names) carries the same keys in
+/// `vision_encoder` and is used instead.
 pub fn read_vision_config(dir: &Path) -> Option<VisionConfig> {
     let hf = read_json(&dir.join("config.json"))
         .filter(|c| c.get("vision_config").is_some_and(Json::is_object));
     let cfg = match hf {
         Some(c) => c,
         None => {
-            let params = read_json(&dir.join("params.json"))?;
+            let params_name = read_json(&dir.join("spule-model.json"))
+                .and_then(|m| m.get("params").and_then(Json::as_str).map(str::to_owned))
+                .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains(".."))
+                .unwrap_or_else(|| "params.json".to_owned());
+            let params = read_json(&dir.join(params_name))?;
             let enc = params.get("vision_encoder")?.as_object()?.clone();
             let mut wrapped = serde_json::Map::new();
             wrapped.insert("vision_config".into(), Json::Object(enc));
@@ -322,9 +327,17 @@ mod tests {
         assert_eq!((vc.patch_size, vc.spatial_merge_size, vc.longest_edge), (14, 2, 1540));
         assert_eq!((vc.image_token_id, vc.image_break_token_id, vc.image_end_token_id), (10, 12, 13));
 
-        // A text-only params.json stays text-only.
+        // The manifest may name another params file.
+        let enc = fs::read_to_string(dir.join("params.json")).unwrap();
+        fs::write(dir.join("flash-params.json"), enc).unwrap();
         fs::write(dir.join("params.json"), r#"{"dim": 5632}"#).unwrap();
-        assert!(read_vision_config(&dir).is_none());
+        assert!(read_vision_config(&dir).is_none(), "a text-only params.json stays text-only");
+        fs::write(
+            dir.join("spule-model.json"),
+            r#"{"dialect": "mistral_large5", "params": "flash-params.json"}"#,
+        )
+        .unwrap();
+        assert_eq!(read_vision_config(&dir), Some(vc));
         let _ = fs::remove_dir_all(&dir);
     }
 }

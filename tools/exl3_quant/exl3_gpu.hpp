@@ -23,7 +23,7 @@ namespace spule::exl3q {
 // and is timed, the later ones hold as many whole rounds of `blocks` tiles as fit into
 // kLaunchTargetMs. A launch that still takes longer than kLaunchLimitMs stops the encode.
 constexpr double kLaunchTargetMs = 200.0;
-constexpr double kLaunchLimitMs = 2000.0;
+constexpr double kLaunchLimitMs = 1000.0;
 
 // Tiles for the next launch: whole rounds of `blocks` tiles that fit into target_ms at
 // ms_per_round (at least one round), capped at tiles_left.

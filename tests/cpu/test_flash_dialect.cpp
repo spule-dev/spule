@@ -457,45 +457,61 @@ int test_mtp_exl3_source() {
     TensorNameMap names;
     std::string err;
     SPULE_CHECK(TensorNameMap::mistral_large5(kPattern, names, err));
+    // The checkpoint: fc stays BF16 (loaded unquantized), the expert and wq_b sources are
+    // replaced by the EXL3 requant in the extra source.
     const SynthTensor fc_bf16 = bf16("mtp_linear.weight", {128, 256}, 0x11);  // [out, in]
     const SynthTensor norm = bf16("mtp_norm.weight", {128}, 0x22);
-    SPULE_CHECK(write_safetensors(d.path / "model.safetensors", {fc_bf16, norm}));
-    // y = x W with I = 256, N = 128, K = 4: trellis [I/16, N/16, 16 K] I16.
+    const SynthTensor w1_src = bf16("mtp_layers.0.experts.0.w1.weight", {256, 128}, 0x33);
+    const SynthTensor w2_src = bf16("mtp_layers.0.experts.0.w2.weight", {128, 256}, 0x44);
+    const SynthTensor wqb_src = bf16("mtp_layers.0.attention.indexer.wq_b.weight", {128, 256}, 0x55);
+    SPULE_CHECK(write_safetensors(d.path / "model.safetensors", {fc_bf16, norm, w1_src, w2_src, wqb_src}));
+    // y = x W with input I, output N, K = 4: trellis [I/16, N/16, 16 K] I16.
     const uint32_t marker = 0x83DCD12Du;  // STRIX_EXL3_MARKER_MUL1
     std::vector<uint8_t> mb(4);
     std::memcpy(mb.data(), &marker, 4);
-    const std::vector<SynthTensor> exl3 = {
-        {"mtp_linear.trellis", "I16", {16, 8, 64}, std::vector<uint8_t>(16u * 8u * 64u * 2u, 0x5A)},
-        {"mtp_linear.suh", "F16", {256}, std::vector<uint8_t>(256u * 2u, 0x3C)},
-        {"mtp_linear.svh", "F16", {128}, std::vector<uint8_t>(128u * 2u, 0x3C)},
-        {"mtp_linear.mul1", "I32", {}, mb},
+    std::vector<SynthTensor> exl3;
+    auto unit = [&](const std::string& base, uint32_t in, uint32_t out) {
+        exl3.push_back({base + ".trellis", "I16", {in / 16u, out / 16u, 64},
+                        std::vector<uint8_t>(static_cast<size_t>(in / 16u) * (out / 16u) * 64u * 2u, 0x5A)});
+        exl3.push_back({base + ".suh", "F16", {in}, std::vector<uint8_t>(in * 2u, 0x3C)});
+        exl3.push_back({base + ".svh", "F16", {out}, std::vector<uint8_t>(out * 2u, 0x3C)});
+        exl3.push_back({base + ".mul1", "I32", {}, mb});
     };
+    unit("mtp_layers.0.experts.0.w1", 128, 256);
+    unit("mtp_layers.0.experts.0.w2", 256, 128);
+    unit("mtp_layers.0.attention.indexer.wq_b", 256, 128);
     SPULE_CHECK(write_safetensors(d.path / "model-mtp-exl3.safetensors", exl3));
 
     ArchiveOpenOptions opts;
     opts.names = &names;
-    opts.extra_sources.push_back({(d.path / "model-mtp-exl3.safetensors").string(), {"mtp_linear.", "mtp_layers."}});
+    opts.extra_sources.push_back({(d.path / "model-mtp-exl3.safetensors").string(), {"mtp_layers."}});
     SafetensorsArchive ar;
     SPULE_CHECK(ar.open(d.path.string(), opts, err));
     SPULE_CHECK(ar.find("mtp.fc.weight") != nullptr);
-    SPULE_CHECK(ar.find("mtp.fc.trellis") != nullptr);
-    SPULE_CHECK(ar.find("mtp.fc.mul1") != nullptr);
-    SPULE_CHECK(spule::loader::superseded_by_exl3(ar, "mtp.fc.weight"));
+    SPULE_CHECK(ar.find("mtp.fc.trellis") == nullptr);
+    SPULE_CHECK(ar.find("mtp.layers.0.ffn.experts.0.w1.trellis") != nullptr);  // the load marker
+    SPULE_CHECK(ar.find("mtp.layers.0.ffn.experts.0.w2.mul1") != nullptr);
+    SPULE_CHECK(ar.find("mtp.layers.0.mixer.indexer_wq_b.trellis") != nullptr);
+    SPULE_CHECK(spule::loader::superseded_by_exl3(ar, "mtp.layers.0.ffn.experts.0.w1.weight"));
+    SPULE_CHECK(spule::loader::superseded_by_exl3(ar, "mtp.layers.0.mixer.indexer_wq_b.weight"));
+    SPULE_CHECK(!spule::loader::superseded_by_exl3(ar, "mtp.fc.weight"));
     SPULE_CHECK(!spule::loader::superseded_by_exl3(ar, "mtp.norm.weight"));
 
     spule::loader::Exl3ModelInventory inv;
     SPULE_CHECK(spule::loader::build_exl3_inventory(ar, inv, err));
     bool found = false;
     for (const auto& l : inv.dense_linears) {
-        if (l.prefix != "mtp.fc") continue;
+        SPULE_CHECK(l.prefix != "mtp.fc");
+        if (l.prefix != "mtp.layers.0.mixer.indexer_wq_b") continue;
         found = l.input_dim == 256u && l.output_dim == 128u && l.bits == 4u && l.codebook == STRIX_CODEBOOK_MUL1;
     }
     SPULE_CHECK(found);
 
+    // MTP budget: the EXL3 units plus the BF16 fc and norm; the superseded sources do not count.
     uint64_t exl3_bytes = 0;
     for (const auto& t : exl3) exl3_bytes += t.bytes.size();
     const auto b = spule::loader::estimate_weight_budget(ar, 1u, true, false);
-    SPULE_CHECK(b.mtp_bytes == exl3_bytes + norm.bytes.size());
+    SPULE_CHECK(b.mtp_bytes == exl3_bytes + fc_bf16.bytes.size() + norm.bytes.size());
     const auto b_off = spule::loader::estimate_weight_budget(ar, 1u, false, false);
     SPULE_CHECK(b_off.per_rank_bytes == 0u);
     return 0;

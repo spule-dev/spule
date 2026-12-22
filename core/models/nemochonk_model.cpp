@@ -1017,7 +1017,19 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         if (expect_mtp && archive.find(kFlashMtpExl3Marker) == nullptr) {
             err = "mistral_large5: the MTP drafter needs the EXL3-requantized MTP layer (M7.5: spule_exl3_quant "
                   "merge, then list the merged file in spule-model.json extra_sources with include_prefixes "
-                  "[\"mtp_linear.\", \"mtp_layers.\"]); load with enable_mtp=0";
+                  "[\"mtp_layers.\"]); load with enable_mtp=0";
+            return SPULE_ERR_UNSUPPORTED_MODEL;
+        }
+        // Merges made before fc went F16 carry an EXL3 mtp_linear whose K6 encode clips the
+        // hidden-half outliers (cos 0.94); refuse it rather than draft with it.
+        if (expect_mtp && archive.find("mtp.fc.trellis") != nullptr) {
+            err = "mistral_large5: the merged MTP file holds an EXL3 mtp_linear (an older spule_exl3_quant "
+                  "merge); re-merge without it, fc loads unquantized from the checkpoint";
+            return SPULE_ERR_UNSUPPORTED_MODEL;
+        }
+        // The F16 fc slices its input columns per rank as [embedding half | hidden half].
+        if (expect_mtp && tp_size_ > 2u) {
+            err = "mistral_large5: the MTP drafter supports TP <= 2";
             return SPULE_ERR_UNSUPPORTED_MODEL;
         }
     }
@@ -1726,11 +1738,11 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
     mtp_routed_per_tok_bytes_ = 0;
     // Flash: fc stays unquantized (F16, row-parallel like the EXL3 fc); the rest of the layer is the
     // EXL3 requant. NemoChonk: everything EXL3 as shipped.
-    const bool mtp_fc_f16 = expect_mtp && cfg_.dialect == loader::ConfigDialect::MistralLarge5 &&
-                            dense_map.count("mtp.fc") == 0;
+    const bool mtp_fc_f16 = expect_mtp && cfg_.dialect == loader::ConfigDialect::MistralLarge5;
     auto load_mtp_fc = [&]() -> bool {
         if (!mtp_fc_f16) return prepare_dense("mtp.fc", mtp_.fc, shard_row);
         const size_t D2 = static_cast<size_t>(cfg_.hidden_size) * 2u;
+        std::fprintf(stderr, "spule[rank=%u]: MTP fc unquantized (F16), MoE on the ffn_norm output\n", tp_rank_);
         return upload_f16_cols("mtp.fc.weight", cfg_.hidden_size, D2,
                                static_cast<size_t>(tp_rank_) * local_mtp_fc_in_, local_mtp_fc_in_, mtp_.fc_f16);
     };
@@ -1748,9 +1760,11 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         }
         mtp_.is_moe = cfg_.mtp_is_moe;
         if (mtp_.is_moe) {
-            // Flash's MTP layer has no shortcut input: its MoE routes on the ffn_norm output like
-            // the shared expert, so the routed input norm is ffn_norm (both norms give one tensor).
+            // Flash's MTP layer has no shortcut MoE (no shortcut_moe_pre_norm): router, routed and
+            // shared experts all read the ffn_norm output (run_mtp_tail). ffn_norm only fills the
+            // unused shortcut-norm slot there.
             const bool flash = cfg_.dialect == loader::ConfigDialect::MistralLarge5;
+            mtp_.moe_on_ffn_input = flash;
             if (!load_moe_weights(mpfx, false, mtp_.moe, flash ? mpfx + ".ffn_norm.weight" : std::string())) {
                 return SPULE_ERR_IO;
             }
@@ -3560,7 +3574,16 @@ bool NemoChonkEngine::run_mtp_tail(int slot, std::string& err) {
         !all_reduce_pair_checked(d_upd_, static_cast<size_t>(D), nullptr, 0u, "mtp_mqa_o_proj", err)) {
         return false;
     }
-    if (mtp_.is_moe) {
+    if (mtp_.is_moe && mtp_.moe_on_ffn_input) {
+        if (!kernels::launch_add_rmsnorm(
+                d_mtp_x_, d_upd_, mtp_.ffn_norm, d_mtp_res_, d_cur_, 1, D, rms_eps, stream_)) {
+            err = "MTP post-attention add+rmsnorm failed";
+            return false;
+        }
+        if (!run_moe_block(mtp_.moe, d_cur_, d_cur_, d_upd_, 1, err)) {
+            return false;
+        }
+    } else if (mtp_.is_moe) {
         if (!kernels::launch_mtp_post_attn_norms(
                 d_mtp_x_, d_upd_, mtp_.ffn_norm, mtp_.moe.shortcut_pre_norm,
                 d_mtp_res_, d_cur_, d_shortcut_, D, rms_eps, stream_)) {

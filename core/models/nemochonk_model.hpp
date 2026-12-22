@@ -108,6 +108,9 @@ struct MtpWeights {
     MqaLayerWeights mqa;
     float* ffn_norm = nullptr;           // [D]
     bool is_moe = false;
+    // NemoChonk-Flash: the MoE is a plain FFN MoE (router + routed experts on the ffn_norm output);
+    // NemoChonk routes on the pre-attention shortcut input.
+    bool moe_on_ffn_input = false;
     strix_weights dense_w1 = nullptr;
     strix_weights dense_w2 = nullptr;
     MoeLayerWeights moe;
