@@ -42,7 +42,7 @@ Key numbers for NemoChonk-Nano (`main` @ `461d7d7`, official sampling defaults `
 | **Average decode** (all 8 sampled workloads) | | **`60.2 tok/s`** | | **`81.5 tok/s`** |
 | **Peak decode** (warm 25.6k, sampled / greedy) | `0.79 s` / `0.91 s` | `69.5` / `75.1 tok/s` | `0.42 s` / `0.40 s` | **`95.2` / `108.4 tok/s`** |
 
-Key numbers for NemoChonk-Flash on `TP=2` (`feat/m7-flash` @ `3654b81`, greedy `temperature=0.0`, `reasoning_effort=low`, `mtp_drafts=3`, `max_context=262144`):
+Key numbers for NemoChonk-Flash on `TP=2` (`main` @ `3654b81`, greedy `temperature=0.0`, `reasoning_effort=low`, `mtp_drafts=3`, `max_context=262144`):
 
 | Workload | `TP=2` TTFT | `TP=2` Decode |
 |---|---:|---:|
@@ -51,6 +51,8 @@ Key numbers for NemoChonk-Flash on `TP=2` (`feat/m7-flash` @ `3654b81`, greedy `
 | `cold_8k` (6.4k) | `9.34 s` (`685 tok/s`) | `43.0 tok/s` |
 | `cold_32k` (25.6k) | `37.67 s` (`681 tok/s`) | `40.7 tok/s` |
 | `warm_32k` (25.3k cached) | `1.39 s` | `29.2 tok/s` |
+
+With official sampling defaults (`temperature=1.0`, `min_p=0.005`, `reasoning_effort=high`), real-world chat/code decode runs around **~30–35 tok/s** (`31.0` short German chat, `34.8` Python code gen on `7671c7e`).
 
 > **Flash is a preview.** The weights are Mia-AiLab's 3.0bpw EXL3 preview quant of the Mistral preview model. In German (and likely other non-English) output we see occasional single words in another script (Thai, Hindi, Korean, Chinese) in long answers, also with stricter sampling; Nano does not show this. We believe it comes from the quantization (calibration data), not from spule: tokenizer, chat template and sampling defaults match the model card. Contributions of better quants are welcome.
 
@@ -225,22 +227,20 @@ Check that `ibv_devices` lists the `usb4_rdma*` devices on both nodes before sta
 
 ---
 
-<a id="benchmarks"></a>
-
 ### Running NemoChonk-Flash (`TP=2`)
 
 Flash needs both nodes (84.7 GiB weights + 7.3 GiB pool per node; 128 GB machines). The model directory combines three sources, identical on both nodes:
 
 1. All files of [Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw) (~160 GiB, includes `params.json`, `tekken.json` and the original-format MTP layer `model-mtp.safetensors` with MXFP4 experts and BF16 linears).
 2. The vision shard `consolidated-00013-of-00013.safetensors` (~17 GiB) from [mistralai/NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview).
-3. The MTP layer requantized to EXL3 (experts K4, linears K6) with `spule_exl3_quant` from `core/` (built with the core):
+3. *(Optional, for MTP3)* The MTP layer requantized to EXL3 (experts K4, linears K6; `mtp_linear` stays F16 from `model-mtp.safetensors`) with `./build/rocm10/spule_exl3_quant` (built with `core/`). You can parallelize across both nodes with `--shard 0/2` and `--shard 1/2` (~18 min per node), or skip this step and run with `--mtp-drafts 0`:
 
 ```bash
 # GPU encoder, resumable; check compares every unit against the source, merge writes the file spule loads
-spule_exl3_quant gpu-self-test
-spule_exl3_quant encode --src model-mtp.safetensors --out mtp-rq --gpu
-spule_exl3_quant check  --src model-mtp.safetensors --out mtp-rq
-spule_exl3_quant merge  --src model-mtp.safetensors --out mtp-rq --file model-mtp-exl3.safetensors
+./build/rocm10/spule_exl3_quant gpu-self-test
+./build/rocm10/spule_exl3_quant encode --src model-mtp.safetensors --out mtp-rq --gpu
+./build/rocm10/spule_exl3_quant check  --src model-mtp.safetensors --out mtp-rq
+./build/rocm10/spule_exl3_quant merge  --src model-mtp.safetensors --out mtp-rq --file model-mtp-exl3.safetensors
 ```
 
 Then add a `spule-model.json` manifest next to the weights:
@@ -273,6 +273,8 @@ spule serve --model /path/to/nemochonk-flash --host 127.0.0.1 --port 8102 \
 ```
 
 Loading takes about 3 minutes from a warm page cache. To switch between Nano and Flash, stop the leader first, then the worker, and start the other model the same way (worker first). Use a separate `--disk-cache-dir` per model. `--model-alias <id>` adds a second model ID, so clients can keep one fixed name across a switch.
+
+<a id="benchmarks"></a>
 
 <details>
 <summary><strong>Benchmarks (NemoChonk-Nano-95B-A7B <code>sc_4.12bpw</code>, 1M context, Strix Halo <code>gfx1151</code>)</strong></summary>
@@ -318,7 +320,7 @@ Memory footprint for `sc_4.12bpw` (including MTP + Pixtral Vision):
 
 Measured end-to-end over HTTP SSE (`spule serve`, ROCm 10.1, `max_context=262144`, `kv_fp8=true`, `mtp_drafts=3`, Vision enabled, 12 cache slots, driver in native framed mode). Single runs.
 
-#### Greedy (`temperature=0.0`, `reasoning_effort=low`), `feat/m7-flash` @ `3654b81`
+#### Greedy (`temperature=0.0`, `reasoning_effort=low`), `main` @ `3654b81`
 
 | Workload | `TP=2` TTFT / PP | `TP=2` Decode |
 |---|---:|---:|
@@ -329,9 +331,9 @@ Measured end-to-end over HTTP SSE (`spule serve`, ROCm 10.1, `max_context=262144
 | `warm_32k` (25.3k cached) | `1.39 s` | `29.2 tok/s` |
 | `tool_call` (end-to-end) | ok | — |
 
-#### Official model-card defaults (`temperature=1.0`, `top_p=1.0`, `min_p=0.005`, `reasoning_effort=high`), earlier build `56a4f25`
+#### Official model-card defaults (`temperature=1.0`, `top_p=1.0`, `min_p=0.005`, `reasoning_effort=high`)
 
-Measured before the Q1S draft head (`7671c7e`, +5–8 % MTP decode in the core bench) and prefill snapshots in one call (`3654b81`, cold 6.4k TTFT −1.8 s):
+On `7671c7e` (with the Q1S draft head): `31.0 tok/s` short German chat, `34.8 tok/s` Python code gen. Full breakdown from earlier build `56a4f25` (before Q1S `7671c7e`, +5–8 % MTP decode in core bench, and prefill snapshots in one call `3654b81`, cold 6.4k TTFT −1.8 s):
 
 | Workload | `TP=2` TTFT | `TP=2` Decode |
 |---|---:|---:|
@@ -367,6 +369,7 @@ spule/
 │       ├── spule-server/      # axum OpenAI HTTP/SSE server, minijinja templates, tokenizer, vision prep, prefix/disk cache
 │       └── spule-cli/         # spule serve | worker | bench | inspect
 ├── install.sh                 # Interactive Strix Halo installer (TP=1 and TP=2)
+├── tools/exl3_quant/          # GPU/CPU EXL3 requantizer for Flash MTP
 └── tests/                     # CPU, GPU, RDMA, and offline installer tests
 ```
 
