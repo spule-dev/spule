@@ -1526,7 +1526,10 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
                upload_f16_mat(pfx + ".mixer.indexer_weights_proj.weight", idx_h, D, w.idx_wproj_f16);
     };
 
-    auto load_moe_weights = [&](const std::string& pfx, bool has_reader, MoeLayerWeights& w) -> bool {
+    // pre_norm: the norm of the router / routed-expert input (the shortcut input). Empty means
+    // the layer's own shortcut_moe_pre_norm.
+    auto load_moe_weights = [&](const std::string& pfx, bool has_reader, MoeLayerWeights& w,
+                                const std::string& pre_norm = std::string()) -> bool {
         const size_t D = cfg_.hidden_size;
         const size_t E = cfg_.num_routed_experts;
         const size_t latent = cfg_.moe_expert_latent_dim;
@@ -1536,7 +1539,8 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
                 return false;
             }
         }
-        if (!upload_f32_vec(ffn_pfx + ".shortcut_moe_pre_norm.weight", D, w.shortcut_pre_norm) ||
+        if (!upload_f32_vec(pre_norm.empty() ? ffn_pfx + ".shortcut_moe_pre_norm.weight" : pre_norm, D,
+                            w.shortcut_pre_norm) ||
             !upload_f16_mat(ffn_pfx + ".gate.weight", E, D, w.gate_f16) ||
             !upload_f32_vec(ffn_pfx + ".router_biases", E, w.router_biases) ||
             !upload_f32_vec(ffn_pfx + ".routed_expert_norm.weight", latent, w.routed_norm) ||
@@ -1744,7 +1748,10 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         }
         mtp_.is_moe = cfg_.mtp_is_moe;
         if (mtp_.is_moe) {
-            if (!load_moe_weights(mpfx, false, mtp_.moe)) {
+            // Flash's MTP layer has no shortcut input: its MoE routes on the ffn_norm output like
+            // the shared expert, so the routed input norm is ffn_norm (both norms give one tensor).
+            const bool flash = cfg_.dialect == loader::ConfigDialect::MistralLarge5;
+            if (!load_moe_weights(mpfx, false, mtp_.moe, flash ? mpfx + ".ffn_norm.weight" : std::string())) {
                 return SPULE_ERR_IO;
             }
         } else {
