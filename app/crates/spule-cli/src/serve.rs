@@ -182,9 +182,21 @@ pub struct ServeArgs {
     /// the measured cost of a session fork)
     #[arg(long, default_value_t = 128)]
     pub prefix_min_tokens: usize,
-    /// Requests that may wait while one is generating
+    /// Requests that may wait while --max-active ones run
     #[arg(long, default_value_t = 16)]
     pub queue: usize,
+    /// Requests computed at the same time, time-sliced step by step (1: one after the
+    /// other). Interactive requests get three times the GPU share of background ones
+    /// (header x-spule-priority: background, or "service_tier": "flex")
+    #[arg(long, default_value_t = 4)]
+    pub max_active: usize,
+    /// Prompt tokens prefilled per step while other requests run (they wait for at most
+    /// one such slice); alone, a request prefills twice as many per step
+    #[arg(long, default_value_t = 4096)]
+    pub prefill_slice: usize,
+    /// Seconds a request may wait in the queue before it is refused (0: no limit)
+    #[arg(long, default_value_t = 300)]
+    pub max_queue_wait: u64,
     /// Directory for saved session states on disk, the second tier of the prefix cache
     /// (states that leave memory, and all of them at shutdown; the next start loads them).
     /// Use one directory per model: other snapshot files there are deleted. With
@@ -350,6 +362,9 @@ pub fn run(args: ServeArgs) -> Result<(), String> {
             snapshot_fine_block: args.prefix_fine_block,
             snapshot_min_tokens: args.prefix_min_tokens,
             queue_capacity: args.queue.max(1),
+            max_active: args.max_active.max(1),
+            prefill_slice: args.prefill_slice.max(1),
+            max_queue_wait: (args.max_queue_wait > 0).then(|| Duration::from_secs(args.max_queue_wait)),
             log_requests: !args.quiet,
             disk_cache_bytes,
             ..engine::EngineConfig::default()

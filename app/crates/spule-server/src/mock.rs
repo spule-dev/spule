@@ -74,6 +74,9 @@ pub struct MockFaults {
     pub decode: Option<BackendError>,
     /// The next decode panics (a bug on the engine thread).
     pub panic_decode: bool,
+    /// The next this many decode steps fail with `OutOfMemory` before they change
+    /// anything (the KV cache could not grow).
+    pub decode_oom: usize,
     /// Creating or forking a session fails with `OutOfMemory` while this many
     /// sessions are alive (a full GPU).
     pub max_live_sessions: Option<isize>,
@@ -398,6 +401,10 @@ impl Backend for MockBackend {
             }
             if let Some(err) = faults.decode.take() {
                 return Err(err);
+            }
+            if faults.decode_oom > 0 {
+                faults.decode_oom -= 1;
+                return Err(BackendError::OutOfMemory("mock: the KV cache cannot grow".into()));
             }
         }
         if !self.step_delay.is_zero() {

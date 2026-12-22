@@ -10,7 +10,7 @@
 use serde_json::{json, Map, Value as Json};
 
 use crate::backend::SamplingParams;
-use crate::engine::{FinishReason, Usage};
+use crate::engine::{FinishReason, Priority, Usage};
 use crate::parse::OutputEvent;
 use crate::prompt::{PromptError, PromptOptions};
 
@@ -192,6 +192,8 @@ pub struct ChatRequest {
     pub sampling: SamplingOverrides,
     pub stop: Vec<String>,
     pub prompt: PromptOptions,
+    /// From `service_tier`: "flex" asks for a background share (None: not given).
+    pub priority: Option<Priority>,
 }
 
 const MAX_STOP_SEQUENCES: usize = 16;
@@ -446,6 +448,14 @@ pub fn parse_chat_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
         }
     }
 
+    // OpenAI's tiers; only "flex" (slower, cheaper) changes anything here.
+    let priority = match obj.get("service_tier") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(t)) if t == "flex" => Some(Priority::Background),
+        Some(Json::String(_)) => Some(Priority::Interactive),
+        Some(_) => return Err(invalid_type("service_tier", "a string")),
+    };
+
     Ok(ChatRequest {
         model,
         messages,
@@ -459,6 +469,7 @@ pub fn parse_chat_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
             kwargs,
             add_generation_prompt: true,
         },
+        priority,
     })
 }
 

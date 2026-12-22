@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crate::backend::{BackendError, SamplingParams};
 use crate::engine::{
     EngineConfig, EngineEvent, EngineHandle, EngineState, FailureKind, FinishReason,
-    GenerationRequest, JobHandle, SubmitError,
+    GenerationRequest, JobHandle, Priority, SubmitError,
 };
 use crate::disk_cache::{encode_meta, snapshot_key};
 use crate::cache::EntryKind;
@@ -78,6 +78,7 @@ impl Rig {
             sampling: SamplingParams::greedy(),
             stop: Vec::new(),
             eos: vec![self.tok.specials().id("</s>").unwrap()],
+            priority: Priority::Interactive,
         }
     }
 
@@ -368,7 +369,7 @@ fn cancel_stops_generation_and_engine_keeps_serving() {
 
 #[test]
 fn full_queue_reports_busy() {
-    let config = EngineConfig { queue_capacity: 1, ..cfg() };
+    let config = EngineConfig { queue_capacity: 1, max_active: 1, ..cfg() };
     let r = rig(config, |b| b.step_delay = Duration::from_millis(5), |_| "y".repeat(50));
     let mut handles = Vec::new();
     let mut busy = 0;
@@ -562,6 +563,7 @@ fn a_respelled_reply_between_images_continues_the_saved_state() {
         sampling: sampled(seed),
         stop: Vec::new(),
         eos: vec![eos],
+        priority: Priority::Interactive,
     };
 
     let mut prompt1 = vec![bos, inst, img, img_end];
@@ -916,7 +918,8 @@ fn dangling_tool_calls_finish_as_tool_calls() {
 
 #[test]
 fn shutdown_cancels_refuses_and_joins() {
-    let r = rig(cfg(), |b| b.step_delay = Duration::from_millis(2), |_| "x".repeat(5000));
+    let config = EngineConfig { max_active: 1, ..cfg() };
+    let r = rig(config, |b| b.step_delay = Duration::from_millis(2), |_| "x".repeat(5000));
     let mut running = r.engine.submit(r.request("<s>[INST]lang[/INST]")).unwrap();
     let queued = r.engine.submit(r.request("<s>[INST]auch lang[/INST]")).unwrap();
     // Wait until the first one produces output.
@@ -978,6 +981,7 @@ fn multimodal_prefix_cache_distinguishes_same_size_images_and_reuses_same_image(
         sampling: SamplingParams::greedy(),
         stop: Vec::new(),
         eos: vec![eos],
+        priority: Priority::Interactive,
     };
     let ev1 = r.run(req1);
     assert_eq!(finished(&ev1).1.cached_tokens, 0);
@@ -998,6 +1002,7 @@ fn multimodal_prefix_cache_distinguishes_same_size_images_and_reuses_same_image(
         sampling: SamplingParams::greedy(),
         stop: Vec::new(),
         eos: vec![eos],
+        priority: Priority::Interactive,
     };
     let ev2 = r.run(req2);
     assert_eq!(finished(&ev2).1.cached_tokens, prompt1.len() + 3);
@@ -1014,6 +1019,7 @@ fn multimodal_prefix_cache_distinguishes_same_size_images_and_reuses_same_image(
         sampling: SamplingParams::greedy(),
         stop: Vec::new(),
         eos: vec![eos],
+        priority: Priority::Interactive,
     };
     let ev3 = r.run(req3);
     assert_eq!(finished(&ev3).1.cached_tokens, 0);
@@ -1050,6 +1056,7 @@ fn rejects_unsorted_overlapping_and_oob_images_before_prefill() {
             sampling: SamplingParams::greedy(),
             stop: Vec::new(),
             eos: vec![eos],
+            priority: Priority::Interactive,
         });
         assert!(
             matches!(ev.last(), Some(EngineEvent::Failed { kind: FailureKind::BadRequest, .. })),
@@ -1434,4 +1441,344 @@ fn a_prefix_on_disk_a_few_dozen_tokens_shorter_does_not_keep_a_state_off_it() {
     assert_eq!(saved.len(), 2, "{saved:?}");
     assert_eq!(saved[0], &tokens);
     assert!(saved[1].len() > tokens.len() && saved[1].starts_with(&tokens));
+}
+
+// ---------------------------------------------------------------------------------------
+// Several requests at once: time-slicing, priorities and the queue.
+
+/// Collects a job's events on a thread, with the time each one arrived.
+fn collect_timed(job: JobHandle) -> std::thread::JoinHandle<Vec<(Instant, EngineEvent)>> {
+    std::thread::spawn(move || {
+        let mut job = job;
+        let mut events = Vec::new();
+        while let Some(ev) = job.events.blocking_recv() {
+            let done = matches!(ev, EngineEvent::Finished { .. } | EngineEvent::Failed { .. });
+            events.push((Instant::now(), ev));
+            if done {
+                job.cancel.disarm();
+                break;
+            }
+        }
+        events
+    })
+}
+
+fn untimed(events: &[(Instant, EngineEvent)]) -> Vec<EngineEvent> {
+    events.iter().map(|(_, e)| e.clone()).collect()
+}
+
+fn first_output_at(events: &[(Instant, EngineEvent)]) -> Instant {
+    events
+        .iter()
+        .find(|(_, e)| matches!(e, EngineEvent::Output(_)))
+        .map(|(t, _)| *t)
+        .expect("an output")
+}
+
+fn last_at(events: &[(Instant, EngineEvent)]) -> Instant {
+    events.last().map(|(t, _)| *t).expect("an event")
+}
+
+fn queued_positions(events: &[(Instant, EngineEvent)]) -> Vec<usize> {
+    events
+        .iter()
+        .filter_map(|(_, e)| match e {
+            EngineEvent::Queued { position, .. } => Some(*position),
+            _ => None,
+        })
+        .collect()
+}
+
+fn numbered_reply(p: &str) -> String {
+    // A different, longish answer per prompt.
+    let n = p.chars().filter(|c| c.is_ascii_digit()).collect::<String>();
+    format!("Antwort {n}: ") + &"bla ".repeat(30 + n.len() * 7)
+}
+
+#[test]
+fn requests_run_side_by_side_and_produce_what_they_produce_alone() {
+    let prompts: Vec<String> = (1..=4).map(|i| format!("<s>[INST]Frage {}[/INST]", "7".repeat(i))).collect();
+    // One after the other.
+    let serial = rig(EngineConfig { max_active: 1, ..cfg() }, |_| {}, numbered_reply);
+    let alone: Vec<String> = prompts.iter().map(|p| content(&serial.run(serial.request(p)))).collect();
+
+    let r = rig(cfg(), |b| b.step_delay = Duration::from_millis(1), numbered_reply);
+    let handles: Vec<_> = prompts
+        .iter()
+        .map(|p| collect_timed(r.engine.submit(r.request(p)).expect("submit")))
+        .collect();
+    let runs: Vec<Vec<(Instant, EngineEvent)>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    wait_idle(&r.engine);
+    for (run, want) in runs.iter().zip(&alone) {
+        assert_eq!(&content(&untimed(run)), want);
+        assert!(queued_positions(run).is_empty(), "four slots: nobody waits");
+    }
+    // Interleaved: every request had output before the first one finished.
+    let first_end = runs.iter().map(|r| last_at(r)).min().unwrap();
+    for run in &runs {
+        assert!(first_output_at(run) < first_end);
+    }
+    assert_eq!(r.stale_uses(), 0);
+    assert_eq!(r.engine.status().completed, 4);
+}
+
+#[test]
+fn a_new_request_does_not_wait_for_a_long_generation() {
+    let r = rig(
+        cfg(),
+        |b| b.step_delay = Duration::from_millis(1),
+        |p| if p.contains("kurz") { "fertig".into() } else { "x".repeat(20_000) },
+    );
+    let mut long = r.engine.submit(r.request("<s>[INST]lang[/INST]")).unwrap();
+    while let Some(ev) = long.events.blocking_recv() {
+        if matches!(ev, EngineEvent::Output(_)) {
+            break;
+        }
+    }
+    let t = Instant::now();
+    let ev = collect(r.engine.submit(r.request("<s>[INST]kurz[/INST]")).unwrap());
+    assert_eq!(content(&ev), "fertig");
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert!(r.engine.status().busy, "the long one still runs");
+    drop(long);
+    wait_idle(&r.engine);
+    assert_eq!(r.stale_uses(), 0);
+}
+
+#[test]
+fn long_prompts_prefill_in_slices_while_others_decode() {
+    let config = EngineConfig { prefill_slice: 16, snapshot_block: 0, ..cfg() };
+    let r = rig(
+        config,
+        |b| {
+            b.step_delay = Duration::from_millis(1);
+            b.prefill_per_token = Duration::from_micros(200);
+        },
+        |p| if p.contains("Dokument") { "gelesen".into() } else { "x".repeat(3000) },
+    );
+    let mut long = r.engine.submit(r.request("<s>[INST]erzähl[/INST]")).unwrap();
+    while let Some(ev) = long.events.blocking_recv() {
+        if matches!(ev, EngineEvent::Output(_)) {
+            break;
+        }
+    }
+    let before = r.stats.lock().unwrap().prefills.len();
+    let doc = format!("<s>[INST]Dokument: {}[/INST]", "Satz. ".repeat(60));
+    let len = r.tok.encode(&doc).unwrap().len();
+    let reader = collect_timed(r.engine.submit(r.request(&doc)).unwrap());
+    // The decoding request keeps producing while the document is read.
+    let mut outputs = 0;
+    while let Some(ev) = long.events.blocking_recv() {
+        if matches!(ev, EngineEvent::Output(_)) {
+            outputs += 1;
+        }
+        if r.stats.lock().unwrap().prefills.len() > before + 3 {
+            break;
+        }
+    }
+    let ev = untimed(&reader.join().unwrap());
+    assert_eq!(content(&ev), "gelesen");
+    let prefills = r.stats.lock().unwrap().prefills[before..].to_vec();
+    assert_eq!(prefills.iter().sum::<usize>(), len, "{prefills:?}");
+    assert!(prefills.len() >= len / 32, "{prefills:?}");
+    assert!(prefills.iter().all(|&n| n <= 32), "{prefills:?}");
+    assert!(outputs > 0);
+    drop(long);
+    wait_idle(&r.engine);
+}
+
+#[test]
+fn interactive_requests_get_the_larger_share() {
+    let r = rig(cfg(), |b| b.step_delay = Duration::from_millis(1), |_| "wort ".repeat(150));
+    let mut background = r.request("<s>[INST]Hintergrund[/INST]");
+    background.priority = Priority::Background;
+    let background = collect_timed(r.engine.submit(background).unwrap());
+    std::thread::sleep(Duration::from_millis(5));
+    let interactive = collect_timed(r.engine.submit(r.request("<s>[INST]Vordergrund[/INST]")).unwrap());
+    let (b, i) = (background.join().unwrap(), interactive.join().unwrap());
+    assert_eq!(content(&untimed(&b)), content(&untimed(&i)));
+    // Same work, started later, ends first.
+    assert!(last_at(&i) < last_at(&b));
+}
+
+#[test]
+fn waiting_requests_hear_their_position_and_interactive_ones_go_first() {
+    let config = EngineConfig { max_active: 1, ..cfg() };
+    let r = rig(config, |b| b.step_delay = Duration::from_millis(1), numbered_reply);
+    let running = collect_timed(r.engine.submit(r.request("<s>[INST]Eins 1[/INST]")).unwrap());
+    while r.engine.status().active == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut batch = r.request("<s>[INST]Zwei 22[/INST]");
+    batch.priority = Priority::Background;
+    let batch = r.engine.submit(batch).unwrap();
+    assert_eq!(batch.queue_position, Some(1));
+    let chat = r.engine.submit(r.request("<s>[INST]Drei 333[/INST]")).unwrap();
+    assert_eq!(chat.queue_position, Some(1), "ahead of the background request");
+    let queue = r.engine.queue();
+    assert_eq!(queue.active.len(), 1);
+    let order: Vec<(usize, Priority)> = queue.waiting.iter().map(|w| (w.position, w.priority)).collect();
+    assert_eq!(order, vec![(1, Priority::Interactive), (2, Priority::Background)]);
+    let (batch, chat) = (collect_timed(batch), collect_timed(chat));
+    let (running, batch, chat) = (running.join().unwrap(), batch.join().unwrap(), chat.join().unwrap());
+    assert_eq!(queued_positions(&batch), vec![1, 2, 1]);
+    assert_eq!(queued_positions(&chat), vec![1]);
+    assert!(last_at(&running) < first_output_at(&chat));
+    assert!(last_at(&chat) < first_output_at(&batch));
+    for (run, n) in [(&running, "1"), (&chat, "333"), (&batch, "22")] {
+        assert_eq!(content(&untimed(run)), numbered_reply(n));
+    }
+}
+
+#[test]
+fn a_client_that_leaves_the_queue_frees_its_place_at_once() {
+    let config = EngineConfig { max_active: 1, queue_capacity: 1, ..cfg() };
+    let r = rig(config, |b| b.step_delay = Duration::from_millis(2), |_| "y".repeat(300));
+    let running = r.engine.submit(r.request("<s>[INST]a[/INST]")).unwrap();
+    while r.engine.status().active == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let waiting = r.engine.submit(r.request("<s>[INST]b[/INST]")).unwrap();
+    assert!(matches!(r.engine.submit(r.request("<s>[INST]c[/INST]")), Err(SubmitError::Busy)));
+    drop(waiting);
+    assert_eq!(r.engine.status().queued, 0);
+    let next = r.engine.submit(r.request("<s>[INST]c[/INST]")).expect("room again");
+    assert!(matches!(collect(running).last(), Some(EngineEvent::Finished { .. })));
+    assert!(matches!(collect(next).last(), Some(EngineEvent::Finished { .. })));
+    wait_idle(&r.engine);
+    // The client that left never reached the model.
+    assert_eq!(r.stats.lock().unwrap().generation_inputs.len(), 2);
+}
+
+#[test]
+fn requests_that_wait_too_long_are_refused() {
+    let config = EngineConfig {
+        max_active: 1,
+        max_queue_wait: Some(Duration::from_millis(30)),
+        ..cfg()
+    };
+    let r = rig(config, |b| b.step_delay = Duration::from_millis(1), |_| "y".repeat(400));
+    let running = r.engine.submit(r.request("<s>[INST]a[/INST]")).unwrap();
+    while r.engine.status().active == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let t = Instant::now();
+    let ev = collect(r.engine.submit(r.request("<s>[INST]b[/INST]")).unwrap());
+    assert!(matches!(ev.last(), Some(EngineEvent::Failed { kind: FailureKind::QueueTimeout, .. })), "{ev:?}");
+    assert!(t.elapsed() < Duration::from_millis(300), "{:?}", t.elapsed());
+    assert!(matches!(collect(running).last(), Some(EngineEvent::Finished { .. })));
+}
+
+#[test]
+fn a_request_out_of_memory_waits_for_another_to_end() {
+    let config = EngineConfig { prefix_cache_slots: 0, ..cfg() };
+    let r = rig(config, |b| b.step_delay = Duration::from_millis(1), numbered_reply);
+    let a = collect_timed(r.engine.submit(r.request("<s>[INST]Eins 1[/INST]")).unwrap());
+    let b = collect_timed(r.engine.submit(r.request("<s>[INST]Zwei 22[/INST]")).unwrap());
+    while r.stats.lock().unwrap().decode_steps < 4 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Nothing to free (no cache, the spare is in use): one waits for the other.
+    r.faults.lock().unwrap().decode_oom = 1;
+    let (a, b) = (a.join().unwrap(), b.join().unwrap());
+    assert_eq!(content(&untimed(&a)), numbered_reply("1"));
+    assert_eq!(content(&untimed(&b)), numbered_reply("22"));
+    assert_eq!(r.faults.lock().unwrap().decode_oom, 0);
+    assert_eq!(r.stale_uses(), 0);
+}
+
+#[test]
+fn when_every_request_lacks_memory_the_youngest_gives_up() {
+    let config = EngineConfig { prefix_cache_slots: 0, ..cfg() };
+    let r = rig(config, |b| b.step_delay = Duration::from_millis(1), numbered_reply);
+    let a = collect_timed(r.engine.submit(r.request("<s>[INST]Eins 1[/INST]")).unwrap());
+    let b = collect_timed(r.engine.submit(r.request("<s>[INST]Zwei 22[/INST]")).unwrap());
+    while r.stats.lock().unwrap().decode_steps < 4 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // One waits for memory, then the other finds none either.
+    r.faults.lock().unwrap().decode_oom = 2;
+    let (a, b) = (untimed(&a.join().unwrap()), untimed(&b.join().unwrap()));
+    assert_eq!(content(&a), numbered_reply("1"));
+    assert!(matches!(b.last(), Some(EngineEvent::Failed { kind: FailureKind::Unavailable, .. })), "{b:?}");
+    assert_eq!(r.stale_uses(), 0);
+    let ev = r.run(r.request("<s>[INST]Drei 333[/INST]"));
+    assert_eq!(content(&ev), numbered_reply("333"));
+}
+
+#[test]
+fn a_request_without_memory_to_start_waits_for_a_running_one() {
+    // Room for one session only: the spare made after loading.
+    let config = EngineConfig { prefix_cache_slots: 0, ..cfg() };
+    let r = rig(config, |b| b.step_delay = Duration::from_millis(1), numbered_reply);
+    r.faults.lock().unwrap().max_live_sessions = Some(1);
+    let a = collect_timed(r.engine.submit(r.request("<s>[INST]Eins 1[/INST]")).unwrap());
+    while r.engine.status().active == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let b = collect_timed(r.engine.submit(r.request("<s>[INST]Zwei 22[/INST]")).unwrap());
+    let (a, b) = (a.join().unwrap(), b.join().unwrap());
+    assert_eq!(content(&untimed(&a)), numbered_reply("1"));
+    assert_eq!(content(&untimed(&b)), numbered_reply("22"));
+    assert!(last_at(&a) < first_output_at(&b));
+    r.faults.lock().unwrap().max_live_sessions = None;
+}
+
+#[test]
+fn a_cancel_between_prefill_slices_keeps_the_prompt_part() {
+    let config = EngineConfig { prefill_slice: 8, snapshot_block: 0, ..cfg() };
+    let r = rig(config, |b| b.prefill_per_token = Duration::from_micros(300), |_| "ok".into());
+    let prompt = format!("<s>[INST]{}[/INST]", "Lang. ".repeat(100));
+    let job = r.engine.submit(r.request(&prompt)).unwrap();
+    while r.stats.lock().unwrap().prefills.len() < 3 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(job);
+    wait_idle(&r.engine);
+    let ev = r.run(r.request(&prompt));
+    assert_eq!(content(&ev), "ok");
+    assert!(cached_tokens(&ev) >= 24, "{}", cached_tokens(&ev));
+    assert_eq!(r.last_generation_input(), r.request(&prompt).prompt);
+    assert_eq!(r.stale_uses(), 0);
+}
+
+#[test]
+fn shutdown_ends_every_running_request() {
+    let r = rig(cfg(), |b| b.step_delay = Duration::from_millis(2), |_| "x".repeat(5000));
+    let mut jobs: Vec<JobHandle> = (0..3)
+        .map(|i| r.engine.submit(r.request(&format!("<s>[INST]lang {i}[/INST]"))).unwrap())
+        .collect();
+    for job in &mut jobs {
+        while let Some(ev) = job.events.blocking_recv() {
+            if matches!(ev, EngineEvent::Output(_)) {
+                break;
+            }
+        }
+    }
+    assert_eq!(r.engine.status().active, 3);
+    assert!(r.engine.shutdown(Duration::from_secs(5)));
+    for job in &mut jobs {
+        while let Some(ev) = job.events.blocking_recv() {
+            assert!(matches!(ev, EngineEvent::Output(_)), "{ev:?}");
+        }
+    }
+    assert_eq!(r.stats.lock().unwrap().live_sessions, 0);
+}
+
+#[test]
+fn dropping_every_handle_ends_the_engine_thread() {
+    let r = rig(cfg(), |_| {}, |_| "x".into());
+    r.run(r.request("<s>[INST]a[/INST]"));
+    let Rig { engine, stats, .. } = r;
+    let probe = engine.clone();
+    drop(engine);
+    // A clone still owns the engine.
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(stats.lock().unwrap().live_sessions > 0);
+    drop(probe);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while stats.lock().unwrap().live_sessions > 0 {
+        assert!(Instant::now() < deadline, "the engine thread kept its sessions");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }

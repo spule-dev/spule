@@ -448,7 +448,7 @@ async fn errors_are_openai_shaped() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_queue_returns_503_with_retry_after() {
     let opts = Options {
-        engine: EngineConfig { queue_capacity: 1, ..Options::default().engine },
+        engine: EngineConfig { queue_capacity: 1, max_active: 1, ..Options::default().engine },
         ..Options::default()
     };
     let s = server_with(opts, |b| b.step_delay = Duration::from_millis(5), |_| "y".repeat(60));
@@ -459,7 +459,9 @@ async fn full_queue_returns_503_with_retry_after() {
         .filter(|r| r.status == StatusCode::SERVICE_UNAVAILABLE)
         .collect();
     assert!(!busy.is_empty(), "statuses: {} {} {}", a.status, b.status, c.status);
-    assert_eq!(busy[0].headers["retry-after"], "1");
+    // A guess from the measured speeds: whole seconds, at least one.
+    let retry: u64 = busy[0].headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!(retry >= 1, "{retry}");
     assert_eq!(busy[0].json()["error"]["code"], "queue_full");
     assert!([&a, &b, &c].iter().any(|r| r.status == StatusCode::OK));
 }
@@ -531,7 +533,11 @@ async fn api_key_is_required_when_set() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queued_requests_are_dropped_when_the_client_leaves() {
-    let s = server_with(Options::default(), |b| b.step_delay = Duration::from_millis(3), |p| {
+    let opts = Options {
+        engine: EngineConfig { max_active: 1, ..Options::default().engine },
+        ..Options::default()
+    };
+    let s = server_with(opts, |b| b.step_delay = Duration::from_millis(3), |p| {
         if p.ends_with("zweite") { "nie".into() } else { "x".repeat(150) }
     });
     let s = Arc::new(s);
@@ -758,4 +764,78 @@ async fn multimodal_chat_completion_and_vision_gating() {
     let rep = srv.get("/health").await;
     assert_eq!(rep.status, StatusCode::OK);
     assert_eq!(rep.json()["vision"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_endpoint_health_and_priorities() {
+    let opts = Options {
+        engine: EngineConfig { max_active: 1, ..Options::default().engine },
+        ..Options::default()
+    };
+    let s = Arc::new(server_with(opts, |b| b.step_delay = Duration::from_millis(2), |_| "y".repeat(300)));
+    let health = s.get("/health").await.json();
+    assert_eq!((health["active"].as_u64(), health["max_active"].as_u64()), (Some(0), Some(1)));
+    assert_eq!(health["queue_capacity"], 16);
+
+    let r = s.chat_with(json!({ "messages": user("x") }), &[("x-spule-priority", "sofort")]).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = s.chat(json!({ "messages": user("x"), "service_tier": 3 })).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    let first = {
+        let s = Arc::clone(&s);
+        tokio::spawn(async move { s.chat(json!({ "messages": user("erste") })).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while s.engine.status().active == 0 {
+        assert!(Instant::now() < deadline, "the first request did not start");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let by_header = {
+        let s = Arc::clone(&s);
+        tokio::spawn(async move {
+            s.chat_with(json!({ "messages": user("zweite") }), &[("x-spule-priority", "background")]).await
+        })
+    };
+    while s.engine.status().queued == 0 {
+        assert!(Instant::now() < deadline, "the second request was not queued");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let by_tier = {
+        let s = Arc::clone(&s);
+        tokio::spawn(async move { s.chat(json!({ "messages": user("dritte"), "service_tier": "flex" })).await })
+    };
+    let chat = {
+        let s = Arc::clone(&s);
+        tokio::spawn(async move { s.chat(json!({ "messages": user("vierte"), "stream": true })).await })
+    };
+    while s.engine.status().queued < 3 {
+        assert!(Instant::now() < deadline, "the requests were not queued");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let q = s.get("/v1/queue").await.json();
+    assert_eq!(q["max_active"], 1);
+    assert_eq!(q["active"][0]["phase"], "decode");
+    assert_eq!(q["active"][0]["priority"], "interactive");
+    let waiting: Vec<(u64, String)> = q["waiting"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| (w["position"].as_u64().unwrap(), w["priority"].as_str().unwrap().to_string()))
+        .collect();
+    assert_eq!(
+        waiting,
+        vec![(1, "interactive".into()), (2, "background".into()), (3, "background".into())]
+    );
+    assert!(q["waiting"][0]["eta_s"].is_u64());
+
+    // The streamed request heard its place, in a header and in SSE comments.
+    let chat = chat.await.unwrap();
+    assert_eq!(chat.status, StatusCode::OK);
+    assert_eq!(chat.headers["x-spule-queue-position"], "1");
+    assert!(chat.body.lines().any(|l| l.starts_with(": queued position=1 eta_s=")), "{}", chat.body);
+    assert_eq!(chat.sse().last().map(String::as_str), Some("[DONE]"));
+    for r in [first, by_header, by_tier] {
+        assert_eq!(r.await.unwrap().status, StatusCode::OK);
+    }
 }

@@ -13,7 +13,7 @@ use clap::Args;
 use serde_json::{json, Map, Value};
 use spule_ffi::{Engine, EngineConfig};
 use spule_server::backend::SamplingParams;
-use spule_server::engine::{self, log_line, EngineEvent, EngineHandle, EngineState, GenerationRequest};
+use spule_server::engine::{self, log_line, EngineEvent, EngineHandle, EngineState, GenerationRequest, Priority};
 use spule_server::modeldir::load_serving_files;
 use spule_server::prompt::{PromptBuilder, PromptOptions};
 use spule_server::tokenizer::TextTokenizer;
@@ -123,12 +123,13 @@ fn run_case(engine: &EngineHandle, prompt: Vec<u32>, gen_tokens: usize) -> Resul
             sampling: SamplingParams::greedy(),
             stop: Vec::new(),
             eos: Vec::new(),
+            priority: Priority::Interactive,
         })
         .map_err(|e| format!("submit: {e:?}"))?;
     let mut ttft = None;
     while let Some(ev) = job.events.blocking_recv() {
         match ev {
-            EngineEvent::Prefilled { .. } => {}
+            EngineEvent::Prefilled { .. } | EngineEvent::Queued { .. } => {}
             EngineEvent::Output(_) => {
                 ttft.get_or_insert_with(|| t0.elapsed());
             }

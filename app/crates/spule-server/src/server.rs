@@ -34,7 +34,8 @@ use tokio::sync::Semaphore;
 
 use crate::backend::SamplingParams;
 use crate::engine::{
-    EngineEvent, EngineHandle, EngineState, FailureKind, GenerationRequest, JobHandle, SubmitError,
+    EngineEvent, EngineHandle, EngineState, FailureKind, GenerationRequest, JobHandle, Priority,
+    SubmitError,
 };
 use crate::ids::{random_id, random_u64};
 use crate::openai::{self, ApiError, MessageAssembler, ResponseMeta};
@@ -118,6 +119,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/models", get(list_models))
         .route("/v1/models/{*model}", get(get_model))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/queue", get(queue))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn_with_state(Arc::clone(&state), guard))
@@ -241,12 +243,16 @@ async fn health(State(app): State<Arc<AppState>>) -> Response {
             "vision": vision_enabled(&app),
             "busy": st.busy,
             "queued": st.queued,
+            "active": st.active,
+            "max_active": st.max_active,
+            "queue_capacity": st.queue_capacity,
             "completed": st.completed,
             "cache_entries": st.cache_entries,
             "disk_entries": st.disk_entries,
             "disk_pending": st.disk_pending,
             "fork_ms": st.fork_ms,
             "prefill_tokens_per_s": st.prefill_tokens_per_s,
+            "decode_tokens_per_s": st.decode_tokens_per_s,
         }))
         .into_response(),
         EngineState::Loading => {
@@ -258,6 +264,49 @@ async fn health(State(app): State<Arc<AppState>>) -> Response {
         )
             .into_response(),
     }
+}
+
+/// The requests the engine computes and the ones that wait (their ids are the
+/// completion ids the clients got).
+async fn queue(State(app): State<Arc<AppState>>) -> Json<Value> {
+    let q = app.engine.queue();
+    let st = app.engine.status();
+    let active: Vec<Value> = q
+        .active
+        .iter()
+        .map(|a| {
+            json!({
+                "id": a.id,
+                "priority": a.priority.as_str(),
+                "phase": a.phase,
+                "prompt_tokens": a.prompt_tokens,
+                "prefilled_tokens": a.prefilled,
+                "completion_tokens": a.generated,
+                "running_s": (a.running_s * 10.0).round() / 10.0,
+            })
+        })
+        .collect();
+    let waiting: Vec<Value> = q
+        .waiting
+        .iter()
+        .map(|w| {
+            json!({
+                "id": w.id,
+                "priority": w.priority.as_str(),
+                "position": w.position,
+                "prompt_tokens": w.prompt_tokens,
+                "waited_s": (w.waited_s * 10.0).round() / 10.0,
+                "eta_s": w.eta_s,
+            })
+        })
+        .collect();
+    Json(json!({
+        "object": "queue",
+        "max_active": st.max_active,
+        "queue_capacity": st.queue_capacity,
+        "active": active,
+        "waiting": waiting,
+    }))
 }
 
 fn model_object(app: &AppState) -> Value {
@@ -286,10 +335,13 @@ async fn get_model(State(app): State<Arc<AppState>>, Path(model): Path<String>) 
     }
 }
 
-fn submit_error(e: SubmitError) -> ApiError {
+fn submit_error(app: &AppState, e: SubmitError) -> ApiError {
     match e {
         SubmitError::Loading => ApiError::unavailable("the model is still loading", "model_loading", 5),
-        SubmitError::Busy => ApiError::unavailable("too many queued requests", "queue_full", 1),
+        SubmitError::Busy => {
+            let retry = u32::try_from(app.engine.retry_after_secs()).unwrap_or(u32::MAX);
+            ApiError::unavailable("too many queued requests", "queue_full", retry)
+        }
         SubmitError::Stopping => {
             ApiError::unavailable("the server is shutting down", "server_shutting_down", 5)
         }
@@ -302,11 +354,34 @@ fn failure_error(kind: FailureKind, message: String) -> ApiError {
         FailureKind::BadRequest => ApiError::invalid(message, None),
         FailureKind::Unavailable => ApiError::unavailable(message, "out_of_memory", 5),
         FailureKind::Stopping => ApiError::unavailable(message, "server_shutting_down", 5),
+        FailureKind::QueueTimeout => ApiError::unavailable(message, "queue_timeout", 5),
         FailureKind::Fatal => ApiError::internal(message),
     }
 }
 
+/// Header that sets a request's share of the GPU: `background` (agents, batch jobs) or
+/// `interactive` (the default). It wins over the body's `service_tier`.
+const PRIORITY_HEADER: &str = "x-spule-priority";
+
+fn header_priority(headers: &HeaderMap) -> Result<Option<Priority>, ApiError> {
+    let Some(value) = headers.get(PRIORITY_HEADER) else {
+        return Ok(None);
+    };
+    match value.to_str().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Ok("background" | "low" | "batch") => Ok(Some(Priority::Background)),
+        Ok("interactive" | "normal" | "high") => Ok(Some(Priority::Interactive)),
+        _ => Err(ApiError::invalid(
+            format!("header {PRIORITY_HEADER} must be 'interactive' or 'background'"),
+            None,
+        )),
+    }
+}
+
 async fn chat_completions(State(app): State<Arc<AppState>>, req: Request) -> Response {
+    let priority = match header_priority(req.headers()) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
     let limit = app.config.max_body_bytes;
     let read = tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(req.into_body(), limit)).await;
     let body = match read {
@@ -322,14 +397,15 @@ async fn chat_completions(State(app): State<Arc<AppState>>, req: Request) -> Res
         }
         Err(_) => return ApiError::timeout("reading the request body took too long").into_response(),
     };
-    match chat(app, body).await {
+    match chat(app, body, priority).await {
         Ok(resp) => resp,
         Err(e) => e.into_response(),
     }
 }
 
-async fn chat(app: Arc<AppState>, body: Bytes) -> Result<Response, ApiError> {
+async fn chat(app: Arc<AppState>, body: Bytes, priority: Option<Priority>) -> Result<Response, ApiError> {
     let mut req = openai::parse_chat_request(&body)?;
+    let priority = priority.or(req.priority).unwrap_or_default();
     drop(body);
     for (key, value) in &app.config.default_kwargs {
         req.prompt
@@ -340,13 +416,13 @@ async fn chat(app: Arc<AppState>, body: Bytes) -> Result<Response, ApiError> {
     let Some(engine_info) = app.engine.info().cloned() else {
         return Err(match app.engine.failure() {
             Some(message) => ApiError::internal(message),
-            None => submit_error(SubmitError::Loading),
+            None => submit_error(&app, SubmitError::Loading),
         });
     };
     let max_context = engine_info.max_context;
     // Turn requests away before the costly part when they could not run anyway.
     if app.engine.queue_full() {
-        return Err(submit_error(SubmitError::Busy));
+        return Err(submit_error(&app, SubmitError::Busy));
     }
     if crate::prompt::messages_have_images(&req.messages)
         && !(engine_info.has_vision && app.prompts.vision().is_some())
@@ -403,10 +479,12 @@ async fn chat(app: Arc<AppState>, body: Bytes) -> Result<Response, ApiError> {
             sampling: req.sampling.resolve(&app.config.defaults, random_u64()),
             stop: req.stop,
             eos: app.config.eos.clone(),
+            priority,
         })
-        .map_err(submit_error)?;
+        .map_err(|e| submit_error(&app, e))?;
 
     if req.stream {
+        let queue_position = job.queue_position;
         let stream = event_stream(job, meta, req.include_usage);
         let mut resp = Sse::new(stream)
             .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
@@ -414,6 +492,10 @@ async fn chat(app: Arc<AppState>, body: Bytes) -> Result<Response, ApiError> {
         // Reverse proxies (nginx) would otherwise buffer the token stream.
         resp.headers_mut()
             .insert("x-accel-buffering", HeaderValue::from_static("no"));
+        if let Some(position) = queue_position {
+            resp.headers_mut()
+                .insert("x-spule-queue-position", HeaderValue::from(position));
+        }
         Ok(resp)
     } else {
         collect(job, meta).await
@@ -424,7 +506,7 @@ async fn collect(mut job: JobHandle, meta: ResponseMeta) -> Result<Response, Api
     let mut message = MessageAssembler::default();
     while let Some(ev) = job.events.recv().await {
         match ev {
-            EngineEvent::Prefilled { .. } => {}
+            EngineEvent::Prefilled { .. } | EngineEvent::Queued { .. } => {}
             EngineEvent::Output(o) => message.push(&o),
             EngineEvent::Finished { reason, usage } => {
                 job.cancel.disarm();
@@ -508,6 +590,11 @@ impl StreamState {
                         }
                         EngineEvent::Failed { kind, message } => {
                             self.finish_with_error(failure_error(kind, message));
+                        }
+                        // An SSE comment: clients skip it, people and tools can read it.
+                        EngineEvent::Queued { position, eta_s } => {
+                            self.out
+                                .push_back(Event::default().comment(format!("queued position={position} eta_s={eta_s}")));
                         }
                         EngineEvent::Prefilled { .. } | EngineEvent::Output(_) => {}
                     }

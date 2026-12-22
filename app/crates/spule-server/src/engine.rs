@@ -1,18 +1,24 @@
 // Copyright 2026 spule-dev
 // SPDX-License-Identifier: Apache-2.0
 
-//! The engine thread: owns the backend, runs one generation at a time and keeps
+//! The engine thread: owns the backend, runs the admitted generations and keeps
 //! the prefix cache.
 //!
-//! The GPU engine decodes a single sequence at a time, so requests queue up in a
-//! bounded channel and a dedicated thread works through them. Each job streams
-//! events back to the HTTP handler. Dropping the job handle (e.g. when the client
-//! disconnects) raises the cancel flag, which the backend polls during prefill and
-//! decode.
+//! The GPU engine computes one step of one sequence at a time. The thread admits up
+//! to `max_active` requests and time-slices between them: each action is one decode
+//! step or one prefill slice of one request, picked by fair share of GPU time
+//! (interactive requests get `interactive_weight` times the share of background
+//! ones). Sessions are independent, so this changes only the order of the work, not
+//! its result. Requests beyond `max_active` wait in a queue (interactive ones ahead
+//! of background ones, otherwise first come first served) and hear their position.
+//! Dropping the job handle (e.g. when the client disconnects) raises the cancel flag,
+//! which the backend polls during prefill and decode, and takes a waiting request out
+//! of the queue at once.
 //!
 //! The thread never takes the server down silently: a panic marks the engine as
 //! failed (health checks report it), and running out of memory for a saved state
-//! costs that state, not the request.
+//! costs that state, not the request. A request that runs out of memory while others
+//! run waits for one of them to end.
 //!
 //! With a disk budget, saved states that leave memory go to snapshot files
 //! ([`crate::disk_cache`]), and so does every saved state when the engine stops; a
@@ -25,8 +31,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -83,8 +88,20 @@ pub struct EngineConfig {
     /// the measured cost of a fork (in prefill tokens), since forking builds a new
     /// session.
     pub snapshot_min_tokens: usize,
-    /// Requests that may wait while one is running.
+    /// Requests that may wait while `max_active` ones run.
     pub queue_capacity: usize,
+    /// Requests computed at the same time, time-sliced (one step of one of them at a
+    /// time). 1 serves them one after the other.
+    pub max_active: usize,
+    /// Tokens per prefill call while other requests are active: they wait for at most
+    /// one such slice. Alone, a request prefills twice as much per call (a newcomer
+    /// still waits only for one call). 4096 is the smallest chunk the TP=2 prefill
+    /// runs as two overlapped micro-batches, so it costs no prefill speed there.
+    pub prefill_slice: usize,
+    /// Longest wait in the queue before a request is refused (None: no limit).
+    pub max_queue_wait: Option<Duration>,
+    /// GPU time share of an interactive request relative to a background one.
+    pub interactive_weight: u32,
     /// Print one line per request (timings, cache use) to stderr.
     pub log_requests: bool,
     /// Size budget of the snapshot files of the disk tier, in bytes (0 disables the
@@ -103,9 +120,33 @@ impl Default for EngineConfig {
             snapshot_fine_block: 256,
             snapshot_min_tokens: 128,
             queue_capacity: 16,
+            max_active: 4,
+            prefill_slice: 4096,
+            max_queue_wait: Some(Duration::from_secs(300)),
+            interactive_weight: 3,
             log_requests: false,
             disk_cache_bytes: 0,
             disk_min_tokens: 256,
+        }
+    }
+}
+
+/// How the engine shares the GPU between requests that run at the same time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Priority {
+    /// Someone waits for the answer (chat, web UI): the larger share, and ahead in the
+    /// queue.
+    #[default]
+    Interactive,
+    /// Agents, batch jobs: the smaller share while interactive requests run.
+    Background,
+}
+
+impl Priority {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Priority::Interactive => "interactive",
+            Priority::Background => "background",
         }
     }
 }
@@ -126,6 +167,7 @@ pub struct GenerationRequest {
     pub stop: Vec<String>,
     /// Token ids that end generation (end of sequence).
     pub eos: Vec<u32>,
+    pub priority: Priority,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,12 +211,18 @@ pub enum FailureKind {
     Unavailable,
     /// The server is shutting down.
     Stopping,
+    /// The request waited longer than `max_queue_wait` for its turn.
+    QueueTimeout,
     /// The engine failed and needs a restart.
     Fatal,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineEvent {
+    /// The request waits in the queue: `position` requests start before it (1: it is
+    /// next). Sent when it starts waiting and whenever the position changes. `eta_s`
+    /// is a rough guess of the wait, in seconds.
+    Queued { position: usize, eta_s: u64 },
     /// The prompt is in the session; generation starts.
     Prefilled {
         prompt_tokens: usize,
@@ -206,7 +254,12 @@ pub enum EngineState {
 pub struct EngineStatus {
     pub state: EngineState,
     pub busy: bool,
+    /// Requests waiting for their turn.
     pub queued: usize,
+    /// Requests being computed (time-sliced).
+    pub active: usize,
+    pub max_active: usize,
+    pub queue_capacity: usize,
     pub completed: u64,
     pub cache_entries: usize,
     /// Saved states in snapshot files (the disk tier).
@@ -217,6 +270,41 @@ pub struct EngineStatus {
     pub fork_ms: Option<f64>,
     /// Measured prefill speed, in tokens per second.
     pub prefill_tokens_per_s: Option<f64>,
+    /// Measured decode speed of one request's steps, in tokens per second.
+    pub decode_tokens_per_s: Option<f64>,
+}
+
+/// A request the engine computes (for `/v1/queue`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveView {
+    pub id: String,
+    pub priority: Priority,
+    /// "prefill" or "decode".
+    pub phase: &'static str,
+    pub prompt_tokens: usize,
+    /// Prompt tokens in the session so far, cached ones included.
+    pub prefilled: usize,
+    pub generated: usize,
+    pub running_s: f64,
+}
+
+/// A request waiting for its turn (for `/v1/queue`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaitingView {
+    pub id: String,
+    pub priority: Priority,
+    /// Requests that start before this one, plus one.
+    pub position: usize,
+    pub prompt_tokens: usize,
+    pub waited_s: f64,
+    /// A rough guess of the remaining wait.
+    pub eta_s: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct QueueView {
+    pub active: Vec<ActiveView>,
+    pub waiting: Vec<WaitingView>,
 }
 
 #[derive(Default)]
@@ -224,39 +312,90 @@ struct Shared {
     info: OnceLock<ModelInfo>,
     failure: Mutex<Option<String>>,
     busy: AtomicBool,
+    /// Entries of `queue.waiting`, readable without the lock.
     queued: AtomicUsize,
     queue_capacity: usize,
+    max_active: usize,
+    max_queue_wait: Option<Duration>,
     completed: AtomicU64,
     cache_entries: AtomicUsize,
     disk_entries: AtomicUsize,
     disk_pending: AtomicUsize,
     costs: Mutex<CostModel>,
     stopping: AtomicBool,
-    /// Cancel flag of the running job, so a shutdown can stop it.
-    active: Mutex<Option<Arc<AtomicU8>>>,
+    /// Every engine handle is gone: the thread ends once nothing runs or waits.
+    orphaned: AtomicBool,
+    /// Waiting and running requests. Lock order: `queue` before `costs`.
+    queue: Mutex<QueueState>,
+    queue_cv: Condvar,
     /// Set once the engine thread has ended (and freed the GPU engine).
     exited: Mutex<bool>,
     exited_cv: Condvar,
 }
 
-/// Running estimates of what a fork and a prefilled token cost, so the engine only
-/// forks when that is cheaper than recomputing.
+#[derive(Default)]
+struct QueueState {
+    /// Interactive requests first, then background ones, each in order of arrival.
+    waiting: VecDeque<Waiting>,
+    /// What the engine thread last published about the requests it computes.
+    active: Vec<ActiveInfo>,
+    /// Jobs taken from the queue and not yet published as running (or ended).
+    starting: usize,
+    next_seq: u64,
+    /// Set by a shutdown, so that an idle engine thread wakes up.
+    wake: bool,
+}
+
+struct Waiting {
+    job: Job,
+    /// The position last sent to the client (0: none yet).
+    reported: usize,
+}
+
+#[derive(Clone)]
+struct ActiveInfo {
+    id: String,
+    priority: Priority,
+    decoding: bool,
+    prompt_tokens: usize,
+    prefilled: usize,
+    generated: usize,
+    max_tokens: usize,
+    started: Instant,
+    cancel: Arc<AtomicU8>,
+}
+
+/// Running estimates of what a fork, a prefilled and a decoded token cost, so the
+/// engine only forks when that is cheaper than recomputing, and can guess queue waits.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct CostModel {
     fork_ms: Option<f64>,
     prefill_tokens_per_ms: Option<f64>,
+    decode_tokens_per_ms: Option<f64>,
+    /// Completion tokens of a typical request.
+    typical_out: Option<f64>,
 }
 
 impl CostModel {
     /// Prefill speed assumed until one is measured (tokens per millisecond).
     const DEFAULT_RATE: f64 = 2.0;
+    /// Decode speed assumed until one is measured (tokens per millisecond).
+    const DEFAULT_DECODE_RATE: f64 = 0.05;
+    /// Completion length assumed until requests have finished.
+    const DEFAULT_OUT: f64 = 512.0;
     /// Smallest prefill that gives a usable speed sample.
     const MIN_RATE_SAMPLE: usize = 256;
     const SMOOTHING: f64 = 0.3;
+    /// Decode steps are many and short: they move the estimate more slowly.
+    const DECODE_SMOOTHING: f64 = 0.02;
 
     fn smooth(old: Option<f64>, sample: f64) -> f64 {
+        Self::smooth_by(old, sample, Self::SMOOTHING)
+    }
+
+    fn smooth_by(old: Option<f64>, sample: f64, by: f64) -> f64 {
         match old {
-            Some(v) => v + Self::SMOOTHING * (sample - v),
+            Some(v) => v + by * (sample - v),
             None => sample,
         }
     }
@@ -272,6 +411,30 @@ impl CostModel {
         }
         let rate = (tokens as f64 / ms).clamp(0.05, 50.0);
         self.prefill_tokens_per_ms = Some(Self::smooth(self.prefill_tokens_per_ms, rate));
+    }
+
+    fn observe_decode(&mut self, tokens: usize, took: Duration) {
+        let ms = took.as_secs_f64() * 1e3;
+        if tokens == 0 || ms <= 0.0 {
+            return;
+        }
+        let rate = (tokens as f64 / ms).clamp(0.001, 10.0);
+        self.decode_tokens_per_ms = Some(Self::smooth_by(self.decode_tokens_per_ms, rate, Self::DECODE_SMOOTHING));
+    }
+
+    fn observe_output(&mut self, tokens: usize) {
+        self.typical_out = Some(Self::smooth(self.typical_out, tokens as f64));
+    }
+
+    /// A rough guess of the GPU time a request still needs, in milliseconds: the rest
+    /// of its prompt, and the rest of a typical answer (longer once it has outgrown
+    /// one), at most `max_tokens`.
+    fn remaining_ms(&self, prompt_left: usize, generated: usize, max_tokens: usize) -> f64 {
+        let typical = self.typical_out.unwrap_or(Self::DEFAULT_OUT);
+        let total = typical.max(generated as f64 * 1.25 + 16.0).min(max_tokens as f64);
+        let out_left = (total - generated as f64).max(0.0);
+        prompt_left as f64 / self.prefill_tokens_per_ms.unwrap_or(Self::DEFAULT_RATE)
+            + out_left / self.decode_tokens_per_ms.unwrap_or(Self::DEFAULT_DECODE_RATE)
     }
 
     /// How many prompt tokens the GPU prefills in the time one fork takes.
@@ -290,6 +453,9 @@ impl CostModel {
         floor.max((2.0 * self.fork_in_tokens()).ceil() as usize)
     }
 }
+
+/// Longest wait a guess reports, and the most `Retry-After` asks for.
+const MAX_ETA_S: u64 = 3600;
 
 impl Shared {
     fn fail(&self, message: String) {
@@ -311,8 +477,8 @@ impl Shared {
         self.stopping.load(Ordering::SeqCst)
     }
 
-    fn set_active(&self, cancel: Option<Arc<AtomicU8>>) {
-        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = cancel;
+    fn lock_queue(&self) -> MutexGuard<'_, QueueState> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The answer for a job the engine will not run.
@@ -329,32 +495,191 @@ impl Shared {
         }
     }
 
-    /// Answers every queued job.
-    fn refuse_queued(&self, rx: &Receiver<Msg>) {
-        while let Ok(msg) = rx.try_recv() {
-            if let Msg::Run(job) = msg {
-                self.queued.fetch_sub(1, Ordering::Relaxed);
-                let _ = job.events.send(self.refusal());
+    /// Answers every waiting job.
+    fn refuse_queued(&self) {
+        let jobs: Vec<Job> = {
+            let mut st = self.lock_queue();
+            let jobs = st.waiting.drain(..).map(|w| w.job).collect();
+            self.queued.store(0, Ordering::Release);
+            jobs
+        };
+        for job in jobs {
+            let _ = job.events.send(self.refusal());
+        }
+    }
+
+    fn free_slots(&self, st: &QueueState) -> usize {
+        self.max_active.saturating_sub(st.active.len() + st.starting)
+    }
+
+    /// Requests that start before waiting entry `i`, plus one; 0 if a slot is free for it.
+    fn position(&self, st: &QueueState, i: usize) -> usize {
+        (i + 1).saturating_sub(self.free_slots(st))
+    }
+
+    /// Requests that really wait (no slot is free for them).
+    fn backlog(&self, st: &QueueState) -> usize {
+        st.waiting.len().saturating_sub(self.free_slots(st))
+    }
+
+    /// A rough guess of how long waiting entry `i` (or a new request, for
+    /// `i == waiting.len()`) waits: the requests that run share the GPU, so the first of
+    /// them ends after about their count times its own remaining work; each request
+    /// ahead in the queue adds its work.
+    fn eta_s(&self, st: &QueueState, i: usize) -> u64 {
+        let costs = self.costs();
+        let first = st
+            .active
+            .iter()
+            .map(|a| costs.remaining_ms(a.prompt_tokens.saturating_sub(a.prefilled), a.generated, a.max_tokens))
+            .fold(f64::INFINITY, f64::min);
+        let mut ms = if first.is_finite() { first * st.active.len() as f64 } else { 0.0 };
+        for (j, w) in st.waiting.iter().enumerate().take(i) {
+            if self.position(st, j) > 0 {
+                ms += costs.remaining_ms(w.job.request.prompt.len(), 0, w.job.request.max_tokens);
             }
         }
+        ((ms / 1e3).ceil() as u64).min(MAX_ETA_S)
+    }
+
+    /// Tells each waiting request its position, if it changed.
+    fn report_positions(&self, st: &mut QueueState) {
+        for i in 0..st.waiting.len() {
+            let position = self.position(st, i);
+            if position == 0 || position == st.waiting[i].reported {
+                continue;
+            }
+            let eta_s = self.eta_s(st, i);
+            let w = &mut st.waiting[i];
+            w.reported = position;
+            let _ = w.job.events.send(EngineEvent::Queued { position, eta_s });
+        }
+    }
+
+    /// Adds a job to the queue. Returns its sequence number and, if it has to wait,
+    /// its position.
+    fn enqueue(&self, mut job: Job) -> Result<(u64, Option<usize>), SubmitError> {
+        let mut st = self.lock_queue();
+        // Checked under the lock: the thread's exit guard sets the flag, then empties
+        // the queue under it.
+        if *self.exited.lock().unwrap_or_else(|e| e.into_inner()) {
+            return Err(SubmitError::Failed(
+                self.failure().unwrap_or_else(|| "engine thread stopped".into()),
+            ));
+        }
+        if self.stopping() {
+            return Err(SubmitError::Stopping);
+        }
+        if self.backlog(&st) >= self.queue_capacity {
+            return Err(SubmitError::Busy);
+        }
+        let seq = st.next_seq;
+        st.next_seq += 1;
+        job.seq = seq;
+        let at = match job.request.priority {
+            Priority::Interactive => st
+                .waiting
+                .iter()
+                .position(|w| w.job.request.priority == Priority::Background)
+                .unwrap_or(st.waiting.len()),
+            Priority::Background => st.waiting.len(),
+        };
+        st.waiting.insert(at, Waiting { job, reported: 0 });
+        self.queued.store(st.waiting.len(), Ordering::Release);
+        self.report_positions(&mut st);
+        let position = st.waiting.get(at).map(|w| w.reported).filter(|&p| p > 0);
+        self.queue_cv.notify_all();
+        Ok((seq, position))
+    }
+
+    /// Takes a waiting job out of the queue (its client is gone). Its event channel
+    /// closes with it.
+    fn withdraw(&self, seq: u64) {
+        let job = {
+            let mut st = self.lock_queue();
+            let Some(i) = st.waiting.iter().position(|w| w.job.seq == seq) else {
+                return;
+            };
+            let job = st.waiting.remove(i).map(|w| w.job);
+            self.queued.store(st.waiting.len(), Ordering::Release);
+            self.report_positions(&mut st);
+            job
+        };
+        drop(job);
+    }
+
+    /// The next job to start. Marks the engine busy before the queue count drops, so
+    /// that whoever reads the count and then the flag never sees the engine idle with
+    /// a job in between.
+    fn pop_waiting(&self) -> Option<Job> {
+        let mut st = self.lock_queue();
+        let w = st.waiting.pop_front()?;
+        st.starting += 1;
+        self.busy.store(true, Ordering::Release);
+        self.queued.store(st.waiting.len(), Ordering::Release);
+        Some(w.job)
+    }
+
+    /// Puts a job that could not start back at the head of the queue.
+    fn requeue_front(&self, job: Job) {
+        let mut st = self.lock_queue();
+        st.waiting.push_front(Waiting { job, reported: 0 });
+        self.queued.store(st.waiting.len(), Ordering::Release);
+        self.report_positions(&mut st);
+    }
+
+    /// Takes out the jobs that waited longer than `max_queue_wait`.
+    fn expire(&self) -> Vec<Job> {
+        let Some(limit) = self.max_queue_wait else {
+            return Vec::new();
+        };
+        let mut st = self.lock_queue();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < st.waiting.len() {
+            if self.position(&st, i) > 0 && st.waiting[i].job.submitted.elapsed() >= limit {
+                out.extend(st.waiting.remove(i).map(|w| w.job));
+            } else {
+                i += 1;
+            }
+        }
+        if !out.is_empty() {
+            self.queued.store(st.waiting.len(), Ordering::Release);
+            self.report_positions(&mut st);
+        }
+        out
+    }
+
+    /// Publishes the running requests (for status, positions and wait guesses).
+    fn publish_active(&self, infos: Vec<ActiveInfo>) {
+        let mut st = self.lock_queue();
+        st.active = infos;
+        st.starting = 0;
+        self.report_positions(&mut st);
+    }
+
+    /// Blocks until a job waits or a shutdown (or the last handle's drop) wakes the
+    /// thread.
+    fn wait_for_work(&self) {
+        let mut st = self.lock_queue();
+        while st.waiting.is_empty() && !st.wake && !self.stopping() && !self.orphaned.load(Ordering::SeqCst) {
+            st = self.queue_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.wake = false;
     }
 }
 
 struct Job {
+    /// Set by the queue: identifies the job for a withdrawal.
+    seq: u64,
     request: GenerationRequest,
     events: UnboundedSender<EngineEvent>,
     cancel: Arc<AtomicU8>,
     submitted: Instant,
 }
 
-enum Msg {
-    Run(Job),
-    /// Wakes an idle engine thread, so it notices a shutdown.
-    Wake,
-}
-
-/// Dropped when the engine thread ends, also by a panic: records the failure and
-/// tells `shutdown` that the GPU engine is gone.
+/// Dropped when the engine thread ends, also by a panic: records the failure, tells
+/// `shutdown` that the GPU engine is gone and answers the jobs still waiting.
 struct ExitGuard(Arc<Shared>);
 
 impl Drop for ExitGuard {
@@ -364,6 +689,7 @@ impl Drop for ExitGuard {
         }
         self.0.busy.store(false, Ordering::Release);
         *self.0.exited.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.0.refuse_queued();
         self.0.exited_cv.notify_all();
     }
 }
@@ -378,11 +704,21 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
-/// Raises the job's cancel flag when dropped, unless the job already finished.
-#[derive(Debug)]
+/// Raises the job's cancel flag when dropped, unless the job already finished. A job
+/// still waiting leaves the queue at once.
 pub struct CancelOnDrop {
     flag: Arc<AtomicU8>,
     armed: bool,
+    queue: Option<(Arc<Shared>, u64)>,
+}
+
+impl std::fmt::Debug for CancelOnDrop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancelOnDrop")
+            .field("cancelled", &(self.flag.load(Ordering::Relaxed) != 0))
+            .field("armed", &self.armed)
+            .finish()
+    }
 }
 
 impl CancelOnDrop {
@@ -392,6 +728,9 @@ impl CancelOnDrop {
 
     pub fn cancel(&self) {
         self.flag.store(1, Ordering::Relaxed);
+        if let Some((shared, seq)) = &self.queue {
+            shared.withdraw(*seq);
+        }
     }
 }
 
@@ -408,13 +747,27 @@ impl Drop for CancelOnDrop {
 pub struct JobHandle {
     pub events: UnboundedReceiver<EngineEvent>,
     pub cancel: CancelOnDrop,
+    /// The queue position at submission, if the request has to wait.
+    pub queue_position: Option<usize>,
 }
 
-/// Cloneable handle to the engine thread.
+/// Cloneable handle to the engine thread. When the last one is dropped, the thread
+/// finishes what runs and waits, writes its states to disk and ends.
 #[derive(Clone)]
 pub struct EngineHandle {
-    tx: SyncSender<Msg>,
     shared: Arc<Shared>,
+    _owner: Arc<Owner>,
+}
+
+/// Shared by the handles: its drop tells the engine thread that nobody can submit.
+struct Owner(Arc<Shared>);
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.0.orphaned.store(true, Ordering::SeqCst);
+        let _st = self.0.lock_queue();
+        self.0.queue_cv.notify_all();
+    }
 }
 
 impl std::fmt::Debug for EngineHandle {
@@ -433,10 +786,10 @@ impl EngineHandle {
         B: Backend + 'static,
         F: FnOnce() -> Result<B, String> + Send + 'static,
     {
-        let capacity = config.queue_capacity.max(1);
-        let (tx, rx) = mpsc::sync_channel::<Msg>(capacity);
         let shared = Arc::new(Shared {
-            queue_capacity: capacity,
+            queue_capacity: config.queue_capacity.max(1),
+            max_active: config.max_active.max(1),
+            max_queue_wait: config.max_queue_wait.filter(|d| !d.is_zero()),
             ..Shared::default()
         });
         let thread_shared = Arc::clone(&shared);
@@ -448,12 +801,10 @@ impl EngineHandle {
                     Ok(Ok(b)) => b,
                     Ok(Err(e)) => {
                         thread_shared.fail(format!("model load failed: {e}"));
-                        thread_shared.refuse_queued(&rx);
                         return;
                     }
                     Err(payload) => {
                         thread_shared.fail(format!("model load panicked: {}", panic_message(&*payload)));
-                        thread_shared.refuse_queued(&rx);
                         return;
                     }
                 };
@@ -463,11 +814,13 @@ impl EngineHandle {
                 // Busy until the first spare session is ready (see `Worker::run`).
                 thread_shared.busy.store(true, Ordering::Relaxed);
                 let _ = thread_shared.info.set(backend.info());
-                Worker::new(backend, tokenizer, config, Arc::clone(&thread_shared)).run(&rx);
-                thread_shared.refuse_queued(&rx);
+                Worker::new(backend, tokenizer, config, Arc::clone(&thread_shared)).run();
             })
             .expect("spawn engine thread");
-        Self { tx, shared }
+        Self {
+            _owner: Arc::new(Owner(Arc::clone(&shared))),
+            shared,
+        }
     }
 
     pub fn info(&self) -> Option<&ModelInfo> {
@@ -481,19 +834,38 @@ impl EngineHandle {
 
     /// Whether `submit` would refuse a request as `Busy` right now.
     pub fn queue_full(&self) -> bool {
-        self.shared.queued.load(Ordering::Relaxed) >= self.shared.queue_capacity
+        let st = self.shared.lock_queue();
+        self.shared.backlog(&st) >= self.shared.queue_capacity
     }
 
-    /// Stops the engine thread: cancels the running job, refuses queued ones and
+    /// A rough guess, in seconds (at least 1), of when a request refused as `Busy`
+    /// could find room: when the queue has moved by one.
+    pub fn retry_after_secs(&self) -> u64 {
+        let st = self.shared.lock_queue();
+        let wait = if self.shared.backlog(&st) == 0 {
+            0
+        } else {
+            // The first waiting request starts: one place frees up.
+            let first = st.waiting.len() - self.shared.backlog(&st);
+            self.shared.eta_s(&st, first)
+        };
+        wait.clamp(1, MAX_ETA_S)
+    }
+
+    /// Stops the engine thread: cancels the running jobs, refuses waiting ones and
     /// frees the GPU engine. Returns false if the thread has not ended within
     /// `timeout` (a model load cannot be interrupted).
     pub fn shutdown(&self, timeout: Duration) -> bool {
         self.shared.stopping.store(true, Ordering::SeqCst);
-        if let Some(cancel) = self.shared.active.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            cancel.store(1, Ordering::Relaxed);
+        {
+            let mut st = self.shared.lock_queue();
+            for a in &st.active {
+                a.cancel.store(1, Ordering::Relaxed);
+            }
+            // An idle thread waits for work; a busy one checks the flag after its step.
+            st.wake = true;
+            self.shared.queue_cv.notify_all();
         }
-        // An idle thread waits for a message; a busy one checks the flag after its job.
-        let _ = self.tx.try_send(Msg::Wake);
         let exited = self.shared.exited.lock().unwrap_or_else(|e| e.into_inner());
         let (exited, _) = self
             .shared
@@ -509,18 +881,59 @@ impl EngineHandle {
             (None, Some(_)) => EngineState::Ready,
             (None, None) => EngineState::Loading,
         };
+        // The count first, then the flag (see `Shared::pop_waiting`).
+        let queued = self.shared.queued.load(Ordering::Acquire);
+        let busy = self.shared.busy.load(Ordering::Acquire);
+        let active = self.shared.lock_queue().active.len();
+        let costs = self.shared.costs();
         EngineStatus {
             state,
-            busy: self.shared.busy.load(Ordering::Acquire),
-            queued: self.shared.queued.load(Ordering::Relaxed),
+            busy,
+            queued,
+            active,
+            max_active: self.shared.max_active,
+            queue_capacity: self.shared.queue_capacity,
             completed: self.shared.completed.load(Ordering::Relaxed),
             cache_entries: self.shared.cache_entries.load(Ordering::Relaxed),
             // Acquire: whoever sees no state waiting also sees the disk index it went to.
             disk_pending: self.shared.disk_pending.load(Ordering::Acquire),
             disk_entries: self.shared.disk_entries.load(Ordering::Relaxed),
-            fork_ms: self.shared.costs().fork_ms,
-            prefill_tokens_per_s: self.shared.costs().prefill_tokens_per_ms.map(|r| r * 1e3),
+            fork_ms: costs.fork_ms,
+            prefill_tokens_per_s: costs.prefill_tokens_per_ms.map(|r| r * 1e3),
+            decode_tokens_per_s: costs.decode_tokens_per_ms.map(|r| r * 1e3),
         }
+    }
+
+    /// The running and the waiting requests.
+    pub fn queue(&self) -> QueueView {
+        let st = self.shared.lock_queue();
+        let active = st
+            .active
+            .iter()
+            .map(|a| ActiveView {
+                id: a.id.clone(),
+                priority: a.priority,
+                phase: if a.decoding { "decode" } else { "prefill" },
+                prompt_tokens: a.prompt_tokens,
+                prefilled: a.prefilled,
+                generated: a.generated,
+                running_s: a.started.elapsed().as_secs_f64(),
+            })
+            .collect();
+        let waiting = st
+            .waiting
+            .iter()
+            .enumerate()
+            .map(|(i, w)| WaitingView {
+                id: w.job.request.id.clone(),
+                priority: w.job.request.priority,
+                position: self.shared.position(&st, i),
+                prompt_tokens: w.job.request.prompt.len(),
+                waited_s: w.job.submitted.elapsed().as_secs_f64(),
+                eta_s: self.shared.eta_s(&st, i),
+            })
+            .collect();
+        QueueView { active, waiting }
     }
 
     pub fn submit(&self, request: GenerationRequest) -> Result<JobHandle, SubmitError> {
@@ -536,32 +949,22 @@ impl EngineHandle {
         let (events_tx, events_rx) = unbounded_channel();
         let cancel = Arc::new(AtomicU8::new(0));
         let job = Job {
+            seq: 0,
             request,
             events: events_tx,
             cancel: Arc::clone(&cancel),
             submitted: Instant::now(),
         };
-        self.shared.queued.fetch_add(1, Ordering::Relaxed);
-        match self.tx.try_send(Msg::Run(job)) {
-            Ok(()) => Ok(JobHandle {
-                events: events_rx,
-                cancel: CancelOnDrop {
-                    flag: cancel,
-                    armed: true,
-                },
-            }),
-            Err(err) => {
-                self.shared.queued.fetch_sub(1, Ordering::Relaxed);
-                Err(match err {
-                    TrySendError::Full(_) => SubmitError::Busy,
-                    TrySendError::Disconnected(_) => SubmitError::Failed(
-                        self.shared
-                            .failure()
-                            .unwrap_or_else(|| "engine thread stopped".into()),
-                    ),
-                })
-            }
-        }
+        let (seq, queue_position) = self.shared.enqueue(job)?;
+        Ok(JobHandle {
+            events: events_rx,
+            cancel: CancelOnDrop {
+                flag: cancel,
+                armed: true,
+                queue: Some((Arc::clone(&self.shared), seq)),
+            },
+            queue_position,
+        })
     }
 }
 
@@ -580,6 +983,13 @@ impl From<BackendError> for Abort {
     }
 }
 
+/// Why a job did not start.
+enum StartError {
+    /// No memory for its session while other requests run: it waits for one to end.
+    Retry(Box<Job>),
+    Abort(Abort),
+}
+
 struct Worker<B: Backend> {
     backend: B,
     tokenizer: Arc<TextTokenizer>,
@@ -594,7 +1004,66 @@ struct Worker<B: Backend> {
     /// A released session kept to avoid a fresh allocation for the next cold prompt.
     spare: Option<B::Session>,
     max_tokens_per_step: usize,
+    max_context: usize,
     costs: CostModel,
+    /// The requests being computed.
+    active: Vec<Active<B::Session>>,
+    /// No request starts until a running one ends (one found no memory to start).
+    admit_blocked: bool,
+}
+
+/// A request the engine computes.
+struct Active<S> {
+    req: GenerationRequest,
+    events: UnboundedSender<EngineEvent>,
+    cancel: Arc<AtomicU8>,
+    session: S,
+    image_keys: Vec<ImageKey>,
+    /// Prompt tokens the session held when the request started.
+    cached: usize,
+    trace: Trace,
+    /// GPU time used so far divided by the priority's weight, in milliseconds: the
+    /// request with the least runs next.
+    vtime: f64,
+    /// Ran out of memory with nothing left to free: waits for another request to end.
+    stalled: bool,
+    seq: u64,
+    phase: Phase,
+}
+
+enum Phase {
+    Prefill(PrefillState),
+    Decode(Box<DecodeState>),
+}
+
+struct PrefillState {
+    /// Prompt tokens in the session.
+    pos: usize,
+    /// Where block snapshots are taken, in order.
+    points: VecDeque<usize>,
+    /// The last snapshot point reached (or `cached`).
+    saved: usize,
+    min_snapshot: usize,
+}
+
+struct DecodeState {
+    parser: OutputParser,
+    stop: StopMatcher,
+    generated: Vec<u32>,
+    completion_tokens: usize,
+    finish: Option<FinishReason>,
+    stopped_by_sequence: bool,
+    reached_eos: bool,
+    context_full: bool,
+    buf: Vec<u32>,
+    parsed: Vec<OutputEvent>,
+    max_tokens: usize,
+    drafts_proposed: u64,
+    drafts_accepted: u64,
+    /// The session may come from an earlier request that sampled (or from a fork of
+    /// one): the first step starts this request's own random stream.
+    reseed: bool,
+    started: Instant,
 }
 
 /// Where a request spent its time before decoding (for usage and the log line).
@@ -620,10 +1089,36 @@ fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
+/// Image keys that lie wholly inside the first `end` tokens.
+fn keys_before(keys: &[ImageKey], end: usize) -> Vec<ImageKey> {
+    keys.iter()
+        .filter(|im| im.token_offset + im.token_span <= end)
+        .cloned()
+        .collect()
+}
+
+/// End of the next prefill slice from `pos`: at most `limit` tokens and never past
+/// `target`, but never inside an image span (it ends before the image, or after it
+/// when the image starts the slice).
+fn slice_end(pos: usize, target: usize, limit: usize, images: &[PreparedImage]) -> usize {
+    let mut end = target.min(pos.saturating_add(limit.max(1)));
+    if end == target {
+        return end;
+    }
+    for im in images {
+        let (start, stop) = (im.token_offset, im.token_offset.saturating_add(im.token_span));
+        if start < end && end < stop {
+            end = if start > pos { start } else { stop.min(target) };
+            break;
+        }
+    }
+    end
+}
+
 impl<B: Backend> Worker<B> {
     fn new(backend: B, tokenizer: Arc<TextTokenizer>, config: EngineConfig, shared: Arc<Shared>) -> Self {
         let markers = MarkerIds::from_specials(tokenizer.specials());
-        let max_tokens_per_step = backend.info().max_tokens_per_step.max(1);
+        let info = backend.info();
         Self {
             backend,
             markers,
@@ -634,106 +1129,306 @@ impl<B: Backend> Worker<B> {
             config,
             shared,
             spare: None,
-            max_tokens_per_step,
+            max_tokens_per_step: info.max_tokens_per_step.max(1),
+            max_context: info.max_context,
             costs: CostModel::default(),
+            active: Vec::new(),
+            admit_blocked: false,
         }
     }
 
-    fn run(mut self, rx: &Receiver<Msg>) {
+    fn run(mut self) {
         self.open_disk();
         self.publish_disk();
         self.prepare_spare();
         self.shared.busy.store(false, Ordering::Release);
         loop {
-            let msg = if self.pending.is_empty() {
-                match rx.recv() {
-                    Ok(msg) => msg,
-                    Err(_) => break,
-                }
-            } else {
-                match rx.try_recv() {
-                    Ok(msg) => msg,
-                    // Nothing waits: write one state that left memory, then look again.
-                    Err(mpsc::TryRecvError::Empty) => {
-                        self.spill_pending();
-                        continue;
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => break,
-                }
-            };
-            let Msg::Run(job) = msg else {
-                if self.shared.stopping() {
-                    break;
-                }
-                continue;
-            };
-            self.shared.queued.fetch_sub(1, Ordering::Relaxed);
-            if self.shared.stopping() || self.shared.failure().is_some() {
-                let _ = job.events.send(self.shared.refusal());
-                if self.shared.stopping() {
-                    break;
-                }
-                continue;
-            }
-            self.shared.busy.store(true, Ordering::Relaxed);
-            self.shared.set_active(Some(Arc::clone(&job.cancel)));
-            if self.shared.stopping() {
-                // A shutdown that started meanwhile did not see this job.
-                job.cancel.store(1, Ordering::Relaxed);
-            }
-            let events = job.events.clone();
-            let id = job.request.id.clone();
-            let started = Instant::now();
-            let result = panic::catch_unwind(AssertUnwindSafe(|| self.run_job(job)));
-            self.shared.set_active(None);
-            match result {
-                Ok(Ok(())) => {
-                    self.shared.completed.fetch_add(1, Ordering::Relaxed);
-                }
-                Ok(Err(Abort::Cancelled)) => {
-                    self.note(&format!("{id} cancelled after {:.2}s", started.elapsed().as_secs_f64()));
-                }
-                Ok(Err(Abort::Backend(err))) => {
-                    self.note(&format!("{id} failed: {err}"));
-                    let kind = match &err {
-                        BackendError::Fatal(_) => FailureKind::Fatal,
-                        BackendError::OutOfMemory(_) => FailureKind::Unavailable,
-                        _ => FailureKind::BadRequest,
-                    };
-                    if err.is_fatal() {
-                        self.poison(err.to_string());
-                    }
-                    let _ = events.send(EngineEvent::Failed {
-                        kind,
-                        message: err.to_string(),
-                    });
-                }
-                Err(payload) => {
-                    let message = format!("engine thread panicked: {}", panic_message(&*payload));
-                    log_line(&format!("{id} failed: {message}"));
-                    self.poison(message.clone());
-                    let _ = events.send(EngineEvent::Failed {
-                        kind: FailureKind::Fatal,
-                        message,
-                    });
-                }
-            }
-            self.prepare_spare();
-            self.shared.cache_entries.store(self.cache.len(), Ordering::Relaxed);
-            self.publish_disk();
-            *self.shared.costs.lock().unwrap_or_else(|e| e.into_inner()) = self.costs;
-            // Release: whoever sees the engine idle also sees the job's bookkeeping.
-            self.shared.busy.store(false, Ordering::Release);
             if self.shared.stopping() {
                 break;
             }
+            self.expire_waiting();
+            self.admit();
+            if self.active.is_empty() {
+                // Without handles nobody can submit: the disk flush below writes the rest.
+                let orphaned = self.shared.orphaned.load(Ordering::SeqCst) && self.shared.queued.load(Ordering::Acquire) == 0;
+                if self.shared.stopping() || orphaned {
+                    break;
+                }
+                self.idle();
+                continue;
+            }
+            self.run_one();
         }
+        self.wind_down();
         self.flush_disk();
+    }
+
+    /// Nothing to compute: writes a state that left memory to disk (when no job waits),
+    /// else prepares the spare session and sleeps until a job arrives.
+    fn idle(&mut self) {
+        if self.pending.is_empty() {
+            self.prepare_spare();
+            self.publish_status();
+            // Release: whoever sees the engine idle also sees the jobs' bookkeeping.
+            self.shared.busy.store(false, Ordering::Release);
+            self.shared.wait_for_work();
+        } else {
+            self.publish_status();
+            self.shared.busy.store(false, Ordering::Release);
+            if self.shared.queued.load(Ordering::Acquire) == 0 {
+                self.spill_pending();
+            }
+        }
+    }
+
+    /// Publishes the counters the status reports.
+    fn publish_status(&self) {
+        self.shared.cache_entries.store(self.cache.len(), Ordering::Relaxed);
+        self.publish_disk();
+        *self.shared.costs.lock().unwrap_or_else(|e| e.into_inner()) = self.costs;
+    }
+
+    /// Publishes the running requests (and the costs the wait guesses use).
+    fn publish_active(&self) {
+        *self.shared.costs.lock().unwrap_or_else(|e| e.into_inner()) = self.costs;
+        let infos = self
+            .active
+            .iter()
+            .map(|a| {
+                let (decoding, prefilled, generated) = match &a.phase {
+                    Phase::Prefill(p) => (false, p.pos, 0),
+                    Phase::Decode(d) => (true, a.req.prompt.len(), d.generated.len()),
+                };
+                ActiveInfo {
+                    id: a.req.id.clone(),
+                    priority: a.req.priority,
+                    decoding,
+                    prompt_tokens: a.req.prompt.len(),
+                    prefilled,
+                    generated,
+                    max_tokens: a.req.max_tokens.max(1),
+                    started: a.trace.start.unwrap_or_else(Instant::now),
+                    cancel: Arc::clone(&a.cancel),
+                }
+            })
+            .collect();
+        self.shared.publish_active(infos);
+    }
+
+    /// Refuses the jobs that waited too long.
+    fn expire_waiting(&mut self) {
+        for job in self.shared.expire() {
+            let waited = job.submitted.elapsed().as_secs_f64();
+            self.note(&format!("{} waited {waited:.0}s in the queue: refused", job.request.id));
+            let _ = job.events.send(EngineEvent::Failed {
+                kind: FailureKind::QueueTimeout,
+                message: format!("the request waited {waited:.0} s in the queue without starting; the server is busy"),
+            });
+        }
+    }
+
+    /// Starts waiting jobs while there is a free slot.
+    fn admit(&mut self) {
+        let max_active = self.config.max_active.max(1);
+        while self.active.len() < max_active && !self.admit_blocked {
+            let Some(job) = self.shared.pop_waiting() else {
+                break;
+            };
+            if self.shared.stopping() || self.shared.failure().is_some() {
+                let _ = job.events.send(self.shared.refusal());
+                self.publish_active();
+                continue;
+            }
+            let id = job.request.id.clone();
+            let events = job.events.clone();
+            match panic::catch_unwind(AssertUnwindSafe(|| self.start(job))) {
+                Ok(Ok(active)) => self.active.push(active),
+                Ok(Err(StartError::Retry(job))) => {
+                    self.note(&format!("{id} waits for memory: {} requests run", self.active.len()));
+                    self.shared.requeue_front(*job);
+                    self.admit_blocked = true;
+                }
+                Ok(Err(StartError::Abort(Abort::Cancelled))) => {
+                    self.note(&format!("{id} cancelled before it started"));
+                }
+                Ok(Err(StartError::Abort(Abort::Backend(err)))) => self.fail_job(&id, &events, err),
+                Err(payload) => self.panicked(&id, &events, &*payload),
+            }
+            self.publish_active();
+        }
+    }
+
+    /// Runs one action (a decode step or a prefill slice) of the request with the least
+    /// weighted GPU time.
+    fn run_one(&mut self) {
+        let pick = self
+            .active
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| !a.stalled)
+            .min_by(|(_, a), (_, b)| a.vtime.total_cmp(&b.vtime).then(a.seq.cmp(&b.seq)))
+            .map(|(i, _)| i);
+        let Some(i) = pick else {
+            // Not reached (`out_of_memory` keeps one request unstalled), but never spin.
+            for a in &mut self.active {
+                a.stalled = false;
+            }
+            return;
+        };
+        let mut a = self.active.swap_remove(i);
+        let alone = self.active.is_empty() && self.shared.queued.load(Ordering::Acquire) == 0;
+        let t = Instant::now();
+        let result = panic::catch_unwind(AssertUnwindSafe(|| self.step(&mut a, alone)));
+        let weight = match a.req.priority {
+            Priority::Interactive => f64::from(self.config.interactive_weight.max(1)),
+            Priority::Background => 1.0,
+        };
+        a.vtime += ms_since(t) / weight;
+        match result {
+            Ok(Ok(None)) => self.active.push(a),
+            Ok(Ok(Some(outcome))) => self.end(a, outcome),
+            Ok(Err(Abort::Cancelled)) => {
+                // A prefill cancelled midway: that session is half-advanced.
+                self.note(&format!("{} cancelled after {:.2}s", a.req.id, self.running_s(&a)));
+                self.recycle(vec![a.session]);
+                self.after_end();
+            }
+            Ok(Err(Abort::Backend(BackendError::OutOfMemory(m)))) => self.out_of_memory(a, m),
+            Ok(Err(Abort::Backend(err))) => self.end_failed(a, err),
+            Err(payload) => {
+                let (id, events) = (a.req.id.clone(), a.events.clone());
+                drop(a);
+                self.panicked(&id, &events, &*payload);
+            }
+        }
+        self.publish_active();
+    }
+
+    /// A step found no memory and nothing to free. Its state is unchanged: while another
+    /// request still runs, it takes the step again once one ends. Otherwise the
+    /// youngest of the waiting ones and this one gives up its memory.
+    fn out_of_memory(&mut self, mut a: Active<B::Session>, message: String) {
+        if self.active.iter().any(|o| !o.stalled) {
+            self.note(&format!("{} waits for memory ({message})", a.req.id));
+            a.stalled = true;
+            self.active.push(a);
+            return;
+        }
+        let youngest = (0..self.active.len())
+            .filter(|&i| self.active[i].seq > a.seq)
+            .max_by_key(|&i| self.active[i].seq);
+        match youngest {
+            Some(i) => {
+                let y = self.active.swap_remove(i);
+                self.active.push(a);
+                self.end_failed(y, BackendError::OutOfMemory(message));
+            }
+            None => self.end_failed(a, BackendError::OutOfMemory(message)),
+        }
+    }
+
+    fn running_s(&self, a: &Active<B::Session>) -> f64 {
+        a.trace.start.map_or(0.0, |t| t.elapsed().as_secs_f64())
+    }
+
+    /// A request ended (finished or cancelled): saves its state.
+    fn end(&mut self, a: Active<B::Session>, outcome: Outcome) {
+        if outcome.cancelled {
+            self.note(&format!("{} cancelled after {:.2}s", a.req.id, self.running_s(&a)));
+        } else {
+            self.shared.completed.fetch_add(1, Ordering::Relaxed);
+            self.costs.observe_output(outcome.completion_tokens);
+        }
+        let max_context = self.max_context;
+        self.keep(a.session, outcome, max_context);
+        self.after_end();
+    }
+
+    /// A request failed: frees its session and tells the client.
+    fn end_failed(&mut self, a: Active<B::Session>, err: BackendError) {
+        let (id, events) = (a.req.id.clone(), a.events.clone());
+        self.recycle(vec![a.session]);
+        self.fail_job(&id, &events, err);
+        self.after_end();
+    }
+
+    /// A slot is free and memory may be: stalled requests try again, waiting ones may
+    /// start. Under steady load, writes a state that left memory to disk before the
+    /// next one would be dropped unwritten.
+    fn after_end(&mut self) {
+        for a in &mut self.active {
+            a.stalled = false;
+        }
+        self.admit_blocked = false;
+        if !self.active.is_empty() && self.pending.len() >= MAX_PENDING_SPILLS {
+            self.spill_pending();
+        }
+        self.publish_status();
+    }
+
+    fn fail_job(&mut self, id: &str, events: &UnboundedSender<EngineEvent>, err: BackendError) {
+        self.note(&format!("{id} failed: {err}"));
+        let kind = match &err {
+            BackendError::Fatal(_) => FailureKind::Fatal,
+            BackendError::OutOfMemory(_) => FailureKind::Unavailable,
+            _ => FailureKind::BadRequest,
+        };
+        if err.is_fatal() {
+            self.poison(err.to_string());
+        }
+        let _ = events.send(EngineEvent::Failed {
+            kind,
+            message: err.to_string(),
+        });
+    }
+
+    fn panicked(&mut self, id: &str, events: &UnboundedSender<EngineEvent>, payload: &(dyn Any + Send)) {
+        let message = format!("engine thread panicked: {}", panic_message(payload));
+        log_line(&format!("{id} failed: {message}"));
+        self.poison(message.clone());
+        let _ = events.send(EngineEvent::Failed {
+            kind: FailureKind::Fatal,
+            message,
+        });
+    }
+
+    /// The engine stops: the running requests end where they are. Decoding ones keep
+    /// their state for the disk (their clients saw the output so far, then the stream
+    /// ends); ones still prefilling keep the prompt part they have and are refused.
+    fn wind_down(&mut self) {
+        for mut a in std::mem::take(&mut self.active) {
+            let outcome = match &mut a.phase {
+                Phase::Decode(d) => Some(Self::decode_outcome(&a.req, &a.image_keys, d, true)),
+                Phase::Prefill(p) => {
+                    let _ = a.events.send(self.shared.refusal());
+                    (p.pos > 0).then(|| Outcome {
+                        history: a.req.prompt[..p.pos].to_vec(),
+                        images: keys_before(&a.image_keys, p.pos),
+                        generated: 0,
+                        completion_tokens: 0,
+                        context_full: false,
+                        cancelled: true,
+                    })
+                }
+            };
+            match outcome {
+                Some(outcome) if self.shared.failure().is_none() => {
+                    let max_context = self.max_context;
+                    self.keep(a.session, outcome, max_context);
+                }
+                _ => self.recycle(vec![a.session]),
+            }
+        }
+        self.publish_active();
     }
 
     /// Marks the engine as failed and drops every saved session.
     fn poison(&mut self, message: String) {
         self.shared.fail(message);
+        // The running requests end with the engine.
+        for a in std::mem::take(&mut self.active) {
+            let _ = a.events.send(self.shared.refusal());
+        }
         drop(self.cache.clear());
         self.pending.clear();
         self.spare = None;
@@ -1204,77 +1899,94 @@ impl<B: Backend> Worker<B> {
         hit.kind == EntryKind::Generation || self.spare.is_none() || hit.tokens >= self.costs.min_reuse_tokens()
     }
 
-    fn run_job(&mut self, job: Job) -> Result<(), Abort> {
-        let Job {
-            request: mut req,
-            events,
-            cancel,
-            submitted,
-        } = job;
+    /// Takes a job in: checks it, finds the longest saved state its prompt extends and
+    /// plans its snapshots. The work itself happens in steps.
+    fn start(&mut self, job: Job) -> Result<Active<B::Session>, StartError> {
         let start = Instant::now();
-        if cancel.load(Ordering::Relaxed) != 0 {
-            return Err(Abort::Cancelled);
+        if job.cancel.load(Ordering::Relaxed) != 0 {
+            return Err(StartError::Abort(Abort::Cancelled));
         }
-        req.sampling
-            .validate()
-            .map_err(|m| Abort::Backend(BackendError::InvalidArgument(m)))?;
-        let max_context = self.backend.info().max_context;
-        if req.prompt.is_empty() || req.prompt.len() >= max_context {
-            return Err(Abort::Backend(BackendError::ContextFull(format!(
+        let abort = |e: BackendError| StartError::Abort(Abort::Backend(e));
+        job.request.sampling.validate().map_err(|m| abort(BackendError::InvalidArgument(m)))?;
+        let max_context = self.max_context;
+        if job.request.prompt.is_empty() || job.request.prompt.len() >= max_context {
+            return Err(abort(BackendError::ContextFull(format!(
                 "prompt has {} tokens, the context holds {max_context}",
-                req.prompt.len()
+                job.request.prompt.len()
             ))));
         }
-        let mut prev_img_end = 0usize;
-        for (idx, img) in req.images.iter().enumerate() {
-            if img.width == 0 || img.height == 0 || img.token_span == 0 {
-                return Err(Abort::Backend(BackendError::InvalidArgument(format!(
-                    "image[{idx}] has zero dimensions or token span"
-                ))));
-            }
-            let expected_bytes = (img.width as u64)
-                .checked_mul(img.height as u64)
-                .and_then(|px| px.checked_mul(3))
-                .and_then(|b| usize::try_from(b).ok());
-            if expected_bytes != Some(img.rgb_bytes.len()) {
-                return Err(Abort::Backend(BackendError::InvalidArgument(format!(
-                    "image[{idx}] RGB byte length does not match {}x{}",
-                    img.width, img.height
-                ))));
-            }
-            let Some(end) = img.token_offset.checked_add(img.token_span) else {
-                return Err(Abort::Backend(BackendError::InvalidArgument(format!(
-                    "image[{idx}] token span overflows"
-                ))));
-            };
-            if end > req.prompt.len() {
-                return Err(Abort::Backend(BackendError::InvalidArgument(format!(
-                    "image[{idx}] token span {}..{end} exceeds prompt length {}",
-                    img.token_offset,
-                    req.prompt.len()
-                ))));
-            }
-            if img.token_offset < prev_img_end {
-                return Err(Abort::Backend(BackendError::InvalidArgument(format!(
-                    "image[{idx}] overlaps or is out of order with preceding image"
-                ))));
-            }
-            prev_img_end = end;
-        }
+        validate_images(&job.request).map_err(abort)?;
 
-        // Start from the longest saved state that the prompt extends. Its random
-        // state does not matter: the first decode step reseeds with the request's seed.
         let mut trace = Trace {
             reuse: "none",
-            queued_ms: ms_since(submitted),
+            queued_ms: ms_since(job.submitted),
             start: Some(start),
             ..Trace::default()
         };
+        // Realigning rewrites the prompt: a job that has to wait for memory goes back
+        // to the queue as it came.
+        let mut req = job.request.clone();
+        let (session, cached) = match self.acquire(&mut req, &mut trace) {
+            Ok(found) => found,
+            Err(BackendError::OutOfMemory(_)) if !self.active.is_empty() => return Err(StartError::Retry(Box::new(job))),
+            Err(e) => return Err(StartError::Abort(e.into())),
+        };
+        let image_keys: Vec<ImageKey> = req.images.iter().map(PreparedImage::key).collect();
+
+        // A request saves up to four states (block snapshots on the coarse and the fine
+        // grid, prompt end, generation end); with fewer slots its own later saves would
+        // evict the earlier ones.
+        let slots = self.cache.capacity();
+        let min_snapshot = self.costs.min_snapshot_tokens(self.config.snapshot_min_tokens);
+        let mut points: Vec<usize> = Vec::with_capacity(2);
+        if slots >= 3 {
+            points.extend(snapshot_point_safe(
+                cached,
+                req.prompt.len(),
+                self.config.snapshot_block,
+                min_snapshot,
+                &image_keys,
+            ));
+        }
+        let (block, fine) = (self.config.snapshot_block, self.config.snapshot_fine_block);
+        if slots >= 4 && fine > 0 && fine < block {
+            // Worth a slot and a fork only if it saves a follow-up a few hundred tokens.
+            let from = points.last().copied().unwrap_or(cached);
+            let gain = min_snapshot.max(fine.saturating_mul(2));
+            points.extend(snapshot_point_safe(from, req.prompt.len(), fine, gain, &image_keys));
+        }
+        let vtime = self.active.iter().map(|a| a.vtime).fold(f64::INFINITY, f64::min);
+        Ok(Active {
+            req,
+            events: job.events,
+            cancel: job.cancel,
+            session,
+            image_keys,
+            cached,
+            trace,
+            // A newcomer starts level with the request that had the least so far.
+            vtime: if vtime.is_finite() { vtime } else { 0.0 },
+            stalled: false,
+            seq: job.seq,
+            phase: Phase::Prefill(PrefillState {
+                pos: cached,
+                points: points.into(),
+                saved: cached,
+                min_snapshot,
+            }),
+        })
+    }
+
+    /// The session a request starts from: the longest saved state (in memory or on
+    /// disk) that its prompt extends, or a clean one. Its random state does not matter:
+    /// the first decode step reseeds with the request's seed.
+    fn acquire(&mut self, req: &mut GenerationRequest, trace: &mut Trace) -> Result<(B::Session, usize), BackendError> {
+        let max_context = self.max_context;
         let mut image_keys: Vec<ImageKey> = req.images.iter().map(PreparedImage::key).collect();
         let mut hit = self.cache.lookup(&req.prompt, &image_keys);
         let mut disk_hit = self.disk.as_ref().and_then(|d| d.lookup(&req.prompt, &image_keys));
         let covered = hit.map_or(0, |h| h.tokens).max(disk_hit.map_or(0, |h| h.tokens));
-        if self.realign(&mut req, &image_keys, covered, max_context, &mut trace) {
+        if self.realign(req, &image_keys, covered, max_context, trace) {
             image_keys = req.images.iter().map(PreparedImage::key).collect();
             hit = self.cache.lookup(&req.prompt, &image_keys);
             disk_hit = self.disk.as_ref().and_then(|d| d.lookup(&req.prompt, &image_keys));
@@ -1287,7 +1999,7 @@ impl<B: Backend> Worker<B> {
             d.tokens >= min_disk && hit.is_none_or(|h| d.tokens >= h.tokens + DISK_MIN_GAIN.min(d.tokens / 4).max(1))
         });
         let loaded = match disk_hit {
-            Some(d) => self.load_from_disk(d, &req.id, &mut trace)?.map(|s| (s, d.tokens)),
+            Some(d) => self.load_from_disk(d, &req.id, trace)?.map(|s| (s, d.tokens)),
             None => None,
         };
         // Loading may have freed memory, which changes the memory cache.
@@ -1298,7 +2010,7 @@ impl<B: Backend> Worker<B> {
         } else {
             hit
         };
-        let (mut session, cached) = match (loaded, hit) {
+        Ok(match (loaded, hit) {
             (Some(loaded), _) => {
                 trace.reuse = "disk";
                 loaded
@@ -1319,7 +2031,7 @@ impl<B: Backend> Worker<B> {
                         trace.reuse = "fork";
                         (session, hit.tokens)
                     }
-                    Err(e) if e.is_fatal() => return Err(e.into()),
+                    Err(e) if e.is_fatal() => return Err(e),
                     // Out of memory or similar: recompute instead (a new session
                     // frees saved states if it must).
                     Err(e) => {
@@ -1329,24 +2041,7 @@ impl<B: Backend> Worker<B> {
                 }
             }
             (None, None) => (self.new_session()?, 0),
-        };
-
-        match self.generate(&req, &mut session, cached, &mut trace, &events, &cancel) {
-            Ok(outcome) => {
-                let cancelled = outcome.cancelled;
-                self.keep(session, outcome, max_context);
-                if cancelled {
-                    Err(Abort::Cancelled)
-                } else {
-                    Ok(())
-                }
-            }
-            Err(e) => {
-                // Includes a prefill cancelled midway: that session is half-advanced.
-                self.recycle(vec![session]);
-                Err(e)
-            }
-        }
+        })
     }
 
     /// Rewrites the prompt where it spells a saved state's text with other tokens
@@ -1419,214 +2114,275 @@ impl<B: Backend> Worker<B> {
         self.retire(evicted);
     }
 
-    /// Prefills the uncached part of the prompt (taking snapshots where they pay
-    /// off) and decodes until a stop condition or a cancel.
-    fn generate(
-        &mut self,
-        req: &GenerationRequest,
-        session: &mut B::Session,
-        cached: usize,
-        trace: &mut Trace,
-        events: &UnboundedSender<EngineEvent>,
-        cancel: &AtomicU8,
-    ) -> Result<Outcome, Abort> {
+    /// One action of a request: a prefill slice (with the snapshot that ends it, if
+    /// any) or a decode step. Returns the outcome once the request ended.
+    fn step(&mut self, a: &mut Active<B::Session>, alone: bool) -> Result<Option<Outcome>, Abort> {
+        match a.phase {
+            Phase::Prefill(_) => self.prefill_step(a, alone),
+            Phase::Decode(_) => self.decode_step(a),
+        }
+    }
+
+    /// Prefills the next slice of the prompt: up to the next snapshot point, and at
+    /// most `prefill_slice` tokens while other requests run (twice that alone, so a
+    /// newcomer waits for one call at most). Once the prompt is in, saves its end state
+    /// and turns to decoding.
+    fn prefill_step(&mut self, a: &mut Active<B::Session>, alone: bool) -> Result<Option<Outcome>, Abort> {
+        let Active {
+            req,
+            events,
+            cancel,
+            session,
+            image_keys,
+            cached,
+            trace,
+            phase,
+            ..
+        } = a;
+        let Phase::Prefill(p) = phase else {
+            return Ok(None);
+        };
+        let len = req.prompt.len();
+        if cancel.load(Ordering::Relaxed) != 0 {
+            // Between two slices the session holds a clean part of the prompt.
+            if p.pos == 0 {
+                return Err(Abort::Cancelled);
+            }
+            return Ok(Some(Outcome {
+                history: req.prompt[..p.pos].to_vec(),
+                images: keys_before(image_keys, p.pos),
+                generated: 0,
+                completion_tokens: 0,
+                context_full: false,
+                cancelled: true,
+            }));
+        }
+        if p.pos < len {
+            let target = p.points.front().copied().unwrap_or(len);
+            let slice = self.config.prefill_slice.max(1);
+            let limit = if alone { slice.saturating_mul(2) } else { slice };
+            let end = slice_end(p.pos, target, limit, &req.images);
+            self.prefill(session, &req.prompt, &req.images, p.pos..end, cancel, trace)?;
+            p.pos = end;
+            if p.points.front() == Some(&end) {
+                p.points.pop_front();
+                self.snapshot(session, &req.prompt[..end], &keys_before(image_keys, end), trace)?;
+                p.saved = end;
+            }
+            if p.pos < len {
+                return Ok(None);
+            }
+        }
+        if self.cache.capacity() >= 2 && len - p.saved >= p.min_snapshot {
+            self.snapshot(session, &req.prompt, image_keys, trace)?;
+        }
+        let _ = events.send(EngineEvent::Prefilled {
+            prompt_tokens: len,
+            cached_tokens: *cached,
+            prefill_ms: trace.prefill_ms,
+        });
+        *phase = Phase::Decode(Box::new(DecodeState {
+            parser: OutputParser::new(Arc::clone(&self.tokenizer), self.markers),
+            stop: StopMatcher::new(req.stop.iter().cloned()),
+            generated: Vec::new(),
+            completion_tokens: 0,
+            finish: None,
+            stopped_by_sequence: false,
+            reached_eos: false,
+            context_full: false,
+            buf: vec![0u32; self.max_tokens_per_step],
+            parsed: Vec::new(),
+            max_tokens: req.max_tokens.max(1),
+            drafts_proposed: 0,
+            drafts_accepted: 0,
+            reseed: true,
+            started: Instant::now(),
+        }));
+        Ok(None)
+    }
+
+    /// One decode step: streams what it produced and ends the request at a stop
+    /// condition or a cancel.
+    fn decode_step(&mut self, a: &mut Active<B::Session>) -> Result<Option<Outcome>, Abort> {
+        let Active {
+            req,
+            events,
+            cancel,
+            session,
+            image_keys,
+            cached,
+            trace,
+            phase,
+            ..
+        } = a;
+        let Phase::Decode(d) = phase else {
+            return Ok(None);
+        };
         let send = |ev: EngineEvent| {
             let _ = events.send(ev);
         };
-        let prompt = &req.prompt;
-        let image_keys: Vec<ImageKey> = req.images.iter().map(PreparedImage::key).collect();
-        let max_context = self.backend.info().max_context;
-
-        // A request saves up to four states (block snapshots on the coarse and the fine
-        // grid, prompt end, generation end); with fewer slots its own later saves would
-        // evict the earlier ones.
-        let slots = self.cache.capacity();
-        let min_snapshot = self.costs.min_snapshot_tokens(self.config.snapshot_min_tokens);
-        let mut points: Vec<usize> = Vec::with_capacity(2);
-        if slots >= 3 {
-            points.extend(snapshot_point_safe(
-                cached,
-                prompt.len(),
-                self.config.snapshot_block,
-                min_snapshot,
-                &image_keys,
-            ));
-        }
-        let (block, fine) = (self.config.snapshot_block, self.config.snapshot_fine_block);
-        if slots >= 4 && fine > 0 && fine < block {
-            // Worth a slot and a fork only if it saves a follow-up a few hundred tokens.
-            let from = points.last().copied().unwrap_or(cached);
-            let gain = min_snapshot.max(fine.saturating_mul(2));
-            points.extend(snapshot_point_safe(from, prompt.len(), fine, gain, &image_keys));
-        }
-        let mut pos = cached;
-        for b in points {
-            self.prefill(session, prompt, &req.images, pos..b, cancel, trace)?;
-            pos = b;
-            let prefix_imgs: Vec<ImageKey> = image_keys
-                .iter()
-                .filter(|im| im.token_offset + im.token_span <= b)
-                .cloned()
-                .collect();
-            self.snapshot(session, &prompt[..b], &prefix_imgs, trace)?;
-        }
-        let saved = pos;
-        if pos < prompt.len() {
-            self.prefill(session, prompt, &req.images, pos..prompt.len(), cancel, trace)?;
-        }
-        if slots >= 2 && prompt.len() - saved >= min_snapshot {
-            self.snapshot(session, prompt, &image_keys, trace)?;
-        }
-        send(EngineEvent::Prefilled {
-            prompt_tokens: prompt.len(),
-            cached_tokens: cached,
-            prefill_ms: trace.prefill_ms,
-        });
-
-        let t_decode = Instant::now();
-        let mut parser = OutputParser::new(Arc::clone(&self.tokenizer), self.markers);
-        let mut stop = StopMatcher::new(req.stop.iter().cloned());
-        let mut generated: Vec<u32> = Vec::new();
-        let mut completion_tokens = 0usize;
-        let mut finish: Option<FinishReason> = None;
-        let mut stopped_by_sequence = false;
-        let mut reached_eos = false;
-        let mut context_full = false;
-        let mut cancelled = false;
-        let mut buf = vec![0u32; self.max_tokens_per_step];
-        let mut parsed = Vec::new();
-        let max_tokens = req.max_tokens.max(1);
-        let (mut drafts_proposed, mut drafts_accepted) = (0u64, 0u64);
-        // The session may come from an earlier request that sampled (or from a fork
-        // of one): the first step starts this request's own random stream.
-        let mut reseed = true;
-
-        while finish.is_none() {
-            let budget = max_tokens - completion_tokens;
-            let room = max_context.saturating_sub(prompt.len() + generated.len());
-            let max_out = buf.len().min(budget).min(room.max(1));
-            let n = match self
-                .backend
-                .decode(
-                    session,
-                    &req.sampling,
-                    StepOptions {
-                        reseed,
-                        stop_tokens: &req.eos,
-                    },
-                    &mut buf[..max_out],
-                    cancel,
-                )
-            {
-                Ok(DecodeStep {
-                    tokens,
-                    drafts_proposed: p,
-                    drafts_accepted: a,
-                }) => {
-                    reseed = false;
-                    if trace.first_token_ms.is_none() {
-                        trace.first_token_ms = trace.start.map(ms_since);
-                    }
-                    drafts_proposed += u64::from(p);
-                    drafts_accepted += u64::from(a);
-                    tokens.min(max_out)
+        let budget = d.max_tokens - d.completion_tokens;
+        let room = self.max_context.saturating_sub(req.prompt.len() + d.generated.len());
+        let max_out = d.buf.len().min(budget).min(room.max(1));
+        let t = Instant::now();
+        let step = self.backend.decode(
+            session,
+            &req.sampling,
+            StepOptions {
+                reseed: d.reseed,
+                stop_tokens: &req.eos,
+            },
+            &mut d.buf[..max_out],
+            cancel,
+        );
+        let n = match step {
+            Ok(DecodeStep {
+                tokens,
+                drafts_proposed: p,
+                drafts_accepted: acc,
+            }) => {
+                d.reseed = false;
+                if trace.first_token_ms.is_none() {
+                    trace.first_token_ms = trace.start.map(ms_since);
                 }
-                Err(BackendError::ContextFull(_)) => {
-                    context_full = true;
-                    finish = Some(FinishReason::Length);
-                    break;
-                }
-                // A step grows the session's KV cache before it changes anything: free a
-                // saved state and take the step again.
-                Err(BackendError::OutOfMemory(_)) if self.free_memory() => continue,
-                // The engine checks the flag before a step changes anything, so
-                // the session holds exactly the prompt plus what was generated.
-                Err(BackendError::Cancelled) => {
-                    cancelled = true;
-                    break;
-                }
-                Err(e) => return Err(e.into()),
-            };
-            if n == 0 {
-                return Err(Abort::Backend(BackendError::Fatal(
-                    "decode step returned no tokens".into(),
-                )));
+                d.drafts_proposed += u64::from(p);
+                d.drafts_accepted += u64::from(acc);
+                self.costs.observe_decode(tokens, t.elapsed());
+                tokens.min(max_out)
             }
-            for &token in &buf[..n] {
-                // Tokens past the end still entered the session, so they belong to
-                // its history even though the client never sees them.
-                generated.push(token);
-                if finish.is_some() {
-                    continue;
-                }
-                completion_tokens += 1;
-                if req.eos.contains(&token) {
-                    reached_eos = true;
-                    finish = Some(FinishReason::Stop);
-                    continue;
-                }
-                parser.push(token, &mut parsed);
-                if route(&mut parsed, &mut stop, &send) {
-                    stopped_by_sequence = true;
-                    finish = Some(FinishReason::Stop);
-                    continue;
-                }
-                if completion_tokens >= max_tokens {
-                    finish = Some(FinishReason::Length);
-                }
+            Err(BackendError::ContextFull(_)) => {
+                d.context_full = true;
+                d.finish = Some(FinishReason::Length);
+                0
+            }
+            // A step grows the session's KV cache before it changes anything: free a
+            // saved state and take the step again.
+            Err(BackendError::OutOfMemory(_)) if self.free_memory() => return Ok(None),
+            // The engine checks the flag before a step changes anything, so the
+            // session holds exactly the prompt plus what was generated.
+            Err(BackendError::Cancelled) => return Ok(Some(Self::decode_outcome(req, image_keys, d, true))),
+            Err(e) => return Err(e.into()),
+        };
+        if n == 0 && d.finish.is_none() {
+            return Err(Abort::Backend(BackendError::Fatal(
+                "decode step returned no tokens".into(),
+            )));
+        }
+        for &token in &d.buf[..n] {
+            // Tokens past the end still entered the session, so they belong to its
+            // history even though the client never sees them.
+            d.generated.push(token);
+            if d.finish.is_some() {
+                continue;
+            }
+            d.completion_tokens += 1;
+            if req.eos.contains(&token) {
+                d.reached_eos = true;
+                d.finish = Some(FinishReason::Stop);
+                continue;
+            }
+            d.parser.push(token, &mut d.parsed);
+            if route(&mut d.parsed, &mut d.stop, &send) {
+                d.stopped_by_sequence = true;
+                d.finish = Some(FinishReason::Stop);
+                continue;
+            }
+            if d.completion_tokens >= d.max_tokens {
+                d.finish = Some(FinishReason::Length);
             }
         }
-        let mut history = prompt.clone();
-        history.extend_from_slice(&generated);
-        if cancelled {
-            return Ok(Outcome {
-                history,
-                images: image_keys,
-                generated: generated.len(),
-                context_full: false,
-                cancelled: true,
-            });
-        }
-        if !stopped_by_sequence {
-            parser.finish(&mut parsed);
-            if !route(&mut parsed, &mut stop, &send) {
-                let rest = stop.flush();
+        let Some(finish) = d.finish else {
+            return Ok(None);
+        };
+        if !d.stopped_by_sequence {
+            d.parser.finish(&mut d.parsed);
+            if !route(&mut d.parsed, &mut d.stop, &send) {
+                let rest = d.stop.flush();
                 if !rest.is_empty() {
                     send(EngineEvent::Output(OutputEvent::Content(rest)));
                 }
             }
         }
-        let mut reason = finish.unwrap_or(FinishReason::Stop);
+        let mut reason = finish;
         // Decided after `finish`, which may still complete a dangling call.
-        if reached_eos && parser.tool_calls() > 0 {
+        if d.reached_eos && d.parser.tool_calls() > 0 {
             reason = FinishReason::ToolCalls;
         }
         let usage = Usage {
-            prompt_tokens: prompt.len(),
-            cached_tokens: cached,
-            completion_tokens,
+            prompt_tokens: req.prompt.len(),
+            cached_tokens: *cached,
+            completion_tokens: d.completion_tokens,
             prefill_ms: trace.prefill_ms,
             fork_ms: trace.fork_ms,
-            decode_ms: ms_since(t_decode),
-            drafts_proposed,
-            drafts_accepted,
+            decode_ms: ms_since(d.started),
+            drafts_proposed: d.drafts_proposed,
+            drafts_accepted: d.drafts_accepted,
         };
         if self.config.log_requests {
             log_line(&describe(&req.id, &usage, reason, trace));
         }
         send(EngineEvent::Finished { reason, usage });
+        Ok(Some(Self::decode_outcome(req, image_keys, d, false)))
+    }
 
-        Ok(Outcome {
+    /// What a request that decoded leaves behind.
+    fn decode_outcome(req: &GenerationRequest, image_keys: &[ImageKey], d: &DecodeState, cancelled: bool) -> Outcome {
+        let mut history = req.prompt.clone();
+        history.extend_from_slice(&d.generated);
+        Outcome {
             history,
-            images: image_keys,
-            generated: generated.len(),
-            context_full,
-            cancelled: false,
-        })
+            images: image_keys.to_vec(),
+            generated: d.generated.len(),
+            completion_tokens: d.completion_tokens,
+            context_full: d.context_full && !cancelled,
+            cancelled,
+        }
     }
 }
 
-/// What a generation leaves behind.
+/// Checks the images of a request against its prompt: sizes, byte lengths, spans in
+/// order and inside the prompt.
+fn validate_images(req: &GenerationRequest) -> Result<(), BackendError> {
+    let mut prev_img_end = 0usize;
+    for (idx, img) in req.images.iter().enumerate() {
+        if img.width == 0 || img.height == 0 || img.token_span == 0 {
+            return Err(BackendError::InvalidArgument(format!(
+                "image[{idx}] has zero dimensions or token span"
+            )));
+        }
+        let expected_bytes = (img.width as u64)
+            .checked_mul(img.height as u64)
+            .and_then(|px| px.checked_mul(3))
+            .and_then(|b| usize::try_from(b).ok());
+        if expected_bytes != Some(img.rgb_bytes.len()) {
+            return Err(BackendError::InvalidArgument(format!(
+                "image[{idx}] RGB byte length does not match {}x{}",
+                img.width, img.height
+            )));
+        }
+        let Some(end) = img.token_offset.checked_add(img.token_span) else {
+            return Err(BackendError::InvalidArgument(format!(
+                "image[{idx}] token span overflows"
+            )));
+        };
+        if end > req.prompt.len() {
+            return Err(BackendError::InvalidArgument(format!(
+                "image[{idx}] token span {}..{end} exceeds prompt length {}",
+                img.token_offset,
+                req.prompt.len()
+            )));
+        }
+        if img.token_offset < prev_img_end {
+            return Err(BackendError::InvalidArgument(format!(
+                "image[{idx}] overlaps or is out of order with preceding image"
+            )));
+        }
+        prev_img_end = end;
+    }
+    Ok(())
+}
+
+/// What a request leaves behind.
 struct Outcome {
     /// Everything the session has seen, including tokens past a stop.
     history: Vec<u32>,
@@ -1634,8 +2390,10 @@ struct Outcome {
     images: Vec<ImageKey>,
     /// Tokens produced by decode steps (part of `history`).
     generated: usize,
+    /// Tokens the client got (no stop token, nothing past a stop).
+    completion_tokens: usize,
     context_full: bool,
-    /// The request was cancelled during decoding.
+    /// The request was cancelled (or the engine stopped) before it finished.
     cancelled: bool,
 }
 
