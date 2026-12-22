@@ -14,7 +14,6 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -340,7 +339,7 @@ bool check(hipError_t e, const char* what, std::string& err) {
     return false;
 }
 
-// Encode tiles given in position order on the GPU, in launches of bounded duration (see
+// Encode tiles given in position order on the GPU, in launches of bounded GPU duration (see
 // kLaunchTargetMs). fixed_chunk > 0 forces that many tiles per launch (self-test only).
 bool run_tiles(int K, const std::vector<float>& targets, int tiles, std::vector<uint32_t>& words,
                std::vector<float>& errs, std::string& err, int fixed_chunk = 0, GpuLaunchStats* stats = nullptr) {
@@ -365,7 +364,19 @@ bool run_tiles(int K, const std::vector<float>& targets, int tiles, std::vector<
                err)) {
         return false;
     }
-    using Clock = std::chrono::steady_clock;
+    // Launch time on the GPU (events), not wall time: a host paused by cpu-guard must not count.
+    hipEvent_t ev0 = nullptr, ev1 = nullptr;
+    if (!check(hipEventCreate(&ev0), "hipEventCreate", err) || !check(hipEventCreate(&ev1), "hipEventCreate", err)) {
+        if (ev0) (void)hipEventDestroy(ev0);
+        return false;
+    }
+    struct EventGuard {
+        hipEvent_t a, b;
+        ~EventGuard() {
+            (void)hipEventDestroy(a);
+            (void)hipEventDestroy(b);
+        }
+    } ev_guard{ev0, ev1};
     double ms_per_round = -1.0;  // unknown until the first launch (one tile per block) returns
     for (int done = 0; done < tiles;) {
         const int left = tiles - done;
@@ -374,14 +385,17 @@ bool run_tiles(int K, const std::vector<float>& targets, int tiles, std::vector<
         else if (ms_per_round < 0.0) n = std::min(blocks, left);
         else n = gpu_tiles_per_launch(blocks, ms_per_round, kLaunchTargetMs, left);
         const int b = std::min(blocks, n);
-        const auto t0 = Clock::now();
-        if (!check(gpu_encode_tiles(K, d.targets + static_cast<size_t>(done) * 256u, n,
+        float ms_f = 0.0f;
+        if (!check(hipEventRecord(ev0, nullptr), "hipEventRecord", err) ||
+            !check(gpu_encode_tiles(K, d.targets + static_cast<size_t>(done) * 256u, n,
                                     d.words + static_cast<size_t>(done) * wpt, d.errs + done, d.workspace, b, nullptr),
                    "launch", err) ||
-            !check(hipDeviceSynchronize(), "encode kernel", err)) {
+            !check(hipEventRecord(ev1, nullptr), "hipEventRecord", err) ||
+            !check(hipEventSynchronize(ev1), "encode kernel", err) ||
+            !check(hipEventElapsedTime(&ms_f, ev0, ev1), "hipEventElapsedTime", err)) {
             return false;
         }
-        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        const double ms = static_cast<double>(ms_f);
         if (stats != nullptr) {
             ++stats->launches;
             stats->longest_ms = std::max(stats->longest_ms, ms);
