@@ -312,6 +312,35 @@ fn a_fine_snapshot_serves_a_new_question_and_the_block_one_an_earlier_change() {
 }
 
 #[test]
+fn prefix_forks_take_block_and_fine_snapshots_in_one_prefill() {
+    let config = EngineConfig { snapshot_block: 256, snapshot_fine_block: 32, ..cfg() };
+    let r = rig(config, |b| b.prefix_forks = true, |_| "a".into());
+    let doc: String = "Ein langes Dokument mit vielen Zeilen. ".repeat(24);
+    let p1 = r.request(&format!("<s>[INST]{doc}Frage A?[/INST]")).prompt;
+    r.run(r.request(&format!("<s>[INST]{doc}Frage A?[/INST]")));
+    {
+        let st = r.stats.lock().unwrap();
+        assert_eq!(st.prefills, vec![p1.len()], "one prefill call for the cold prompt");
+        assert_eq!(st.prefix_forks, 2);
+    }
+    let shared = |p: &[u32]| p1.iter().zip(p).take_while(|(a, b)| a == b).count();
+    let (block_point, fine_point) = ((p1.len() - 128) / 256 * 256, (p1.len() - 16) / 32 * 32);
+    // Same reuse as with a split prefill: the fine fork for a new question ...
+    let req = r.request(&format!("<s>[INST]{doc}Ganz andere Frage B?[/INST]"));
+    assert!(shared(&req.prompt) >= fine_point);
+    let ev = r.run(req.clone());
+    assert_eq!(cached_tokens(&ev), fine_point);
+    assert_eq!(content(&ev), "a");
+    assert_eq!(r.last_generation_input(), req.prompt);
+    // ... and the block fork for a change inside the document's last lines.
+    let cut = doc.len() - 120;
+    let req = r.request(&format!("<s>[INST]{}Anders.[/INST]", &doc[..cut]));
+    assert!((block_point..fine_point).contains(&shared(&req.prompt)));
+    assert_eq!(cached_tokens(&r.run(req.clone())), block_point);
+    assert_eq!(r.last_generation_input(), req.prompt);
+}
+
+#[test]
 fn no_fine_snapshot_when_disabled_or_slots_are_few() {
     let doc: String = "Ein langes Dokument mit vielen Zeilen. ".repeat(24);
     for config in [

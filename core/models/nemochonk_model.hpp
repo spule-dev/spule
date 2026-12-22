@@ -212,6 +212,19 @@ public:
                              std::string& err);
     SpuleStatus reset_session(NemoChonkSession& session, std::string& err);
 
+    // Prefix snapshots inside one prefill (instead of splitting the prefill there): out[i]
+    // becomes the state of `src` after at[i] more tokens of its next prefill call. at must be
+    // strictly ascending; that call must pass more than at.back() tokens. Until that prefill
+    // succeeds the new sessions are poisoned. They stay so if src changes before it (a decode,
+    // a reset) or that prefill fails; destroying src or one of them disarms all. Needs the MTP
+    // layer (its chunk hidden buffer supplies last_hidden), else SPULE_ERR_NOT_IMPLEMENTED.
+    SpuleStatus arm_prefix_forks(NemoChonkSession& src,
+                                 const uint32_t* at,
+                                 size_t n_at,
+                                 std::vector<std::unique_ptr<NemoChonkSession>>& out,
+                                 std::string& err);
+    static constexpr size_t kMaxPrefixForks = 4;
+
     // Ends a session (instead of destroying it directly): its device buffers are parked
     // for the next create/fork, which then skips hipMalloc, or freed when the pool is full
     // or the session's KV caches are large.
@@ -574,7 +587,12 @@ private:
                              NemoChonkSession& session,
                              int n_tokens,
                              bool record_gdp_steps,
-                             std::string& err);
+                             std::string& err,
+                             int abs_pos0 = -1);
+    // Copies this layer's GDP conv/ssm state of `src` into every armed prefix fork at `pos`.
+    bool capture_gdp_state(const TrunkLayer& L, const NemoChonkSession& src, uint32_t pos,
+                           std::string& err);
+    bool finalize_prefix_forks(NemoChonkSession& session, std::string& err);
 
     // Dual micro-batch TP prefill: a chunk is split into two micro-batches that run one
     // AllReduce apart on two streams, so each one's AllReduce overlaps the other's compute.
@@ -1024,6 +1042,21 @@ private:
     size_t gdp_ssm_stride_floats_ = 0;
     size_t gdp_ssm_base_floats_ = 0;
     size_t gdp_blob_bytes_ = 0;
+
+    // Armed prefix forks (arm_prefix_forks): `pos` is the absolute position, set when the
+    // prefill of armed_src_ starts; gdp_caps_live_ is true only inside that prefill.
+    struct PrefixFork {
+        uint32_t at = 0;
+        uint32_t pos = 0;
+        NemoChonkSession* dst = nullptr;
+        bool hidden_done = false;
+    };
+    const NemoChonkSession* armed_src_ = nullptr;
+    uint32_t armed_pos0_ = 0;
+    bool armed_pending_ = false;
+    std::vector<PrefixFork> armed_forks_;
+    bool gdp_caps_live_ = false;
+    void disarm_prefix_forks() noexcept;
 
     // Released sessions whose device buffers the next create/fork reuses (see release_session).
     // Two cover a request's evict-then-fork pairs. Sessions with KV caches past

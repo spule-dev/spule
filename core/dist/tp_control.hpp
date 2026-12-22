@@ -40,6 +40,11 @@ public:
     // Synchronous lifecycle RPCs (send + wait for Rank-1 ControlReply).
     SpuleStatus create_session(uint64_t sid, std::string& err);
     SpuleStatus fork_session(uint64_t src_sid, uint64_t dst_sid, std::string& err);
+    SpuleStatus arm_prefix_forks(uint64_t src_sid,
+                                 const uint32_t* at,
+                                 const uint64_t* dst_sids,
+                                 size_t n,
+                                 std::string& err);
     SpuleStatus reset_session(uint64_t sid, std::string& err);
     // Grows the worker's KV caches for the session to at least `rows` (an OOM changes nothing).
     SpuleStatus reserve_session(uint64_t sid, uint32_t rows, std::string& err);

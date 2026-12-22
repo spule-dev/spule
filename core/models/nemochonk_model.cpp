@@ -365,7 +365,18 @@ void NemoChonkEngine::sync_stream() noexcept {
     if (dmb_b_.stream) (void)hipStreamSynchronize(dmb_b_.stream);
 }
 
+void NemoChonkEngine::disarm_prefix_forks() noexcept {
+    armed_src_ = nullptr;
+    armed_forks_.clear();
+    gdp_caps_live_ = false;
+}
+
 void NemoChonkEngine::on_session_destroy(const NemoChonkSession* session) noexcept {
+    if (session != nullptr) {
+        bool armed = (session == armed_src_);
+        for (const PrefixFork& f : armed_forks_) armed = armed || (f.dst == session);
+        if (armed) disarm_prefix_forks();
+    }
     if (session != nullptr && session->d_gdp_blob == active_gdp_blob_ptr_) {
         active_gdp_blob_ptr_ = nullptr;
     }
@@ -4240,7 +4251,8 @@ bool NemoChonkEngine::run_gdp_mixer_chunk(const TrunkLayer& L,
                                           NemoChonkSession& session,
                                           int n_tokens,
                                           bool record_gdp_steps,
-                                          std::string& err) {
+                                          std::string& err,
+                                          int abs_pos0) {
     const int D = static_cast<int>(cfg_.hidden_size);
     const int H_gdp = static_cast<int>(local_gdp_heads_);
     const int P = static_cast<int>(cfg_.num_householder);
@@ -4329,8 +4341,20 @@ bool NemoChonkEngine::run_gdp_mixer_chunk(const TrunkLayer& L,
         // When use_o_pretransform is active, reuse d_gdp_out_ (768 KiB L2-resident) and
         // fuse gate_rmsnorm + o_proj suh + H128 directly into d_strix_ws_ FP16.
         const int gdp_sub_tile = gdp_tile_tokens();
-        for (int t_off = 0; t_off < n_tokens; t_off += gdp_sub_tile) {
-            const int sub_n = std::min(gdp_sub_tile, n_tokens - t_off);
+        // Armed prefix forks inside this range: a sub-tile ends at each of their positions,
+        // and the state after it is copied out (arm_prefix_forks).
+        int cuts[kMaxPrefixForks];
+        size_t n_cuts = 0;
+        if (gdp_caps_live_ && abs_pos0 >= 0) {
+            for (const PrefixFork& f : armed_forks_) {
+                const int64_t c = static_cast<int64_t>(f.pos) - abs_pos0;
+                if (c > 0 && c <= n_tokens && n_cuts < kMaxPrefixForks) cuts[n_cuts++] = static_cast<int>(c);
+            }
+        }
+        size_t next_cut = 0;
+        for (int t_off = 0; t_off < n_tokens;) {
+            int sub_n = std::min(gdp_sub_tile, n_tokens - t_off);
+            if (next_cut < n_cuts && cuts[next_cut] < t_off + sub_n) sub_n = cuts[next_cut] - t_off;
             const float* sub_alpha = d_alpha_ + static_cast<size_t>(t_off) * H_gdp;
             const float* sub_beta = d_beta_ + static_cast<size_t>(t_off) * H_gdp * P;
             float* sub_out = use_o_pretransform
@@ -4381,6 +4405,14 @@ bool NemoChonkEngine::run_gdp_mixer_chunk(const TrunkLayer& L,
                 err = "GDP conv/recurrence/gate failed at layer " + std::to_string(il);
                 return false;
             }
+            t_off += sub_n;
+            if (next_cut < n_cuts && cuts[next_cut] == t_off) {
+                if (!capture_gdp_state(L, session, static_cast<uint32_t>(abs_pos0 + t_off), err)) {
+                    prof_end();
+                    return false;
+                }
+                ++next_cut;
+            }
         }
     }
     prof_end();
@@ -4399,6 +4431,24 @@ bool NemoChonkEngine::run_gdp_mixer_chunk(const TrunkLayer& L,
     }
     prof_end();
     return o_ok;
+}
+
+bool NemoChonkEngine::capture_gdp_state(const TrunkLayer& L, const NemoChonkSession& src,
+                                        uint32_t pos, std::string& err) {
+    const size_t conv_elems = static_cast<size_t>(cfg_.conv_kernel_size - 1u) * gdp_channels_;
+    const size_t ssm_elems =
+        static_cast<size_t>(local_gdp_heads_) * cfg_.qk_head_dim * cfg_.v_head_dim;
+    for (const PrefixFork& f : armed_forks_) {
+        if (f.pos != pos) continue;
+        if (hipMemcpyAsync(f.dst->gdp_conv_state[L.gdp_slot], src.gdp_conv_state[L.gdp_slot],
+                           conv_elems * sizeof(float), hipMemcpyDeviceToDevice, stream_) != hipSuccess ||
+            hipMemcpyAsync(f.dst->gdp_ssm_state[L.gdp_slot], src.gdp_ssm_state[L.gdp_slot],
+                           ssm_elems * sizeof(float), hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+            err = "prefix fork GDP state copy failed";
+            return false;
+        }
+    }
+    return true;
 }
 
 bool NemoChonkEngine::forward_trunk_chunk(
@@ -4479,7 +4529,7 @@ bool NemoChonkEngine::forward_trunk_chunk(
             return false;
         }
         if (L.spec.mixer == loader::MixerType::Gdp) {
-            if (!run_gdp_mixer_chunk(L, il, session, n_tokens, record_gdp_steps, err)) {
+            if (!run_gdp_mixer_chunk(L, il, session, n_tokens, record_gdp_steps, err, pos0)) {
                 return false;
             }
             if (tp_size_ > 1u && !tp_prefill_overlap) {
@@ -5131,7 +5181,7 @@ bool NemoChonkEngine::dmb_advance(DmbMicro& m, NemoChonkSession& session, std::s
         const TrunkLayer& L = layers_[il];
         if (m.phase == DmbPhase::Mixer) {
             if (L.spec.mixer == loader::MixerType::Gdp) {
-                if (!run_gdp_mixer_chunk(L, il, session, n, false, err)) return false;
+                if (!run_gdp_mixer_chunk(L, il, session, n, false, err, m.pos0)) return false;
             } else if (!run_mqa_block(L.mqa, d_cur_, session.mqa_cache[L.mqa_slot], d_upd_,
                                       m.pos0, n, static_cast<int>(cfg_.dsa_topk), false, err,
                                       false, true)) {
@@ -6494,6 +6544,103 @@ SpuleStatus NemoChonkEngine::fork_session(
     return SPULE_OK;
 }
 
+SpuleStatus NemoChonkEngine::arm_prefix_forks(NemoChonkSession& src,
+                                              const uint32_t* at,
+                                              size_t n_at,
+                                              std::vector<std::unique_ptr<NemoChonkSession>>& out,
+                                              std::string& err) {
+    out.clear();
+    disarm_prefix_forks();
+    if (engine_poisoned_) {
+        err = "engine is poisoned after prior HIP execution error; recreate engine";
+        return SPULE_ERR_HIP;
+    }
+    if (src.poisoned) {
+        err = "cannot fork poisoned session; call reset first";
+        return SPULE_ERR_INVALID_ARG;
+    }
+    if (!mtp_.present || d_chunk_h_ == nullptr) {
+        err = "prefix forks inside a prefill need the MTP layer";
+        return SPULE_ERR_NOT_IMPLEMENTED;
+    }
+    if (at == nullptr || n_at == 0u || n_at > kMaxPrefixForks) {
+        err = "prefix forks: 1 to " + std::to_string(kMaxPrefixForks) + " positions";
+        return SPULE_ERR_INVALID_ARG;
+    }
+    const uint64_t base = static_cast<uint64_t>(src.pos) + (src.has_pending_token ? 1u : 0u);
+    for (size_t i = 0; i < n_at; ++i) {
+        if (at[i] == 0u || (i > 0u && at[i] <= at[i - 1u]) || base + at[i] >= max_context_) {
+            err = "prefix fork positions must be ascending, non-zero and inside the context";
+            return SPULE_ERR_INVALID_ARG;
+        }
+    }
+    std::vector<std::unique_ptr<NemoChonkSession>> made;
+    made.reserve(n_at);
+    for (size_t i = 0; i < n_at; ++i) {
+        std::unique_ptr<NemoChonkSession> dst;
+        const uint32_t pos = static_cast<uint32_t>(base + at[i]);
+        const SpuleStatus st = alloc_session_buffers(dst, true, kv_initial_rows(pos), err);
+        if (st != SPULE_OK) {
+            for (auto& d : made) release_session(std::move(d));
+            return st;
+        }
+        dst->poisoned = true;
+        made.push_back(std::move(dst));
+    }
+    armed_forks_.reserve(n_at);
+    for (size_t i = 0; i < n_at; ++i) {
+        armed_forks_.push_back(PrefixFork{at[i], static_cast<uint32_t>(base + at[i]), made[i].get(), false});
+    }
+    armed_src_ = &src;
+    armed_pos0_ = src.pos;
+    armed_pending_ = src.has_pending_token;
+    out = std::move(made);
+    return SPULE_OK;
+}
+
+bool NemoChonkEngine::finalize_prefix_forks(NemoChonkSession& session, std::string& err) {
+    // Rows past a fork's position were written in the same order, so its caches are prefixes.
+    const uint32_t mtp_lag = session.pos - session.mtp_pos;
+    for (PrefixFork& f : armed_forks_) {
+        NemoChonkSession& d = *f.dst;
+        if (!f.hidden_done || f.pos > session.pos || f.pos < mtp_lag) {
+            err = "prefix fork at " + std::to_string(f.pos) + " was not reached";
+            return false;
+        }
+        for (uint32_t m = 0; m < n_mqa_; ++m) {
+            if (!copy_mqa_rows(d.mqa_cache[m], session.mqa_cache[m], f.pos)) {
+                err = "prefix fork MQA cache copy failed";
+                return false;
+            }
+        }
+        if (!copy_mqa_rows(d.mtp_cache, session.mtp_cache, f.pos - mtp_lag)) {
+            err = "prefix fork MTP cache copy failed";
+            return false;
+        }
+        // The logits a prefill ending here would have left (d_last_hidden is the normed row).
+        if (!run_dense_exl3(lm_head_, d.d_last_hidden, d.d_last_logits, 1,
+                            static_cast<int>(cfg_.hidden_size), static_cast<int>(local_vocab_), err, false)) {
+            return false;
+        }
+    }
+    if (hipStreamSynchronize(stream_) != hipSuccess) {
+        err = "hipStreamSynchronize failed after prefix forks";
+        return false;
+    }
+    for (PrefixFork& f : armed_forks_) {
+        NemoChonkSession& d = *f.dst;
+        d.pos = f.pos;
+        d.mtp_pos = f.pos - mtp_lag;
+        d.has_pending_logits = true;
+        d.has_pending_token = false;
+        d.pending_token = 0;
+        d.rng_seeded = session.rng_seeded;
+        d.rng_state = session.rng_state;
+        d.poisoned = false;
+    }
+    return true;
+}
+
 void NemoChonkEngine::release_session(std::unique_ptr<NemoChonkSession> session) noexcept {
     if (!session) return;
     on_session_destroy(session.get());
@@ -7119,6 +7266,15 @@ SpuleStatus NemoChonkEngine::prefill_impl(
     uint8_t* cancel,
     SpuleDecodeStats* stats,
     std::string& err) {
+    // Forks armed on this session apply to this prefill only (arm_prefix_forks).
+    struct ForkArmGuard {
+        NemoChonkEngine* eng;
+        bool mine;
+        ~ForkArmGuard() {
+            eng->gdp_caps_live_ = false;
+            if (mine) eng->disarm_prefix_forks();
+        }
+    } fork_guard{this, armed_src_ == &session && !armed_forks_.empty()};
     if (stats) std::memset(stats, 0, sizeof(*stats));
     if (tp_size_ <= 1u && is_cancelled(cancel)) {
         if (stats) stats->cached_tokens = session.pos;
@@ -7331,6 +7487,16 @@ SpuleStatus NemoChonkEngine::prefill_impl(
         }
     }
 
+    if (fork_guard.mine) {
+        const bool usable = session.pos == armed_pos0_ && session.has_pending_token == armed_pending_ &&
+                            mtp_.present && armed_forks_.back().at < n_tokens;
+        if (usable) {
+            gdp_caps_live_ = true;
+        } else {
+            armed_forks_.clear();  // their sessions stay poisoned
+        }
+    }
+
     const auto t_trace0 = std::chrono::steady_clock::now();
     size_t dmb_chunks = 0;
     if (prefill_trace_ && tp_size_ > 1u) comm_->reset_stats();
@@ -7358,6 +7524,7 @@ SpuleStatus NemoChonkEngine::prefill_impl(
             return SPULE_ERR_CANCELLED;
         }
         session.has_pending_logits = false;
+        const uint32_t pos_before = session.pos;
         const int chunk = static_cast<int>(std::min<size_t>(prefill_chunk_, total - off));
         const bool is_last = (off + static_cast<size_t>(chunk) == total);
         const uint32_t* ptr = src_tokens + off;
@@ -7396,6 +7563,30 @@ SpuleStatus NemoChonkEngine::prefill_impl(
                                         off)) {
             return fail_hip();
         }
+        const size_t user_begin = (prepended_pending && off == 0) ? 1u : 0u;
+        if (gdp_caps_live_) {
+            // Prefix forks ending in this chunk: last_hidden is the trunk output row before them.
+            for (PrefixFork& f : armed_forks_) {
+                if (f.pos <= pos_before || f.pos > pos_before + static_cast<uint32_t>(chunk)) continue;
+                const size_t row = static_cast<size_t>(f.pos - pos_before - 1u);
+                if (hipMemcpyAsync(f.dst->d_last_hidden, d_chunk_h_ + row * cfg_.hidden_size,
+                                   static_cast<size_t>(cfg_.hidden_size) * sizeof(float),
+                                   hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+                    err = "prefix fork last_hidden copy failed";
+                    return fail_hip();
+                }
+                f.dst->recent_tokens = session.recent_tokens;
+                for (size_t i = user_begin; i < static_cast<size_t>(f.pos - pos_before); ++i) {
+                    f.dst->recent_tokens.push_back(ptr[i]);
+                }
+                if (f.dst->recent_tokens.size() > kMaxRecentTokens) {
+                    f.dst->recent_tokens.erase(
+                        f.dst->recent_tokens.begin(),
+                        f.dst->recent_tokens.end() - static_cast<std::ptrdiff_t>(kMaxRecentTokens));
+                }
+                f.hidden_done = true;
+            }
+        }
         if (mtp_.present && chunk > 1) {
             if (!forward_mtp_cache_only(session, ptr + 1, chunk - 1, d_chunk_h_, err,
                                         img_spans.data(), img_spans.size(), off + 1u)) {
@@ -7404,7 +7595,6 @@ SpuleStatus NemoChonkEngine::prefill_impl(
         }
         if (profile_enabled_) prof_flush();
         session.has_pending_token = false;
-        const size_t user_begin = (prepended_pending && off == 0) ? 1u : 0u;
         for (size_t i = user_begin; i < static_cast<size_t>(chunk); ++i) {
             session.recent_tokens.push_back(ptr[i]);
         }
@@ -7417,6 +7607,10 @@ SpuleStatus NemoChonkEngine::prefill_impl(
     if (hipStreamSynchronize(stream_) != hipSuccess) {
         err = "hipStreamSynchronize failed after prefill";
         return fail_hip();
+    }
+    if (gdp_caps_live_) {
+        gdp_caps_live_ = false;
+        if (!finalize_prefix_forks(session, err)) return fail_hip();
     }
     if (tp_size_ > 1u && comm_->check_device_error() != SPULE_OK) {
         err = "RDMA doorbell device error detected after prefill";

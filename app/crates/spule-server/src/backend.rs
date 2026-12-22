@@ -211,6 +211,23 @@ pub trait Backend {
 
     fn reset_session(&mut self, session: &mut Self::Session) -> Result<(), BackendError>;
 
+    /// Prefix snapshots without splitting a prefill: sessions that the next prefill of
+    /// `session` fills with its state after `at[i]` of that call's tokens (ascending, each
+    /// below its count). `Ok(None)`: this backend cannot; split the prefill instead. Use a
+    /// returned session only if [`Self::session_ready`] says so after that prefill.
+    fn arm_prefix_forks(
+        &mut self,
+        _session: &mut Self::Session,
+        _at: &[u32],
+    ) -> Result<Option<Vec<Self::Session>>, BackendError> {
+        Ok(None)
+    }
+
+    /// False for an armed prefix fork whose prefill did not complete.
+    fn session_ready(&self, _session: &Self::Session) -> bool {
+        true
+    }
+
     /// Appends `tokens` (after a pending token, if any) and computes the logits of
     /// the last one. `cancel` is polled; non-zero aborts with `Cancelled`.
     fn prefill(

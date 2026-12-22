@@ -223,6 +223,18 @@ impl<S> PrefixCache<S> {
 
     /// Evicts least recently used entries until one more fits, so a new session can
     /// be allocated before it is inserted.
+    /// Evicts until `n` more entries fit (all of them if `n` exceeds the capacity).
+    pub fn make_room_for(&mut self, n: usize) -> Vec<Evicted<S>> {
+        let mut evicted = Vec::new();
+        while self.capacity > 0 && !self.entries.is_empty() && self.entries.len() + n > self.capacity {
+            match self.evict_lru() {
+                Some(e) => evicted.push(e),
+                None => break,
+            }
+        }
+        evicted
+    }
+
     pub fn make_room(&mut self) -> Vec<Evicted<S>> {
         let mut evicted = Vec::new();
         while self.capacity > 0 && self.entries.len() >= self.capacity {

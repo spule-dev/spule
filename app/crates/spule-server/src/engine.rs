@@ -1196,6 +1196,45 @@ impl<B: Backend> Worker<B> {
         }
     }
 
+    /// Arms one prefix fork per point (absolute prompt lengths past `cached`) for the next
+    /// prefill of `session`. `None`: split the prefill instead (backend cannot, or no memory).
+    fn arm_prefix_forks(
+        &mut self,
+        session: &mut B::Session,
+        cached: usize,
+        points: &[usize],
+        trace: &mut Trace,
+    ) -> Result<Option<Vec<B::Session>>, BackendError> {
+        let at: Vec<u32> = match points.iter().map(|&b| u32::try_from(b - cached)).collect() {
+            Ok(at) => at,
+            Err(_) => return Ok(None),
+        };
+        let evicted = self.cache.make_room_for(points.len());
+        self.retire(evicted);
+        let t = Instant::now();
+        let armed = self.backend.arm_prefix_forks(session, &at);
+        trace.fork_ms += ms_since(t);
+        match armed {
+            Ok(forks) => Ok(forks),
+            Err(e) if e.is_fatal() => Err(e),
+            Err(e) => {
+                self.note(&format!("prefix forks skipped, splitting the prefill: {e}"));
+                Ok(None)
+            }
+        }
+    }
+
+    /// Caches a prefix fork the prefill just filled (see [`Self::arm_prefix_forks`]).
+    fn keep_prefix_fork(&mut self, fork: B::Session, tokens: &[u32], images: Vec<ImageKey>, trace: &mut Trace) {
+        if !self.backend.session_ready(&fork) {
+            self.note(&format!("prefix fork at {} tokens was not filled", tokens.len()));
+            return;
+        }
+        trace.snapshots += 1;
+        let evicted = self.cache.insert(tokens.to_vec(), images, fork, EntryKind::Snapshot);
+        self.retire(evicted);
+    }
+
     /// Whether reusing `hit` beats recomputing it. Taking a generation end state
     /// costs nothing. Forking a snapshot costs about as much as creating a session,
     /// so it pays off unless a spare session is at hand and the snapshot covers
@@ -1459,21 +1498,43 @@ impl<B: Backend> Worker<B> {
             let gain = min_snapshot.max(fine.saturating_mul(2));
             points.extend(snapshot_point_safe(from, prompt.len(), fine, gain, &image_keys));
         }
-        let mut pos = cached;
-        for b in points {
-            self.prefill(session, prompt, &req.images, pos..b, cancel, trace)?;
-            pos = b;
-            let prefix_imgs: Vec<ImageKey> = image_keys
+        let prefix_imgs = |b: usize| -> Vec<ImageKey> {
+            image_keys
                 .iter()
                 .filter(|im| im.token_offset + im.token_span <= b)
                 .cloned()
-                .collect();
-            self.snapshot(session, &prompt[..b], &prefix_imgs, trace)?;
+                .collect()
+        };
+        if self.cache.is_enabled() {
+            points.retain(|&b| !self.cache.covers(&prompt[..b], &prefix_imgs(b)));
+        }
+        // Snapshots inside the one prefill call where the backend can (a split prefill
+        // costs Flash ~17 % on a cold 6k prompt); otherwise split the prefill at them.
+        let forks = if points.is_empty() || !self.cache.is_enabled() {
+            None
+        } else {
+            self.arm_prefix_forks(session, cached, &points, trace)?
+        };
+        let mut pos = cached;
+        if let Some(forks) = forks {
+            if pos < prompt.len() {
+                self.prefill(session, prompt, &req.images, pos..prompt.len(), cancel, trace)?;
+            }
+            for (&b, fork) in points.iter().zip(forks) {
+                self.keep_prefix_fork(fork, &prompt[..b], prefix_imgs(b), trace);
+            }
+            pos = points.last().copied().unwrap_or(pos);
+        } else {
+            for &b in &points {
+                self.prefill(session, prompt, &req.images, pos..b, cancel, trace)?;
+                pos = b;
+                self.snapshot(session, &prompt[..b], &prefix_imgs(b), trace)?;
+            }
+            if pos < prompt.len() {
+                self.prefill(session, prompt, &req.images, pos..prompt.len(), cancel, trace)?;
+            }
         }
         let saved = pos;
-        if pos < prompt.len() {
-            self.prefill(session, prompt, &req.images, pos..prompt.len(), cancel, trace)?;
-        }
         if slots >= 2 && prompt.len() - saved >= min_snapshot {
             self.snapshot(session, prompt, &image_keys, trace)?;
         }

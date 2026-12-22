@@ -40,7 +40,7 @@ void print_usage(const char* prog) {
         "Usage: %s [--probe] [--hip-selftest] [--inspect-model <dir>] [--pack-one-moe]\n"
         "          [--run-model <dir>] [--prompt-tokens <csv>] [--prompt-file <path>] [--prefill-len <N>]\n"
         "          [--max-tokens <N>] [--max-context <N>] [--mtp <drafts>] [--prefix-cache-len <N>]\n"
-        "          [--eos-token <id>] [--kv-fp16] [--verify-mtp] [--test-fork] [--test-reseed]\n"
+        "          [--eos-token <id>] [--kv-fp16] [--verify-mtp] [--test-fork] [--test-prefix-fork K[,K]] [--test-reseed]\n"
         "          [--test-stop] [--temperature <T>] [--min-p <P>] [--top-k <K>] [--top-p <P>]\n"
         "          [--seed <S>] [--disk-cache-dir <dir>] [--test-snapshot]\n"
         "          [--enable-vision] [--image-ppm <path>]\n"
@@ -417,6 +417,7 @@ struct RunModelOptions {
     bool kv_fp8 = true;
     bool verify_mtp = false;
     bool test_fork = false;
+    std::vector<uint32_t> prefix_forks;  // --test-prefix-fork K[,K..]: forks inside the prefill
     bool test_reseed = false;
     bool test_stop = false;  // --verify-mtp: the MTP run stops at its most frequent token
     bool test_snapshot = false;  // needs disk_cache_dir (on the worker too)
@@ -873,9 +874,17 @@ int run_decode_once(
     std::vector<uint32_t>& out_tokens,
     SpuleDecodeStats& total_stats,
     double& wall_decode_ms,
-    uint32_t& decode_steps) {
+    uint32_t& decode_steps,
+    const std::vector<uint32_t>* prefix_forks = nullptr) {
     SpuleSession* sess = nullptr;
     SpuleDecodeStats pf_stats{};
+    std::vector<SpuleSession*> pforks;
+    struct ForkGuard {
+        std::vector<SpuleSession*>& v;
+        ~ForkGuard() {
+            for (SpuleSession* f : v) spule_session_destroy(f);
+        }
+    } fork_guard{pforks};
     if (prefix_cache_len > 0 && prefix_cache_len < prompt.size() && images.empty()) {
         SpuleSession* base = nullptr;
         if (spule_session_create(engine, &base) != SPULE_OK) {
@@ -910,6 +919,17 @@ int run_decode_once(
         if (spule_session_create(engine, &sess) != SPULE_OK) {
             std::fprintf(stderr, "spule_session_create failed\n");
             return 1;
+        }
+        if (prefix_forks != nullptr && !prefix_forks->empty()) {
+            pforks.assign(prefix_forks->size(), nullptr);
+            const SpuleStatus ast = spule_session_arm_prefix_forks(
+                engine, sess, prefix_forks->data(), prefix_forks->size(), pforks.data());
+            if (ast != SPULE_OK) {
+                std::fprintf(stderr, "spule_session_arm_prefix_forks failed: %s\n", spule_status_str(ast));
+                pforks.clear();
+                spule_session_destroy(sess);
+                return 1;
+            }
         }
         const SpuleStatus pst = images.empty()
             ? spule_prefill(sess, prompt.data(), prompt.size(), nullptr, &pf_stats)
@@ -1010,6 +1030,56 @@ int run_decode_once(
     const auto t1 = std::chrono::steady_clock::now();
     wall_decode_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     spule_session_destroy(sess);
+
+    // Each prefix fork continues with the rest of the prompt; its greedy tokens must match the
+    // parent's (or those of a session whose prefill was split at the same point).
+    for (size_t fi = 0; fi < pforks.size(); ++fi) {
+        const uint32_t k = (*prefix_forks)[fi];
+        const uint32_t want = std::min<uint32_t>(8u, max_tokens);
+        auto continue_and_decode = [&](SpuleSession* s, std::vector<uint32_t>& toks) -> bool {
+            if (spule_prefill(s, prompt.data() + k, prompt.size() - k, nullptr, nullptr) != SPULE_OK) {
+                return false;
+            }
+            while (toks.size() < want) {
+                uint32_t buf[8] = {};
+                uint32_t got = 0;
+                const uint32_t remain = want - static_cast<uint32_t>(toks.size());
+                if (spule_decode_step(s, &sparams, buf, std::min<uint32_t>(8u, remain), &got, nullptr, nullptr) !=
+                        SPULE_OK ||
+                    got == 0) {
+                    return false;
+                }
+                for (uint32_t i = 0; i < got && toks.size() < want; ++i) toks.push_back(buf[i]);
+            }
+            return true;
+        };
+        std::vector<uint32_t> fork_toks, split_toks;
+        const bool ready = spule_session_ready(pforks[fi]) != 0;
+        if (!ready || !continue_and_decode(pforks[fi], fork_toks)) {
+            std::fprintf(stderr, "prefix-fork-check: FAIL (fork at %u %s)\n", k, ready ? "decode failed" : "not ready");
+            return 1;
+        }
+        SpuleSession* ref = nullptr;
+        if (spule_session_create(engine, &ref) != SPULE_OK ||
+            spule_prefill(ref, prompt.data(), k, nullptr, nullptr) != SPULE_OK || !continue_and_decode(ref, split_toks)) {
+            std::fprintf(stderr, "prefix-fork-check: FAIL (split reference at %u failed)\n", k);
+            spule_session_destroy(ref);
+            return 1;
+        }
+        spule_session_destroy(ref);
+        auto matched = [&](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+            size_t m = 0;
+            while (m < a.size() && m < b.size() && a[m] == b[m]) ++m;
+            return m;
+        };
+        const size_t cmp = std::min<size_t>(want, out_tokens.size());
+        const size_t m_parent = matched(fork_toks, out_tokens);
+        const size_t m_split = matched(fork_toks, split_toks);
+        const bool ok = cmp > 0 && (m_parent >= cmp || m_split >= fork_toks.size());
+        std::printf("prefix-fork-check: %s (at %u: fork vs parent %zu/%zu, fork vs split %zu/%zu)\n",
+                    ok ? "PASS" : "FAIL", k, m_parent, cmp, m_split, fork_toks.size());
+        if (!ok) return 1;
+    }
     if (stop_token >= 0) {
         std::printf("stop-check: %s (stop token %lld seen %u times, %u inside a step)\n",
                     stop_mid_step == 0u ? "PASS" : "FAIL", static_cast<long long>(stop_token),
@@ -1255,7 +1325,8 @@ int run_model(const RunModelOptions& opt) {
                 test_fork && rep == 0, test_reseed && rep == 0,
                 opt.test_snapshot && rep == 0 ? &opt.disk_cache_dir : nullptr, opt.world_size, stop_token,
                 sparams, out_toks,
-                stats, wall_dec_ms, decode_steps);
+                stats, wall_dec_ms, decode_steps,
+                (rep == 0 && drafts > 0) ? &opt.prefix_forks : nullptr);
             if (rc != 0) break;
             // Later repeats run on sessions made from recycled buffers: same tokens.
             if (rep == 0) {
@@ -1418,6 +1489,18 @@ int main(int argc, char** argv) {
             run_opt.verify_mtp = true;
         } else if (std::strcmp(argv[i], "--test-fork") == 0) {
             run_opt.test_fork = true;
+        } else if (std::strcmp(argv[i], "--test-prefix-fork") == 0 && i + 1 < argc) {
+            const char* p = argv[++i];
+            while (*p != '\0') {
+                char* end = nullptr;
+                const unsigned long v = std::strtoul(p, &end, 10);
+                if (end == p || v == 0ul || v > 0xFFFFFFFFul || run_opt.prefix_forks.size() >= 4u) {
+                    std::fprintf(stderr, "Invalid --test-prefix-fork: %s\n", argv[i]);
+                    return 2;
+                }
+                run_opt.prefix_forks.push_back(static_cast<uint32_t>(v));
+                p = (*end == ',') ? end + 1 : end;
+            }
         } else if (std::strcmp(argv[i], "--test-reseed") == 0) {
             run_opt.test_reseed = true;
         } else if (std::strcmp(argv[i], "--test-stop") == 0) {
