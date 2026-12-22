@@ -693,6 +693,14 @@ int self_test() {
         std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
         if (!ok) ++fails;
     };
+    {  // launch chunking (exl3_gpu.hpp): whole rounds within the target, at least one, capped at what is left
+        const bool a = gpu_tiles_per_launch(20, 5.0, 200.0, 43008) == 800;   // 40 rounds of 20 blocks
+        const bool b = gpu_tiles_per_launch(20, 500.0, 200.0, 43008) == 20;  // a round over the target: one
+        const bool c = gpu_tiles_per_launch(20, 5.0, 200.0, 33) == 33;       // tail
+        const bool d = gpu_tiles_per_launch(20, 0.0, 200.0, 100) == 20;      // unmeasured: one round
+        const bool e = gpu_tiles_per_launch(20, 1e-9, 200.0, 1 << 30) == 20000000;  // rounds capped, no overflow
+        check(a && b && c && d && e, "gpu launch chunking");
+    }
     std::mt19937_64 rng(1234);
     std::normal_distribution<float> gauss(0.0f, 1.0f);
 

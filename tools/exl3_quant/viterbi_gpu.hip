@@ -14,6 +14,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -339,9 +340,10 @@ bool check(hipError_t e, const char* what, std::string& err) {
     return false;
 }
 
-// Encode tiles given in position order on the GPU.
+// Encode tiles given in position order on the GPU, in launches of bounded duration (see
+// kLaunchTargetMs). fixed_chunk > 0 forces that many tiles per launch (self-test only).
 bool run_tiles(int K, const std::vector<float>& targets, int tiles, std::vector<uint32_t>& words,
-               std::vector<float>& errs, std::string& err) {
+               std::vector<float>& errs, std::string& err, int fixed_chunk = 0, GpuLaunchStats* stats = nullptr) {
     int dev = 0;
     hipDeviceProp_t prop{};
     if (!check(hipGetDevice(&dev), "hipGetDevice", err) || !check(hipGetDeviceProperties(&prop, dev), "props", err)) {
@@ -360,10 +362,39 @@ bool run_tiles(int K, const std::vector<float>& targets, int tiles, std::vector<
         !check(hipMalloc(&d.errs, static_cast<size_t>(tiles) * sizeof(float)), "hipMalloc errs", err) ||
         !check(hipMalloc(&d.workspace, gpu_workspace_bytes(K, blocks)), "hipMalloc workspace", err) ||
         !check(hipMemcpy(d.targets, targets.data(), targets.size() * sizeof(float), hipMemcpyHostToDevice), "upload",
-               err) ||
-        !check(gpu_encode_tiles(K, d.targets, tiles, d.words, d.errs, d.workspace, blocks, nullptr), "launch", err) ||
-        !check(hipDeviceSynchronize(), "encode kernel", err)) {
+               err)) {
         return false;
+    }
+    using Clock = std::chrono::steady_clock;
+    double ms_per_round = -1.0;  // unknown until the first launch (one tile per block) returns
+    for (int done = 0; done < tiles;) {
+        const int left = tiles - done;
+        int n = 0;
+        if (fixed_chunk > 0) n = std::min(fixed_chunk, left);
+        else if (ms_per_round < 0.0) n = std::min(blocks, left);
+        else n = gpu_tiles_per_launch(blocks, ms_per_round, kLaunchTargetMs, left);
+        const int b = std::min(blocks, n);
+        const auto t0 = Clock::now();
+        if (!check(gpu_encode_tiles(K, d.targets + static_cast<size_t>(done) * 256u, n,
+                                    d.words + static_cast<size_t>(done) * wpt, d.errs + done, d.workspace, b, nullptr),
+                   "launch", err) ||
+            !check(hipDeviceSynchronize(), "encode kernel", err)) {
+            return false;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        if (stats != nullptr) {
+            ++stats->launches;
+            stats->longest_ms = std::max(stats->longest_ms, ms);
+        }
+        if (ms > kLaunchLimitMs) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "encode launch of %d tiles took %.0f ms (limit %.0f ms); stopped", n, ms,
+                          kLaunchLimitMs);
+            err = buf;
+            return false;
+        }
+        ms_per_round = ms / static_cast<double>((n + b - 1) / b);
+        done += n;
     }
     words.resize(static_cast<size_t>(tiles) * wpt);
     errs.resize(static_cast<size_t>(tiles));
@@ -397,10 +428,12 @@ bool gpu_self_test(int K, int tiles, std::string& report) {
     std::normal_distribution<float> gauss(0.0f, 1.0f);
     std::vector<float> targets(static_cast<size_t>(tiles) * 256u);
     for (float& v : targets) v = gauss(rng);
-    std::vector<uint32_t> gw;
-    std::vector<float> ge;
+    // Adaptive chunking first, then a fixed odd chunk size: both must give the CPU encoder's words.
+    std::vector<uint32_t> gw, gw7;
+    std::vector<float> ge, ge7;
     std::string err;
-    if (!run_tiles(K, targets, tiles, gw, ge, err)) {
+    GpuLaunchStats st, st7;
+    if (!run_tiles(K, targets, tiles, gw, ge, err, 0, &st) || !run_tiles(K, targets, tiles, gw7, ge7, err, 7, &st7)) {
         report = err;
         return false;
     }
@@ -412,13 +445,17 @@ bool gpu_self_test(int K, int tiles, std::string& report) {
     for (int t = 0; t < tiles; ++t) {
         const double e = enc.encode(&targets[static_cast<size_t>(t) * 256u], cw.data());
         bool same = true;
-        for (size_t w = 0; w < wpt; ++w) same = same && cw[w] == gw[static_cast<size_t>(t) * wpt + w];
+        for (size_t w = 0; w < wpt; ++w) {
+            same = same && cw[w] == gw[static_cast<size_t>(t) * wpt + w] && cw[w] == gw7[static_cast<size_t>(t) * wpt + w];
+        }
         if (!same) ++mismatched;
-        worst_err = std::max(worst_err, std::fabs(e - static_cast<double>(ge[static_cast<size_t>(t)])));
+        worst_err = std::max({worst_err, std::fabs(e - static_cast<double>(ge[static_cast<size_t>(t)])),
+                              std::fabs(e - static_cast<double>(ge7[static_cast<size_t>(t)]))});
     }
-    char buf[160];
-    std::snprintf(buf, sizeof(buf), "K%d: %d/%d tiles differ from the CPU encoder, max |err diff| %.3g", K, mismatched,
-                  tiles, worst_err);
+    char buf[224];
+    std::snprintf(buf, sizeof(buf),
+                  "K%d: %d/%d tiles differ from the CPU encoder, max |err diff| %.3g; %d+%d launches, longest %.1f ms",
+                  K, mismatched, tiles, worst_err, st.launches, st7.launches, std::max(st.longest_ms, st7.longest_ms));
     report = buf;
     return mismatched == 0 && worst_err <= 1e-6;
 }
