@@ -2056,7 +2056,9 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
                 return false;
             }
             if (mtp_.is_moe) {
-                if (!query_ws(mtp_.moe.routed_down, d_shortcut_, d_latent_in_, r, Di, latent_i) ||
+                // Plans key on the input buffer: Flash's MTP routes on d_cur_ (run_mtp_tail).
+                const float* mtp_routed_in = mtp_.moe_on_ffn_input ? d_cur_ : d_shortcut_;
+                if (!query_ws(mtp_.moe.routed_down, mtp_routed_in, d_latent_in_, r, Di, latent_i) ||
                     !query_ws(mtp_.moe.routed_up, routed_up_src, d_upd_, r, routed_up_in_i, Di) ||
                     !query_ws(mtp_.moe.shared_w1, d_cur_, d_ffn_mid_, r, Di, moe_h_i) ||
                     !query_ws(mtp_.moe.shared_w2, d_ffn_mid_, d_upd_, r, moe_h_i, Di)) {
@@ -3194,7 +3196,8 @@ bool NemoChonkEngine::ensure_decode_plans(int n_tokens, bool all_logits, std::st
             return false;
         }
         if (mtp_.is_moe) {
-            if (!ensure_plan(mtp_.moe.routed_down, d_shortcut_, d_latent_in_, 1, D, latent) ||
+            const float* mtp_routed_in = mtp_.moe_on_ffn_input ? d_cur_ : d_shortcut_;
+            if (!ensure_plan(mtp_.moe.routed_down, mtp_routed_in, d_latent_in_, 1, D, latent) ||
                 !ensure_plan(mtp_.moe.routed_up, routed_up_src, d_upd_, 1, routed_up_in, D, aux_ok ? 1.0f : 0.0f) ||
                 !ensure_plan(mtp_.moe.shared_w1, d_cur_, d_ffn_mid_, 1, D, moe_h, 0.0f, aux_ok) ||
                 !ensure_plan(mtp_.moe.shared_w2, d_ffn_mid_, d_upd_, 1, moe_h, D, aux_ok ? 0.0f : 1.0f, aux_ok)) {
