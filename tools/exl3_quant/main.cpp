@@ -216,8 +216,9 @@ struct Unit {
 
 std::vector<Unit> mtp_units(const StFile& st, int k_experts, int k_linear) {
     std::vector<Unit> u;
+    // mtp_linear is not requantized: after incoherence processing its hidden half is heavy-tailed
+    // (kurtosis ~18), K6 reaches only cos 0.94, and the engine runs it as F16 instead.
     const char* linears[] = {
-        "mtp_linear",
         "mtp_layers.0.attention.wq",
         "mtp_layers.0.attention.wk",
         "mtp_layers.0.attention.wv",

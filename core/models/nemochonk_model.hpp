@@ -101,6 +101,9 @@ struct MtpWeights {
     float* pre_fc_norm_embed = nullptr;  // [D]
     float* pre_fc_norm_hidden = nullptr; // [D]
     strix_weights fc = nullptr;          // [2*D -> D]
+    // NemoChonk-Flash keeps fc unquantized: F16 [D, local 2*D/tp] (this rank's input columns),
+    // set instead of fc. Its EXL3 requant clips the outliers of the hidden half (cos 0.94 at K6).
+    uint16_t* fc_f16 = nullptr;
     float* attn_norm = nullptr;          // [D]
     MqaLayerWeights mqa;
     float* ffn_norm = nullptr;           // [D]
@@ -374,6 +377,8 @@ private:
         }
     };
 
+    // MTP fc over d_mtp_concat_ -> d_mtp_x_ (rows tokens): EXL3, or F16 for Flash.
+    bool run_mtp_fc(int rows, std::string& err);
     bool run_dense_exl3(strix_weights w,
                         const float* d_in,
                         float* d_out,

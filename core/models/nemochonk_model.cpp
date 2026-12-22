@@ -34,6 +34,8 @@ namespace spule::models {
 namespace {
 
 constexpr size_t kDefaultStrixWsBytes = 64u * 1024u * 1024u;
+// The EXL3-requantized Flash MTP layer (M7.5) is recognised by its first expert.
+constexpr const char* kFlashMtpExl3Marker = "mtp.layers.0.ffn.experts.0.w1.trellis";
 constexpr size_t kMaxIdxScoresBytes = 64u * 1024u * 1024u;
 constexpr size_t kMaxRecentTokens = 2048u;
 
@@ -1012,7 +1014,7 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
             err = "mistral_large5: dsa_fp8_indexer != dsa_fp8_kv_cache is not supported";
             return SPULE_ERR_UNSUPPORTED_MODEL;
         }
-        if (expect_mtp && archive.find("mtp.fc.trellis") == nullptr) {
+        if (expect_mtp && archive.find(kFlashMtpExl3Marker) == nullptr) {
             err = "mistral_large5: the MTP drafter needs the EXL3-requantized MTP layer (M7.5: spule_exl3_quant "
                   "merge, then list the merged file in spule-model.json extra_sources with include_prefixes "
                   "[\"mtp_linear.\", \"mtp_layers.\"]); load with enable_mtp=0";
@@ -1040,8 +1042,8 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
     if (cfg_.dialect == loader::ConfigDialect::MistralLarge5) {
         const bool skip_budget = env_flag_true("SPULE_LOAD_SKIP_BUDGET_CHECK");
         const bool with_vision = cfg_.has_vision && cfg.enable_vision != 0u;
-        // MTP is loaded only from an EXL3 mtp.fc (see stage 3 below); count it only then.
-        const bool with_mtp = expect_mtp && archive.find("mtp.fc.trellis") != nullptr;
+        // MTP is loaded only with the EXL3-requantized layer (see stage 3 below); count it only then.
+        const bool with_mtp = expect_mtp && archive.find(kFlashMtpExl3Marker) != nullptr;
         const auto budget = loader::estimate_weight_budget(archive, tp_size_, with_mtp, with_vision);
         // On this UMA part hipMemGetInfo may report only the VRAM carve-out while allocations can come
         // from GTT; until that is confirmed, fail only when both it and MemAvailable are too small.
@@ -1270,6 +1272,47 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         return true;
     };
 
+    // Columns [col0, col0 + ncols) of a [rows, cols] F16/BF16/F32 matrix as F16 [rows, ncols]
+    // (a row-parallel shard of an unquantized linear). Values outside the F16 range are refused.
+    auto upload_f16_cols = [&](const std::string& name, size_t rows, size_t cols, size_t col0, size_t ncols,
+                               uint16_t*& d_out) -> bool {
+        auto it = comp_map.find(name);
+        if (it == comp_map.end()) {
+            err = "missing F16 matrix tensor: " + name;
+            return false;
+        }
+        const loader::TensorView& tv = *it->second;
+        if (rows == 0 || ncols == 0 || col0 + ncols > cols || rows > std::numeric_limits<size_t>::max() / cols ||
+            tv.shape.size() != 2 || static_cast<size_t>(tv.shape[0]) != rows ||
+            static_cast<size_t>(tv.shape[1]) != cols) {
+            err = "matrix shape mismatch for " + name;
+            return false;
+        }
+        std::vector<float> f32;
+        if (!decode_view_to_f32(tv, f32, err) || f32.size() != rows * cols) {
+            if (err.empty()) err = "cannot decode " + name;
+            return false;
+        }
+        std::vector<uint16_t> f16(rows * ncols);
+        for (size_t r = 0; r < rows; ++r) {
+            for (size_t c = 0; c < ncols; ++c) {
+                const float v = f32[r * cols + col0 + c];
+                if (!std::isfinite(v) || std::fabs(v) > 65504.0f) {
+                    err = "value outside the F16 range in " + name;
+                    return false;
+                }
+                f16[r * ncols + c] = f32_to_fp16(v);
+            }
+        }
+        if (!alloc_dev(d_out, f16.size(), true, err)) return false;
+        if (hipMemcpyAsync(d_out, f16.data(), f16.size() * sizeof(uint16_t), hipMemcpyHostToDevice, stream_) !=
+                hipSuccess ||
+            hipStreamSynchronize(stream_) != hipSuccess) {
+            err = "H2D copy failed for " + name;
+            return false;
+        }
+        return true;
+    };
     auto upload_f16_mat_pair_sliced = [&](const std::string& name_a,
                                           size_t full_rows_a,
                                           size_t row_off_a,
@@ -1677,16 +1720,22 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
     // 3. Optional single-stream MTP layer (mtp.layers.0).
     mtp_dense_bytes_ = 0;
     mtp_routed_per_tok_bytes_ = 0;
-    if (expect_mtp && cfg_.dialect == loader::ConfigDialect::MistralLarge5 && dense_map.count("mtp.fc") == 0) {
-        err = "mistral_large5: mtp.fc is not an EXL3 linear the inventory accepts; load with enable_mtp=0";
-        return SPULE_ERR_UNSUPPORTED_MODEL;
-    }
-    if (expect_mtp && dense_map.count("mtp.fc") > 0) {
+    // Flash: fc stays unquantized (F16, row-parallel like the EXL3 fc); the rest of the layer is the
+    // EXL3 requant. NemoChonk: everything EXL3 as shipped.
+    const bool mtp_fc_f16 = expect_mtp && cfg_.dialect == loader::ConfigDialect::MistralLarge5 &&
+                            dense_map.count("mtp.fc") == 0;
+    auto load_mtp_fc = [&]() -> bool {
+        if (!mtp_fc_f16) return prepare_dense("mtp.fc", mtp_.fc, shard_row);
+        const size_t D2 = static_cast<size_t>(cfg_.hidden_size) * 2u;
+        return upload_f16_cols("mtp.fc.weight", cfg_.hidden_size, D2,
+                               static_cast<size_t>(tp_rank_) * local_mtp_fc_in_, local_mtp_fc_in_, mtp_.fc_f16);
+    };
+    if (expect_mtp && (mtp_fc_f16 || dense_map.count("mtp.fc") > 0)) {
         const uint64_t wb_before_mtp = weight_bytes_;
         const std::string mpfx = "mtp.layers.0";
         if (!upload_f32_vec("mtp.pre_fc_norm_embedding.weight", cfg_.hidden_size, mtp_.pre_fc_norm_embed) ||
             !upload_f32_vec("mtp.pre_fc_norm_hidden.weight", cfg_.hidden_size, mtp_.pre_fc_norm_hidden) ||
-            !prepare_dense("mtp.fc", mtp_.fc, shard_row) ||
+            !load_mtp_fc() ||
             !upload_f32_vec(mpfx + ".attention_norm.weight", cfg_.hidden_size, mtp_.attn_norm) ||
             !load_mqa_weights(mpfx, mtp_.mqa) ||
             !upload_f32_vec(mpfx + ".ffn_norm.weight", cfg_.hidden_size, mtp_.ffn_norm) ||
@@ -2082,6 +2131,17 @@ bool NemoChonkEngine::run_idx_q_proj(const MqaLayerWeights& w, int rows, std::st
     }
     if (!kernels::launch_f16_linear(w.idx_wq_b_f16, d_tmp_d_, d_idx_q_, rows, D, out, false, stream_)) {
         err = "indexer q projection (F16) failed";
+        return false;
+    }
+    return true;
+}
+
+bool NemoChonkEngine::run_mtp_fc(int rows, std::string& err) {
+    const int in_dim = static_cast<int>(local_mtp_fc_in_);
+    const int out_dim = static_cast<int>(cfg_.hidden_size);
+    if (mtp_.fc_f16 == nullptr) return run_dense_exl3(mtp_.fc, d_mtp_concat_, d_mtp_x_, rows, in_dim, out_dim, err);
+    if (!kernels::launch_f16_linear(mtp_.fc_f16, d_mtp_concat_, d_mtp_x_, rows, in_dim, out_dim, false, stream_)) {
+        err = "MTP fc (F16) launch failed";
         return false;
     }
     return true;
@@ -3387,8 +3447,7 @@ bool NemoChonkEngine::run_mtp_front(const float* d_h_in, std::string& err) {
             return false;
         }
     }
-    if (!run_dense_exl3(mtp_.fc, d_mtp_concat_, d_mtp_x_, 1, static_cast<int>(local_mtp_fc_in_), D,
-                        err) ||
+    if (!run_mtp_fc(1, err) ||
         !all_reduce_pair_checked(d_mtp_x_, static_cast<size_t>(D), nullptr, 0u, "mtp_fc", err)) {
         return false;
     }
@@ -5372,8 +5431,7 @@ bool NemoChonkEngine::forward_mtp_cache_only(
             return finish(false);
         }
     }
-    if (!run_dense_exl3(mtp_.fc, d_mtp_concat_, d_mtp_x_, n_tokens,
-                        static_cast<int>(local_mtp_fc_in_), D, err) ||
+    if (!run_mtp_fc(n_tokens, err) ||
         !all_reduce_pair_checked(d_mtp_x_, static_cast<size_t>(n_tokens) * D,
                                  nullptr, 0u, "mtp_cache_fc", err)) {
         return finish(false);
