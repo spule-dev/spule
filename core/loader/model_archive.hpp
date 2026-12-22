@@ -37,6 +37,9 @@ struct WeightBudget {
     uint64_t tensor_count = 0;
 };
 
+// True for X.weight / X.weight_scale when X.trellis exists: the requantized EXL3 linear replaces it.
+bool superseded_by_exl3(const SafetensorsArchive& archive, const std::string& name);
+
 WeightBudget estimate_weight_budget(const SafetensorsArchive& archive,
                                     uint32_t tp_size,
                                     bool include_mtp,

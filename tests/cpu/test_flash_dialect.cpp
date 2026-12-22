@@ -18,7 +18,9 @@
 #include <unistd.h>
 
 #include "dist/tp_control.hpp"
+#include "loader/exl3_loader.hpp"
 #include "loader/hf_config.hpp"
+#include "loader/model_archive.hpp"
 #include "loader/model_manifest.hpp"
 #include "loader/safetensors_mmap.hpp"
 #include "loader/tensor_name_map.hpp"
@@ -446,6 +448,59 @@ int test_archive() {
     return 0;
 }
 
+// The M7.5 requant writes the Flash MTP linears as EXL3 under their physical names into a separate
+// file that the manifest adds as an extra source. The BF16 / MXFP4 originals stay in the checkpoint:
+// the archive must map both, the inventory must see the EXL3 linear, and the weight budget must
+// count only the EXL3 version.
+int test_mtp_exl3_source() {
+    Dir d("spule_m7_flash_mtp");
+    TensorNameMap names;
+    std::string err;
+    SPULE_CHECK(TensorNameMap::mistral_large5(kPattern, names, err));
+    const SynthTensor fc_bf16 = bf16("mtp_linear.weight", {128, 256}, 0x11);  // [out, in]
+    const SynthTensor norm = bf16("mtp_norm.weight", {128}, 0x22);
+    SPULE_CHECK(write_safetensors(d.path / "model.safetensors", {fc_bf16, norm}));
+    // y = x W with I = 256, N = 128, K = 4: trellis [I/16, N/16, 16 K] I16.
+    const uint32_t marker = 0x83DCD12Du;  // STRIX_EXL3_MARKER_MUL1
+    std::vector<uint8_t> mb(4);
+    std::memcpy(mb.data(), &marker, 4);
+    const std::vector<SynthTensor> exl3 = {
+        {"mtp_linear.trellis", "I16", {16, 8, 64}, std::vector<uint8_t>(16u * 8u * 64u * 2u, 0x5A)},
+        {"mtp_linear.suh", "F16", {256}, std::vector<uint8_t>(256u * 2u, 0x3C)},
+        {"mtp_linear.svh", "F16", {128}, std::vector<uint8_t>(128u * 2u, 0x3C)},
+        {"mtp_linear.mul1", "I32", {}, mb},
+    };
+    SPULE_CHECK(write_safetensors(d.path / "model-mtp-exl3.safetensors", exl3));
+
+    ArchiveOpenOptions opts;
+    opts.names = &names;
+    opts.extra_sources.push_back({(d.path / "model-mtp-exl3.safetensors").string(), {"mtp_linear.", "mtp_layers."}});
+    SafetensorsArchive ar;
+    SPULE_CHECK(ar.open(d.path.string(), opts, err));
+    SPULE_CHECK(ar.find("mtp.fc.weight") != nullptr);
+    SPULE_CHECK(ar.find("mtp.fc.trellis") != nullptr);
+    SPULE_CHECK(ar.find("mtp.fc.mul1") != nullptr);
+    SPULE_CHECK(spule::loader::superseded_by_exl3(ar, "mtp.fc.weight"));
+    SPULE_CHECK(!spule::loader::superseded_by_exl3(ar, "mtp.norm.weight"));
+
+    spule::loader::Exl3ModelInventory inv;
+    SPULE_CHECK(spule::loader::build_exl3_inventory(ar, inv, err));
+    bool found = false;
+    for (const auto& l : inv.dense_linears) {
+        if (l.prefix != "mtp.fc") continue;
+        found = l.input_dim == 256u && l.output_dim == 128u && l.bits == 4u && l.codebook == STRIX_CODEBOOK_MUL1;
+    }
+    SPULE_CHECK(found);
+
+    uint64_t exl3_bytes = 0;
+    for (const auto& t : exl3) exl3_bytes += t.bytes.size();
+    const auto b = spule::loader::estimate_weight_budget(ar, 1u, true, false);
+    SPULE_CHECK(b.mtp_bytes == exl3_bytes + norm.bytes.size());
+    const auto b_off = spule::loader::estimate_weight_budget(ar, 1u, false, false);
+    SPULE_CHECK(b_off.per_rank_bytes == 0u);
+    return 0;
+}
+
 // The TP=2 handshake fingerprint must change when only one node sets a knob that changes the
 // collective sequence (SPULE_DUMP_DIR) or the replicated numerics (SPULE_FUSED_BOTH_LDS64), so
 // the ranks refuse to pair instead of hanging or diverging. The dump path itself is node-local.
@@ -480,6 +535,7 @@ int main() {
     if (int rc = test_manifest(); rc != 0) return rc;
     if (int rc = test_name_map(); rc != 0) return rc;
     if (int rc = test_archive(); rc != 0) return rc;
+    if (int rc = test_mtp_exl3_source(); rc != 0) return rc;
     if (int rc = test_tp_fingerprint_env(); rc != 0) return rc;
     std::printf("flash_dialect: all checks passed\n");
     return 0;

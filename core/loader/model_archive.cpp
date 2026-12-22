@@ -4,6 +4,7 @@
 #include "loader/model_archive.hpp"
 
 #include <filesystem>
+#include <string_view>
 #include <unordered_set>
 
 #include "loader/model_manifest.hpp"
@@ -45,6 +46,24 @@ constexpr uint64_t kReplicateBelowBytes = 1ull << 20;
 
 }  // namespace
 
+namespace {
+
+bool strip_suffix(const std::string& name, std::string_view suffix, std::string& base) {
+    if (name.size() <= suffix.size() || name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) {
+        return false;
+    }
+    base = name.substr(0, name.size() - suffix.size());
+    return true;
+}
+
+}  // namespace
+
+bool superseded_by_exl3(const SafetensorsArchive& archive, const std::string& name) {
+    std::string base;
+    if (!strip_suffix(name, ".weight_scale", base) && !strip_suffix(name, ".weight", base)) return false;
+    return archive.find(base + ".trellis") != nullptr;
+}
+
 WeightBudget estimate_weight_budget(const SafetensorsArchive& archive,
                                     uint32_t tp_size,
                                     bool include_mtp,
@@ -55,6 +74,9 @@ WeightBudget estimate_weight_budget(const SafetensorsArchive& archive,
         const bool vision = starts_with(t.name, "model.vision_tower.") ||
                             starts_with(t.name, "model.multi_modal_projector.");
         const bool mtp = starts_with(t.name, "mtp.");
+        // A requantized MTP linear (M7.5) supersedes its BF16 / MXFP4 source, which stays in the
+        // checkpoint but is never loaded.
+        if (mtp && superseded_by_exl3(archive, t.name)) continue;
         const bool embed = starts_with(t.name, "model.language_model.embed_tokens.");
         const bool experts = !mtp && t.name.find(".ffn.experts.") != std::string::npos;
         if (vision) b.vision_bytes += t.nbytes;
@@ -93,6 +115,11 @@ bool check_flash_roles(const SafetensorsArchive& archive,
         for (const char* part : {".weight", ".weight_scale"}) {
             if (archive.find(base + part) == nullptr) problems.push_back("missing " + base + part);
         }
+    };
+    // An MTP linear ships as BF16; after the M7.5 requant its EXL3 parts sit next to it.
+    auto need_mtp_linear = [&](const std::string& base) {
+        need(base + ".weight");
+        if (archive.find(base + ".trellis") != nullptr) need_exl3(base);
     };
     auto need_connection = [&](const std::string& pfx) {
         need(pfx + ".reader.read_logit");
@@ -164,7 +191,7 @@ bool check_flash_roles(const SafetensorsArchive& archive,
     need_exl3("lm_head");
 
     if (cfg.mtp_num_hidden_layers > 0) {
-        need("mtp.fc.weight");
+        need_mtp_linear("mtp.fc");
         need("mtp.pre_fc_norm_embedding.weight");
         need("mtp.pre_fc_norm_hidden.weight");
         need("mtp.norm.weight");
@@ -172,20 +199,23 @@ bool check_flash_roles(const SafetensorsArchive& archive,
             const std::string pfx = "mtp.layers." + std::to_string(l) + ".";
             const std::string m = pfx + "mixer.";
             need(pfx + "attention_norm.weight");
-            for (const char* p : {"q_proj", "k_proj", "v_proj", "o_proj"}) need(m + p + ".weight");
+            for (const char* p : {"q_proj", "k_proj", "v_proj", "o_proj"}) need_mtp_linear(m + p);
             need_indexer(m, false);
+            if (archive.find(m + "indexer_wq_b.trellis") != nullptr) need_exl3(m + "indexer_wq_b");
             need(pfx + "ffn_norm.weight");
             const std::string f = pfx + "ffn.";
             need(f + "gate.weight");
             need(f + "router_biases");
             need(f + "routed_expert_norm.weight");
-            need(f + "routed_expert_up_proj.weight");
-            need(f + "routed_expert_down_proj.weight");
-            need(f + "shared_w1.weight");
-            need(f + "shared_w2.weight");
+            for (const char* p : {"routed_expert_up_proj", "routed_expert_down_proj", "shared_w1", "shared_w2"}) {
+                need_mtp_linear(f + p);
+            }
             for (uint32_t e = 0; e < cfg.num_routed_experts; ++e) {
-                need_mxfp4(f + "experts." + std::to_string(e) + ".w1");
-                need_mxfp4(f + "experts." + std::to_string(e) + ".w2");
+                for (const char* w : {".w1", ".w2"}) {
+                    const std::string base = f + "experts." + std::to_string(e) + w;
+                    need_mxfp4(base);
+                    if (archive.find(base + ".trellis") != nullptr) need_exl3(base);
+                }
             }
         }
     }
