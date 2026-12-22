@@ -105,8 +105,21 @@ pub fn load_serving_files_with_model_dir(
 
 /// Reads Pixtral vision geometry and special token IDs from `config.json` (and
 /// optional `preprocessor_config.json`), returning `None` for text-only models.
+/// A Mistral-native checkpoint has no `vision_config` there; its `params.json`
+/// `vision_encoder` block carries the same keys and is used instead.
 pub fn read_vision_config(dir: &Path) -> Option<VisionConfig> {
-    let cfg = read_json(&dir.join("config.json"))?;
+    let hf = read_json(&dir.join("config.json"))
+        .filter(|c| c.get("vision_config").is_some_and(Json::is_object));
+    let cfg = match hf {
+        Some(c) => c,
+        None => {
+            let params = read_json(&dir.join("params.json"))?;
+            let enc = params.get("vision_encoder")?.as_object()?.clone();
+            let mut wrapped = serde_json::Map::new();
+            wrapped.insert("vision_config".into(), Json::Object(enc));
+            Json::Object(wrapped)
+        }
+    };
     let vis = cfg.get("vision_config")?.as_object()?;
     let opt_u32 = |v: Option<&Json>| v.and_then(Json::as_u64).and_then(|x| u32::try_from(x).ok());
     let patch_size = opt_u32(vis.get("patch_size"))?;
@@ -288,6 +301,30 @@ mod tests {
         assert_eq!(vc.image_token_id, 10);
         assert_eq!(vc.image_break_token_id, 12);
         assert_eq!(vc.image_end_token_id, 13);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vision_config_falls_back_to_mistral_params() {
+        let dir = std::env::temp_dir().join(format!("spule-visparams-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // A Mistral-native checkpoint: config.json without vision_config, params.json with
+        // a vision_encoder block.
+        fs::write(dir.join("config.json"), r#"{"model_type": "mistral_large5"}"#).unwrap();
+        fs::write(
+            dir.join("params.json"),
+            r#"{"dim": 5632, "vision_encoder": {"patch_size": 14, "spatial_merge_size": 2,
+                "image_size": 1540, "max_image_size": 1540, "image_token_id": 10,
+                "image_break_token_id": 12, "image_end_token_id": 13}}"#,
+        )
+        .unwrap();
+        let vc = read_vision_config(&dir).expect("vision config from params.json");
+        assert_eq!((vc.patch_size, vc.spatial_merge_size, vc.longest_edge), (14, 2, 1540));
+        assert_eq!((vc.image_token_id, vc.image_break_token_id, vc.image_end_token_id), (10, 12, 13));
+
+        // A text-only params.json stays text-only.
+        fs::write(dir.join("params.json"), r#"{"dim": 5632}"#).unwrap();
+        assert!(read_vision_config(&dir).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }
