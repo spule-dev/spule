@@ -755,7 +755,8 @@ bool build_exl3_q1s_head(strix_weights lm_head,
         w.trellis && w.suh && w.svh && !w.bias &&
         w.codebook == static_cast<int>(STRIX_CODEBOOK_MUL1) &&
         w.bits >= 2 && w.bits <= 8 &&
-        w.input >= 128 && w.input <= 4096 && (w.input % 128) == 0 &&
+        // Up to 6 shortlist passes (192 words): 48 KiB LUT, covers NemoChonk-Flash's D=5632.
+        w.input >= 128 && w.input <= 6144 && (w.input % 128) == 0 &&
         w.output >= 128 && (w.output % 128) == 0 &&
         total_groups <= Exl3Q1sHead::kMaxGroups;
     if (!eligible) {
@@ -858,6 +859,8 @@ bool launch_exl3_q1s_draft_head(const Exl3Q1sHead& head,
         LAUNCH_Q1S_SHORTLIST(2);
         LAUNCH_Q1S_SHORTLIST(3);
         LAUNCH_Q1S_SHORTLIST(4);
+        LAUNCH_Q1S_SHORTLIST(5);
+        LAUNCH_Q1S_SHORTLIST(6);
         default:
             return false;
     }

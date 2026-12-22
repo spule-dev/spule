@@ -874,6 +874,7 @@ bool run_q1s_edge_cases(strix_context ctx) {
     ok &= check_ineligible("bias!=nullptr", 512, 256, 4, true);
     ok &= check_ineligible("K=1", 512, 256, 1, false);
     ok &= check_ineligible("I=8192", 8192, 256, 4, false);
+    ok &= check_ineligible("I=6272", 6272, 256, 4, false);
 
     // Degenerate inputs (all-zero and all-NaN d_h) must stay finite and in-bounds.
     if (ok) {
@@ -1710,6 +1711,10 @@ int main() {
     all_ok &= run_q1s_head_case(ctx, 4096, 16384, 8);
     all_ok &= run_q1s_head_case(ctx, 512, 128, 4);
     all_ok &= run_q1s_head_case(ctx, 512, 14720, 4);
+    // M7 tuning: Passes=5/6 (NemoChonk-Flash D=5632 with its K6 head; 6144 = exact 6 passes)
+    all_ok &= run_q1s_head_case(ctx, 4608, 16384, 5);
+    all_ok &= run_q1s_head_case(ctx, 5632, 16384, 6);
+    all_ok &= run_q1s_head_case(ctx, 6144, 16384, 6);
     all_ok &= run_q1s_edge_cases(ctx);
     // M3.6 review fix-pass: multi-row fused_both / gemv_fused boundary shapes
     all_ok &= run_case(ctx, 5120, 4608, 4, 4, false, true, 0.75f, 0.25f);

@@ -1825,8 +1825,9 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         bool q1s_oom = false;
         if (kernels::build_exl3_q1s_head(lm_head_, stream_, q1s_head_, q1s_err, &q1s_oom)) {
             pool_bytes_ += q1s_head_.q1s_bytes + q1s_head_.scratch_bytes;
-            if (!step_cost_overridden) {
-                // One Q1s-head draft call: 1.53 ms of a 25.2 ms step (TP=1), 1.39 of 19.1 (TP=2).
+            // NemoChonk only: one Q1s-head draft call is 1.53 ms of a 25.2 ms step (TP=1), 1.39 of
+            // 19.1 (TP=2). Flash keeps its default until its own cost table is measured.
+            if (!step_cost_overridden && cfg_.dialect != loader::ConfigDialect::MistralLarge5) {
                 mtp_cost_.step_cost = cost_legacy ? 0.065f : ((tp_size_ > 1u) ? 0.073f : 0.061f);
             }
         } else if (!q1s_err.empty()) {
