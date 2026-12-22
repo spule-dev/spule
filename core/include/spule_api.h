@@ -19,7 +19,7 @@ extern "C" {
 #endif
 
 #define SPULE_API_VERSION_MAJOR 0u
-#define SPULE_API_VERSION_MINOR 3u
+#define SPULE_API_VERSION_MINOR 4u
 #define SPULE_API_VERSION_PATCH 0u
 #define SPULE_API_VERSION \
     (((SPULE_API_VERSION_MAJOR) << 16) | ((SPULE_API_VERSION_MINOR) << 8) | (SPULE_API_VERSION_PATCH))
@@ -238,6 +238,16 @@ SpuleStatus spule_snapshot_prune(
     SpuleEngine* engine,
     const uint8_t* keep_keys,
     size_t n_keep);
+
+/*
+ * Makes room in the session's KV caches (on every rank) for n_tokens more prompt tokens
+ * after its position and pending token, in one step: a prompt prefilled in several calls
+ * then does not grow them call by call (each growth at least doubles them and copies every
+ * row). Optional: prefill and decode grow the caches as they need. Rows past the context
+ * limit are not reserved (the prefill reports SPULE_ERR_CONTEXT_FULL). SPULE_ERR_OUT_OF_MEMORY
+ * leaves the session as it was. The stub engine has nothing to reserve (SPULE_OK).
+ */
+SpuleStatus spule_session_reserve(SpuleSession* session, size_t n_tokens);
 
 /*
  * Token-level execution.

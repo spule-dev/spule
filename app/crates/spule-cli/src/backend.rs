@@ -122,6 +122,10 @@ impl Backend for FfiBackend {
         session.reset().map_err(|e| map_status(e, "session_reset"))
     }
 
+    fn reserve(&mut self, session: &mut Session, n_tokens: usize) -> Result<(), BackendError> {
+        session.reserve(n_tokens).map_err(|e| map_status(e, "session_reserve"))
+    }
+
     fn prefill(&mut self, session: &mut Session, tokens: &[u32], cancel: &AtomicU8) -> Result<(), BackendError> {
         session
             .prefill(tokens, Some(cancel))

@@ -62,12 +62,12 @@ constexpr char kStubModelUri[] = "stub://m0";
 // TP: grows the session's KV caches on every rank before a compute op, so that no rank
 // runs out of memory inside one (its peer would wait in a collective that never comes).
 // kv_reserved rises only once both ranks hold the rows; a failure changes no session state.
-SpuleStatus reserve_tp_kv(SpuleSession& session, uint32_t needed) {
-    if (!session.engine->leader || needed <= session.kv_reserved) {
+// Grows them to exactly `rows` (when more than they hold).
+SpuleStatus reserve_tp_kv_rows(SpuleSession& session, uint32_t rows) {
+    if (!session.engine->leader || rows <= session.kv_reserved) {
         return SPULE_OK;
     }
     auto& eng = *session.engine->nemochonk;
-    const uint32_t rows = eng.kv_grow_target(session.kv_reserved, needed);
     std::string err;
     SpuleStatus st = eng.reserve_kv(*session.nemochonk, rows, err);
     if (st == SPULE_OK) {
@@ -90,6 +90,14 @@ SpuleStatus reserve_tp_kv(SpuleSession& session, uint32_t needed) {
     }
     session.kv_reserved = rows;
     return SPULE_OK;
+}
+
+// Grows them geometrically (see kv_grow_target) to hold `needed` rows.
+SpuleStatus reserve_tp_kv(SpuleSession& session, uint32_t needed) {
+    if (!session.engine->leader || needed <= session.kv_reserved) {
+        return SPULE_OK;
+    }
+    return reserve_tp_kv_rows(session, session.engine->nemochonk->kv_grow_target(session.kv_reserved, needed));
 }
 
 // A compute step threw (a host allocation failed, say) and may have stopped halfway: the
@@ -924,6 +932,44 @@ SpuleStatus spule_snapshot_prune(
         return lst != SPULE_OK ? lst : wst;
     } catch (const std::bad_alloc&) {
         return broke ? SPULE_ERR_INTERNAL : SPULE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return SPULE_ERR_INTERNAL;
+    }
+}
+
+SpuleStatus spule_session_reserve(SpuleSession* session, size_t n_tokens) {
+    try {
+        if (session == nullptr) {
+            return SPULE_ERR_INVALID_ARG;
+        }
+        if (!session->engine || session->engine->is_stub ||
+            !session->engine->nemochonk || !session->nemochonk) {
+            return SPULE_OK;  // nothing to reserve
+        }
+        std::lock_guard<std::mutex> lock(session->engine->mu);
+        if (session->engine->nemochonk->is_poisoned() || session->nemochonk->poisoned) {
+            return SPULE_ERR_HIP;
+        }
+        if (session->engine->leader && session->engine->leader->is_broken()) {
+            return SPULE_ERR_RDMA;
+        }
+        auto& eng = *session->engine->nemochonk;
+        const uint32_t needed = eng.kv_rows_for_prefill(*session->nemochonk, n_tokens);
+        if (needed == 0u) {
+            return SPULE_OK;  // past the context limit: the prefill reports it
+        }
+        const uint32_t rows = eng.kv_round_rows(needed);
+        if (session->engine->leader) {
+            return reserve_tp_kv_rows(*session, rows);
+        }
+        std::string err;
+        const SpuleStatus st = eng.reserve_kv(*session->nemochonk, rows, err);
+        if (st != SPULE_OK) {
+            std::fprintf(stderr, "spule_session_reserve failed (%s): %s\n", spule_status_str(st), err.c_str());
+        }
+        return st;
+    } catch (const std::bad_alloc&) {
+        return SPULE_ERR_OUT_OF_MEMORY;
     } catch (...) {
         return SPULE_ERR_INTERNAL;
     }

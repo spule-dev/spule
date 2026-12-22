@@ -664,6 +664,11 @@ uint32_t NemoChonkEngine::kv_grow_target(uint32_t have, uint32_t needed) const n
     return static_cast<uint32_t>(std::min<uint64_t>((want + g - 1u) / g * g, max_context_));
 }
 
+uint32_t NemoChonkEngine::kv_round_rows(uint32_t needed) const noexcept {
+    const uint64_t g = kv_granule_;
+    return static_cast<uint32_t>(std::min<uint64_t>((needed + g - 1u) / g * g, max_context_));
+}
+
 uint32_t NemoChonkEngine::kv_rows_for_prefill(const NemoChonkSession& s, size_t n_tokens) const noexcept {
     const uint64_t used = static_cast<uint64_t>(s.pos) + (s.has_pending_token ? 1u : 0u);
     if (used > max_context_ || n_tokens > max_context_ - used) return 0u;  // rejected as context-full

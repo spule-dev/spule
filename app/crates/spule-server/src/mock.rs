@@ -55,6 +55,8 @@ pub struct MockStats {
     /// Calls on a session whose prefill was interrupted and that was not reset
     /// since. The real engine would compute garbage.
     pub stale_uses: usize,
+    /// Token counts of every `reserve` call, in order.
+    pub reserves: Vec<usize>,
 }
 
 impl MockStats {
@@ -80,6 +82,8 @@ pub struct MockFaults {
     /// Creating or forking a session fails with `OutOfMemory` while this many
     /// sessions are alive (a full GPU).
     pub max_live_sessions: Option<isize>,
+    /// The next this many `reserve` calls fail with `OutOfMemory`.
+    pub reserve_oom: usize,
 }
 
 /// The mock's snapshot directory. Share one between backends to model a restart.
@@ -296,6 +300,17 @@ impl Backend for MockBackend {
         s.rng_seed = src.rng_seed;
         s.interrupted = src.interrupted;
         Ok(s)
+    }
+
+    fn reserve(&mut self, _s: &mut MockSession, n_tokens: usize) -> Result<(), BackendError> {
+        let mut faults = self.faults.lock().unwrap();
+        if faults.reserve_oom > 0 {
+            faults.reserve_oom -= 1;
+            return Err(BackendError::OutOfMemory("mock reserve".into()));
+        }
+        drop(faults);
+        self.stats.lock().unwrap().reserves.push(n_tokens);
+        Ok(())
     }
 
     fn reset_session(&mut self, s: &mut MockSession) -> Result<(), BackendError> {

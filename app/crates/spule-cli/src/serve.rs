@@ -183,16 +183,17 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = 128)]
     pub prefix_min_tokens: usize,
     /// Requests that may wait while --max-active ones run
-    #[arg(long, default_value_t = 16)]
+    #[arg(long, default_value_t = 16, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(0..=1024))]
     pub queue: usize,
     /// Requests computed at the same time, time-sliced step by step (1: one after the
     /// other). Interactive requests get three times the GPU share of background ones
     /// (header x-spule-priority: background, or "service_tier": "flex")
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = 4, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=64))]
     pub max_active: usize,
-    /// Prompt tokens prefilled per step while other requests run (they wait for at most
-    /// one such slice); alone, a request prefills twice as many per step
-    #[arg(long, default_value_t = 4096)]
+    /// Prompt tokens prefilled per step (other requests wait for at most one slice); the
+    /// same alone or not, so results do not depend on the load. A slice above the core's
+    /// chunk (SPULE_PREFILL_CHUNK, 8192) runs as several chunks in one step
+    #[arg(long, default_value_t = 4096, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(256..))]
     pub prefill_slice: usize,
     /// Seconds a request may wait in the queue before it is refused (0: no limit)
     #[arg(long, default_value_t = 300)]
@@ -362,8 +363,8 @@ pub fn run(args: ServeArgs) -> Result<(), String> {
             snapshot_fine_block: args.prefix_fine_block,
             snapshot_min_tokens: args.prefix_min_tokens,
             queue_capacity: args.queue.max(1),
-            max_active: args.max_active.max(1),
-            prefill_slice: args.prefill_slice.max(1),
+            max_active: args.max_active,
+            prefill_slice: args.prefill_slice,
             max_queue_wait: (args.max_queue_wait > 0).then(|| Duration::from_secs(args.max_queue_wait)),
             log_requests: !args.quiet,
             disk_cache_bytes,

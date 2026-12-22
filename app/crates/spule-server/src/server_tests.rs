@@ -527,6 +527,8 @@ async fn api_key_is_required_when_set() {
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     let r = s.chat_with(body, &[("authorization", "Bearer sekret")]).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    // The queue shows request ids and timings: it needs the key like the API.
+    assert_eq!(s.get("/v1/queue").await.status, StatusCode::UNAUTHORIZED);
     // Health checks stay open for supervisors.
     assert_eq!(s.get("/health").await.status, StatusCode::OK);
 }
@@ -833,9 +835,50 @@ async fn queue_endpoint_health_and_priorities() {
     let chat = chat.await.unwrap();
     assert_eq!(chat.status, StatusCode::OK);
     assert_eq!(chat.headers["x-spule-queue-position"], "1");
-    assert!(chat.body.lines().any(|l| l.starts_with(": queued position=1 eta_s=")), "{}", chat.body);
+    let lines: Vec<&str> = chat.body.lines().collect();
+    let queued = lines.iter().position(|l| l.starts_with(": queued position=1 eta_s="));
+    let role = lines.iter().position(|l| l.starts_with("data:") && l.contains("\"role\""));
+    // The role chunk opens the stream; the queue comments follow it, before any text.
+    assert!(matches!((role, queued), (Some(r), Some(q)) if r < q), "{}", chat.body);
     assert_eq!(chat.sse().last().map(String::as_str), Some("[DONE]"));
     for r in [first, by_header, by_tier] {
         assert_eq!(r.await.unwrap().status, StatusCode::OK);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_that_wait_too_long_get_queue_timeout() {
+    let opts = Options {
+        engine: EngineConfig {
+            max_active: 1,
+            max_queue_wait: Some(Duration::from_millis(40)),
+            ..Options::default().engine
+        },
+        ..Options::default()
+    };
+    let s = Arc::new(server_with(opts, |b| b.step_delay = Duration::from_millis(3), |_| "y".repeat(200)));
+    let first = {
+        let s = Arc::clone(&s);
+        tokio::spawn(async move { s.chat(json!({ "messages": user("erste") })).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while s.engine.status().active == 0 {
+        assert!(Instant::now() < deadline, "the first request did not start");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let (plain, streamed) = tokio::join!(
+        s.chat(json!({ "messages": user("zweite") })),
+        s.chat(json!({ "messages": user("dritte"), "stream": true })),
+    );
+    // Not yet answered: a 503 a client can retry on.
+    assert_eq!(plain.status, StatusCode::SERVICE_UNAVAILABLE, "{}", plain.body);
+    assert_eq!(plain.json()["error"]["code"], "queue_timeout");
+    assert!(plain.headers.contains_key("retry-after"));
+    // The stream's 200 is out: the error comes as an SSE event before [DONE].
+    assert_eq!(streamed.status, StatusCode::OK);
+    let events = streamed.sse();
+    let error: Value = serde_json::from_str(&events[events.len() - 2]).unwrap();
+    assert_eq!(error["error"]["code"], "queue_timeout", "{}", streamed.body);
+    assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+    assert_eq!(first.await.unwrap().status, StatusCode::OK);
 }

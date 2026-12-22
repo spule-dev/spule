@@ -271,6 +271,8 @@ public:
     [[nodiscard]] size_t first_token_out_of_vocab(const uint32_t* tokens, size_t n_tokens) const noexcept;
     // Rows to grow to from `have` to hold `needed`: at least double, granule-rounded, capped.
     [[nodiscard]] uint32_t kv_grow_target(uint32_t have, uint32_t needed) const noexcept;
+    // `needed` rows, granule-rounded and capped (a reservation for a known length).
+    [[nodiscard]] uint32_t kv_round_rows(uint32_t needed) const noexcept;
     // Rows create_session (pos 0) and fork_session (the source's position) allocate.
     [[nodiscard]] uint32_t kv_initial_rows(uint32_t pos) const noexcept;
     // Grows the session's KV caches to at least `rows` (capped at max_context).

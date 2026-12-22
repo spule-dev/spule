@@ -307,7 +307,7 @@ spule/
 | `--disk-cache-dir` / `--disk-cache-max-gb` | off / `32` | Persistent NVMe L2 prefix cache directory and GiB budget |
 | `--max-active` | `4` | Requests computed at the same time, time-sliced step by step (`1` serves them one after the other) |
 | `--queue` / `--max-queue-wait` | `16` / `300` | Requests that may wait beyond `--max-active`, and seconds one may wait before a `503 queue_timeout` (`0`: no limit) |
-| `--prefill-slice` | `4096` | Prompt tokens prefilled per step while other requests run (they stall for at most one slice) |
+| `--prefill-slice` | `4096` | Prompt tokens prefilled per step, alone or not (other requests stall for at most one slice) |
 | `--reasoning-effort` | template default | Default `reasoning_effort` when omitted by requests |
 | `--world-size` / `--rdma-peer` / `--rdma-rails` | `1` / none / `0` | Enable `TP=2` over RDMA (`--world-size 2 --rdma-peer host:29500`) |
 | `--api-key` / `--allow-origin` | none | Optional Bearer auth (`SPULE_API_KEY`) and CORS origins |
@@ -319,7 +319,7 @@ spule/
 - `GET /health` — returns `200 {"status":"ok", ...}` when ready (including `active`, `queued`, `max_active`), `503 {"status":"loading"}` while loading.
 - `GET /v1/queue` — the running requests (phase, progress) and the waiting ones (position, rough `eta_s`).
 
-Several requests share the GPU by time-slicing: each step decodes one request or prefills one slice of a prompt, so a chat never waits for an agent's long generation to end (throughput is shared, not added; there is no batched decode). Requests sent with the header `x-spule-priority: background` (or `"service_tier": "flex"`) get a third of the GPU share of interactive ones and queue behind them. A request that has to wait hears its position: the header `x-spule-queue-position` and SSE comments `: queued position=N eta_s=S` on streams. A full queue answers `503 queue_full` with an estimated `Retry-After`.
+Several requests share the GPU by time-slicing: each step decodes one request or prefills one slice of a prompt, so a chat never waits for an agent's long generation to end (throughput is shared, not added; there is no batched decode). Requests sent with the header `x-spule-priority: background` (aliases `low`, `batch`; `interactive`, `normal` and `high` mean the default) or with `"service_tier": "flex"` get a third of the GPU share of interactive ones and queue behind them; any other `service_tier` counts as interactive. A streamed request that has to wait hears its position: the header `x-spule-queue-position` and SSE comments `: queued position=N eta_s=S` (a non-streamed one just waits). A full queue answers `503 queue_full` with an estimated `Retry-After`. A request that waits longer than `--max-queue-wait` fails with `queue_timeout`: a non-streamed one as `503` with `Retry-After`, a streamed one, whose `200` is already sent, as an SSE error event.
 
 Sampling defaults (`temperature`, `top_p`, `min_p`, etc.) are loaded automatically from the checkpoint's `generation_config.json` when omitted by the client.
 

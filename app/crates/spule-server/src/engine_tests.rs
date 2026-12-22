@@ -103,7 +103,11 @@ impl Rig {
 /// Waits until no job runs or waits and no state waits to be written to disk.
 fn wait_idle(engine: &EngineHandle) {
     let deadline = Instant::now() + Duration::from_secs(5);
-    while engine.status().busy || engine.status().queued > 0 || engine.status().disk_pending > 0 {
+    // One snapshot: `status` reads the queue before the busy flag (see `pop_waiting`).
+    while {
+        let st = engine.status();
+        st.busy || st.queued > 0 || st.disk_pending > 0
+    } {
         assert!(Instant::now() < deadline, "engine stayed busy");
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -931,10 +935,14 @@ fn shutdown_cancels_refuses_and_joins() {
     let t = Instant::now();
     assert!(r.engine.shutdown(Duration::from_secs(5)));
     assert!(t.elapsed() < Duration::from_secs(2));
-    // The running job just ends; the queued one is refused.
+    // The running job ends with a refusal after its output; the queued one is refused.
+    let mut last = None;
     while let Some(ev) = running.events.blocking_recv() {
-        assert!(matches!(ev, EngineEvent::Output(_)), "{ev:?}");
+        if let Some(prev) = last.replace(ev) {
+            assert!(matches!(prev, EngineEvent::Output(_)), "{prev:?}");
+        }
     }
+    assert!(matches!(last, Some(EngineEvent::Failed { kind: FailureKind::Stopping, .. })), "{last:?}");
     let ev = collect(queued);
     assert!(matches!(ev.last(), Some(EngineEvent::Failed { kind: FailureKind::Stopping, .. })), "{ev:?}");
     // Every session is gone with the engine.
@@ -1581,7 +1589,8 @@ fn long_prompts_prefill_in_slices_while_others_decode() {
     let prefills = r.stats.lock().unwrap().prefills[before..].to_vec();
     assert_eq!(prefills.iter().sum::<usize>(), len, "{prefills:?}");
     assert!(prefills.len() >= len / 32, "{prefills:?}");
-    assert!(prefills.iter().all(|&n| n <= 32), "{prefills:?}");
+    // The slice holds alone too: the same slices whatever else runs.
+    assert!(prefills.iter().all(|&n| n <= 16), "{prefills:?}");
     assert!(outputs > 0);
     drop(long);
     wait_idle(&r.engine);
@@ -1758,9 +1767,17 @@ fn shutdown_ends_every_running_request() {
     assert_eq!(r.engine.status().active, 3);
     assert!(r.engine.shutdown(Duration::from_secs(5)));
     for job in &mut jobs {
+        let mut last = None;
         while let Some(ev) = job.events.blocking_recv() {
-            assert!(matches!(ev, EngineEvent::Output(_)), "{ev:?}");
+            if let Some(prev) = last.replace(ev) {
+                assert!(matches!(prev, EngineEvent::Output(_)), "{prev:?}");
+            }
         }
+        // The output so far, then the reason it stopped.
+        assert!(
+            matches!(last, Some(EngineEvent::Failed { kind: FailureKind::Stopping, .. })),
+            "{last:?}"
+        );
     }
     assert_eq!(r.stats.lock().unwrap().live_sessions, 0);
 }
@@ -1781,4 +1798,75 @@ fn dropping_every_handle_ends_the_engine_thread() {
         assert!(Instant::now() < deadline, "the engine thread kept its sessions");
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[test]
+fn a_panic_refuses_the_request_that_waits_for_memory() {
+    let config = EngineConfig { prefix_cache_slots: 0, ..cfg() };
+    let r = rig(config, |b| b.step_delay = Duration::from_millis(1), |_| "x".repeat(3000));
+    r.faults.lock().unwrap().max_live_sessions = Some(1);
+    let a = collect_timed(r.engine.submit(r.request("<s>[INST]Eins[/INST]")).unwrap());
+    while r.engine.status().active == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let b = collect_timed(r.engine.submit(r.request("<s>[INST]Zwei[/INST]")).unwrap());
+    // Blocked for memory, the request really waits: it has a place in the queue.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while r.engine.queue().waiting.first().map(|w| w.position) != Some(1) {
+        assert!(Instant::now() < deadline, "the second request was not blocked");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    r.faults.lock().unwrap().panic_decode = true;
+    let (a, b) = (untimed(&a.join().unwrap()), untimed(&b.join().unwrap()));
+    for ev in [&a, &b] {
+        assert!(matches!(ev.last(), Some(EngineEvent::Failed { kind: FailureKind::Fatal, .. })), "{ev:?}");
+    }
+    let st = r.engine.status();
+    assert_eq!((st.queued, st.active, st.busy), (0, 0, false));
+    r.faults.lock().unwrap().max_live_sessions = None;
+}
+
+#[test]
+fn a_request_blocked_for_memory_still_times_out() {
+    let config = EngineConfig {
+        prefix_cache_slots: 0,
+        max_queue_wait: Some(Duration::from_millis(30)),
+        ..cfg()
+    };
+    let r = rig(config, |b| b.step_delay = Duration::from_millis(1), |p| {
+        if p.contains("Eins") { "x".repeat(400) } else { "y".into() }
+    });
+    r.faults.lock().unwrap().max_live_sessions = Some(1);
+    let a = collect_timed(r.engine.submit(r.request("<s>[INST]Eins[/INST]")).unwrap());
+    while r.engine.status().active == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let b = untimed(&collect_timed(r.engine.submit(r.request("<s>[INST]Zwei[/INST]")).unwrap()).join().unwrap());
+    assert!(
+        matches!(b.last(), Some(EngineEvent::Failed { kind: FailureKind::QueueTimeout, .. })),
+        "{b:?}"
+    );
+    assert!(b.iter().any(|e| matches!(e, EngineEvent::Queued { position: 1, .. })), "{b:?}");
+    assert!(matches!(untimed(&a.join().unwrap()).last(), Some(EngineEvent::Finished { .. })));
+    r.faults.lock().unwrap().max_live_sessions = None;
+}
+
+#[test]
+fn a_long_prompt_reserves_its_memory_once() {
+    let config = EngineConfig { prefill_slice: 16, snapshot_block: 0, ..cfg() };
+    let r = rig(config, |_| {}, |_| "ok".into());
+    let short = r.request("<s>[INST]kurz[/INST]");
+    assert!(short.prompt.len() <= 16);
+    assert_eq!(content(&r.run(short)), "ok");
+    assert!(r.stats.lock().unwrap().reserves.is_empty());
+    let doc = r.request(&format!("<s>[INST]Dokument: {}[/INST]", "Satz. ".repeat(40)));
+    let len = doc.prompt.len();
+    assert_eq!(content(&r.run(doc)), "ok");
+    // One reservation for the whole prompt, before its first slice.
+    assert_eq!(r.stats.lock().unwrap().reserves, vec![len]);
+    // Without memory to reserve, the slices still run.
+    r.faults.lock().unwrap().reserve_oom = 100;
+    let other = r.request(&format!("<s>[INST]Anderes: {}[/INST]", "Wort ".repeat(40)));
+    assert_eq!(content(&r.run(other)), "ok");
+    r.faults.lock().unwrap().reserve_oom = 0;
 }

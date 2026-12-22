@@ -167,6 +167,9 @@ int main() {
     SPULE_CHECK(spule_session_fork(engine, s1, &s2) == SPULE_OK);
     SPULE_CHECK(s2 != nullptr);
     SPULE_CHECK(spule_session_reset(s2) == SPULE_OK);
+    // The stub has no KV caches to reserve.
+    SPULE_CHECK(spule_session_reserve(nullptr, 16) == SPULE_ERR_INVALID_ARG);
+    SPULE_CHECK(spule_session_reserve(s1, 1u << 20) == SPULE_OK);
 
     // Prefill cancel check and NOT_IMPLEMENTED
     const uint32_t tokens[2] = {1, 2};

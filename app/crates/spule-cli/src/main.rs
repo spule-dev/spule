@@ -224,6 +224,21 @@ mod tests {
     }
 
     #[test]
+    fn serve_rejects_pathological_queue_values() {
+        let parse = |flag: &str, value: &str| {
+            Cli::try_parse_from(["spule", "serve", "--model", "/m", flag, value]).map(|_| ())
+        };
+        assert!(parse("--max-active", "0").is_err());
+        assert!(parse("--max-active", "65").is_err());
+        assert!(parse("--max-active", "64").is_ok());
+        assert!(parse("--prefill-slice", "1").is_err());
+        assert!(parse("--prefill-slice", "256").is_ok());
+        assert!(parse("--queue", "1025").is_err());
+        assert!(parse("--queue", "0").is_ok());
+        assert!(parse("--max-queue-wait", "0").is_ok());
+    }
+
+    #[test]
     fn engine_args_reject_misconfigured_tp() {
         let cli = Cli::try_parse_from(["spule", "serve", "--model", "/m", "--world-size", "2"])
             .expect("parse");

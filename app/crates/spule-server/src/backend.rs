@@ -211,6 +211,13 @@ pub trait Backend {
 
     fn reset_session(&mut self, session: &mut Self::Session) -> Result<(), BackendError>;
 
+    /// Makes room for `n_tokens` more prompt tokens at once, so that a prompt
+    /// prefilled in several calls does not grow the session's memory call by call.
+    /// Optional; `OutOfMemory` leaves the session as it was.
+    fn reserve(&mut self, _session: &mut Self::Session, _n_tokens: usize) -> Result<(), BackendError> {
+        Ok(())
+    }
+
     /// Appends `tokens` (after a pending token, if any) and computes the logits of
     /// the last one. `cancel` is polled; non-zero aborts with `Cancelled`.
     fn prefill(

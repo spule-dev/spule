@@ -371,7 +371,9 @@ fn header_priority(headers: &HeaderMap) -> Result<Option<Priority>, ApiError> {
         Ok("background" | "low" | "batch") => Ok(Some(Priority::Background)),
         Ok("interactive" | "normal" | "high") => Ok(Some(Priority::Interactive)),
         _ => Err(ApiError::invalid(
-            format!("header {PRIORITY_HEADER} must be 'interactive' or 'background'"),
+            format!(
+                "header {PRIORITY_HEADER} must be 'interactive' (or 'normal', 'high') or 'background' (or 'low', 'batch')"
+            ),
             None,
         )),
     }

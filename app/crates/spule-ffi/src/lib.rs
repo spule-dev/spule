@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
 
 pub const SPULE_API_VERSION_MAJOR: u32 = 0;
-pub const SPULE_API_VERSION_MINOR: u32 = 3;
+pub const SPULE_API_VERSION_MINOR: u32 = 4;
 pub const SPULE_API_VERSION_PATCH: u32 = 0;
 pub const SPULE_API_VERSION: u32 =
     (SPULE_API_VERSION_MAJOR << 16) | (SPULE_API_VERSION_MINOR << 8) | SPULE_API_VERSION_PATCH;
@@ -249,6 +249,7 @@ extern "C" {
         out: *mut *mut SpuleSession,
     ) -> i32;
     pub fn spule_session_reset(session: *mut SpuleSession) -> i32;
+    pub fn spule_session_reserve(session: *mut SpuleSession, n_tokens: usize) -> i32;
     pub fn spule_session_destroy(session: *mut SpuleSession);
 
     pub fn spule_session_save(
@@ -631,6 +632,13 @@ impl Session {
             spule_session_load_into(self.ptr.as_ptr(), key.as_ptr(), meta_ptr, meta.len())
         })
         .into_result()
+    }
+
+    /// Makes room for `n_tokens` more prompt tokens in one step (see
+    /// `spule_session_reserve`).
+    pub fn reserve(&mut self, n_tokens: usize) -> Result<(), Status> {
+        let _guard = self.engine.lock().unwrap_or_else(|e| e.into_inner());
+        Status::from_raw(unsafe { spule_session_reserve(self.ptr.as_ptr(), n_tokens) }).into_result()
     }
 
     pub fn reset(&mut self) -> Result<(), Status> {

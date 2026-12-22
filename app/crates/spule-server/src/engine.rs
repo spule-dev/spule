@@ -8,9 +8,11 @@
 //! to `max_active` requests and time-slices between them: each action is one decode
 //! step or one prefill slice of one request, picked by fair share of GPU time
 //! (interactive requests get `interactive_weight` times the share of background
-//! ones). Sessions are independent, so this changes only the order of the work, not
-//! its result. Requests beyond `max_active` wait in a queue (interactive ones ahead
-//! of background ones, otherwise first come first served) and hear their position.
+//! ones). Sessions are independent and the slices do not depend on the load, so this
+//! changes only the order of the work, not its result (the slices of a long prompt
+//! may round differently from one long call). Requests beyond `max_active` wait in a
+//! queue (interactive ones ahead of background ones, otherwise first come first
+//! served) and hear their position.
 //! Dropping the job handle (e.g. when the client disconnects) raises the cancel flag,
 //! which the backend polls during prefill and decode, and takes a waiting request out
 //! of the queue at once.
@@ -314,6 +316,8 @@ struct Shared {
     busy: AtomicBool,
     /// Entries of `queue.waiting`, readable without the lock.
     queued: AtomicUsize,
+    /// Entries of `queue.active`, readable without the lock (for `/health`).
+    active: AtomicUsize,
     queue_capacity: usize,
     max_active: usize,
     max_queue_wait: Option<Duration>,
@@ -341,6 +345,8 @@ struct QueueState {
     active: Vec<ActiveInfo>,
     /// Jobs taken from the queue and not yet published as running (or ended).
     starting: usize,
+    /// A job found no memory to start: no slot counts as free until a running one ends.
+    blocked: bool,
     next_seq: u64,
     /// Set by a shutdown, so that an idle engine thread wakes up.
     wake: bool,
@@ -509,6 +515,9 @@ impl Shared {
     }
 
     fn free_slots(&self, st: &QueueState) -> usize {
+        if st.blocked {
+            return 0;
+        }
         self.max_active.saturating_sub(st.active.len() + st.starting)
     }
 
@@ -620,12 +629,31 @@ impl Shared {
         Some(w.job)
     }
 
-    /// Puts a job that could not start back at the head of the queue.
-    fn requeue_front(&self, job: Job) {
+    /// Puts a job that found no memory to start back at the head of its priority class
+    /// and blocks admission until a running job ends.
+    fn requeue_blocked(&self, job: Job) {
         let mut st = self.lock_queue();
-        st.waiting.push_front(Waiting { job, reported: 0 });
+        let at = match job.request.priority {
+            Priority::Interactive => 0,
+            Priority::Background => st
+                .waiting
+                .iter()
+                .position(|w| w.job.request.priority == Priority::Background)
+                .unwrap_or(st.waiting.len()),
+        };
+        st.waiting.insert(at, Waiting { job, reported: 0 });
+        st.blocked = true;
         self.queued.store(st.waiting.len(), Ordering::Release);
         self.report_positions(&mut st);
+    }
+
+    fn admission_blocked(&self) -> bool {
+        self.lock_queue().blocked
+    }
+
+    /// A running job ended (or the engine failed): waiting jobs may start again.
+    fn unblock(&self) {
+        self.lock_queue().blocked = false;
     }
 
     /// Takes out the jobs that waited longer than `max_queue_wait`.
@@ -653,6 +681,7 @@ impl Shared {
     /// Publishes the running requests (for status, positions and wait guesses).
     fn publish_active(&self, infos: Vec<ActiveInfo>) {
         let mut st = self.lock_queue();
+        self.active.store(infos.len(), Ordering::Relaxed);
         st.active = infos;
         st.starting = 0;
         self.report_positions(&mut st);
@@ -884,7 +913,7 @@ impl EngineHandle {
         // The count first, then the flag (see `Shared::pop_waiting`).
         let queued = self.shared.queued.load(Ordering::Acquire);
         let busy = self.shared.busy.load(Ordering::Acquire);
-        let active = self.shared.lock_queue().active.len();
+        let active = self.shared.active.load(Ordering::Relaxed);
         let costs = self.shared.costs();
         EngineStatus {
             state,
@@ -1008,8 +1037,6 @@ struct Worker<B: Backend> {
     costs: CostModel,
     /// The requests being computed.
     active: Vec<Active<B::Session>>,
-    /// No request starts until a running one ends (one found no memory to start).
-    admit_blocked: bool,
 }
 
 /// A request the engine computes.
@@ -1044,6 +1071,8 @@ struct PrefillState {
     /// The last snapshot point reached (or `cached`).
     saved: usize,
     min_snapshot: usize,
+    /// Memory for the rest of the prompt was reserved (or did not need to be).
+    reserved: bool,
 }
 
 struct DecodeState {
@@ -1063,7 +1092,8 @@ struct DecodeState {
     /// The session may come from an earlier request that sampled (or from a fork of
     /// one): the first step starts this request's own random stream.
     reseed: bool,
-    started: Instant,
+    /// Time in this request's own decode steps (not the other requests' between them).
+    decode_ms: f64,
 }
 
 /// Where a request spent its time before decoding (for usage and the log line).
@@ -1133,7 +1163,6 @@ impl<B: Backend> Worker<B> {
             max_context: info.max_context,
             costs: CostModel::default(),
             active: Vec::new(),
-            admit_blocked: false,
         }
     }
 
@@ -1156,6 +1185,9 @@ impl<B: Backend> Worker<B> {
                 }
                 self.idle();
                 continue;
+            }
+            if self.shared.stopping() {
+                break;
             }
             self.run_one();
         }
@@ -1230,7 +1262,7 @@ impl<B: Backend> Worker<B> {
     /// Starts waiting jobs while there is a free slot.
     fn admit(&mut self) {
         let max_active = self.config.max_active.max(1);
-        while self.active.len() < max_active && !self.admit_blocked {
+        while self.active.len() < max_active && !self.shared.admission_blocked() {
             let Some(job) = self.shared.pop_waiting() else {
                 break;
             };
@@ -1245,8 +1277,7 @@ impl<B: Backend> Worker<B> {
                 Ok(Ok(active)) => self.active.push(active),
                 Ok(Err(StartError::Retry(job))) => {
                     self.note(&format!("{id} waits for memory: {} requests run", self.active.len()));
-                    self.shared.requeue_front(*job);
-                    self.admit_blocked = true;
+                    self.shared.requeue_blocked(*job);
                 }
                 Ok(Err(StartError::Abort(Abort::Cancelled))) => {
                     self.note(&format!("{id} cancelled before it started"));
@@ -1265,7 +1296,8 @@ impl<B: Backend> Worker<B> {
             .active
             .iter()
             .enumerate()
-            .filter(|(_, a)| !a.stalled)
+            // A cancelled request leaves even while it waits for memory (its step ends it).
+            .filter(|(_, a)| !a.stalled || a.cancel.load(Ordering::Relaxed) != 0)
             .min_by(|(_, a), (_, b)| a.vtime.total_cmp(&b.vtime).then(a.seq.cmp(&b.seq)))
             .map(|(i, _)| i);
         let Some(i) = pick else {
@@ -1276,9 +1308,8 @@ impl<B: Backend> Worker<B> {
             return;
         };
         let mut a = self.active.swap_remove(i);
-        let alone = self.active.is_empty() && self.shared.queued.load(Ordering::Acquire) == 0;
         let t = Instant::now();
-        let result = panic::catch_unwind(AssertUnwindSafe(|| self.step(&mut a, alone)));
+        let result = panic::catch_unwind(AssertUnwindSafe(|| self.step(&mut a)));
         let weight = match a.req.priority {
             Priority::Interactive => f64::from(self.config.interactive_weight.max(1)),
             Priority::Background => 1.0,
@@ -1290,6 +1321,9 @@ impl<B: Backend> Worker<B> {
             Ok(Err(Abort::Cancelled)) => {
                 // A prefill cancelled midway: that session is half-advanced.
                 self.note(&format!("{} cancelled after {:.2}s", a.req.id, self.running_s(&a)));
+                if self.shared.stopping() {
+                    let _ = a.events.send(self.shared.refusal());
+                }
                 self.recycle(vec![a.session]);
                 self.after_end();
             }
@@ -1335,6 +1369,10 @@ impl<B: Backend> Worker<B> {
     fn end(&mut self, a: Active<B::Session>, outcome: Outcome) {
         if outcome.cancelled {
             self.note(&format!("{} cancelled after {:.2}s", a.req.id, self.running_s(&a)));
+            // Cancelled by the shutdown, not by its client: tell it so.
+            if self.shared.stopping() {
+                let _ = a.events.send(self.shared.refusal());
+            }
         } else {
             self.shared.completed.fetch_add(1, Ordering::Relaxed);
             self.costs.observe_output(outcome.completion_tokens);
@@ -1356,10 +1394,16 @@ impl<B: Backend> Worker<B> {
     /// start. Under steady load, writes a state that left memory to disk before the
     /// next one would be dropped unwritten.
     fn after_end(&mut self) {
+        // A stalled request did not compute meanwhile: it rejoins at the others' virtual
+        // time instead of taking every step until it caught up.
+        let floor = self.active.iter().filter(|a| !a.stalled).map(|a| a.vtime).fold(f64::INFINITY, f64::min);
         for a in &mut self.active {
+            if a.stalled && floor.is_finite() {
+                a.vtime = a.vtime.max(floor);
+            }
             a.stalled = false;
         }
-        self.admit_blocked = false;
+        self.shared.unblock();
         if !self.active.is_empty() && self.pending.len() >= MAX_PENDING_SPILLS {
             self.spill_pending();
         }
@@ -1392,15 +1436,15 @@ impl<B: Backend> Worker<B> {
         });
     }
 
-    /// The engine stops: the running requests end where they are. Decoding ones keep
-    /// their state for the disk (their clients saw the output so far, then the stream
-    /// ends); ones still prefilling keep the prompt part they have and are refused.
+    /// The engine stops: the running requests end where they are and are refused (their
+    /// clients saw the output so far). Decoding ones keep their state for the disk, ones
+    /// still prefilling the prompt part they have.
     fn wind_down(&mut self) {
         for mut a in std::mem::take(&mut self.active) {
+            let _ = a.events.send(self.shared.refusal());
             let outcome = match &mut a.phase {
                 Phase::Decode(d) => Some(Self::decode_outcome(&a.req, &a.image_keys, d, true)),
                 Phase::Prefill(p) => {
-                    let _ = a.events.send(self.shared.refusal());
                     (p.pos > 0).then(|| Outcome {
                         history: a.req.prompt[..p.pos].to_vec(),
                         images: keys_before(&a.image_keys, p.pos),
@@ -1425,6 +1469,8 @@ impl<B: Backend> Worker<B> {
     /// Marks the engine as failed and drops every saved session.
     fn poison(&mut self, message: String) {
         self.shared.fail(message);
+        // Admission refuses the waiting jobs now (one blocked for memory included).
+        self.shared.unblock();
         // The running requests end with the engine.
         for a in std::mem::take(&mut self.active) {
             let _ = a.events.send(self.shared.refusal());
@@ -1806,6 +1852,19 @@ impl<B: Backend> Worker<B> {
         self.recycle(sessions);
     }
 
+    /// Reserves memory for the rest of a prompt that prefills in several slices, so
+    /// that the session does not grow (and copy itself) slice by slice. Without the
+    /// memory the slices still grow it as far as it goes.
+    fn reserve(&mut self, session: &mut B::Session, n_tokens: usize) -> Result<(), BackendError> {
+        loop {
+            match self.backend.reserve(session, n_tokens) {
+                Err(BackendError::OutOfMemory(_)) if self.free_memory() => {}
+                Err(BackendError::OutOfMemory(_)) => return Ok(()),
+                other => return other,
+            }
+        }
+    }
+
     fn prefill(
         &mut self,
         session: &mut B::Session,
@@ -1955,7 +2014,7 @@ impl<B: Backend> Worker<B> {
             let gain = min_snapshot.max(fine.saturating_mul(2));
             points.extend(snapshot_point_safe(from, req.prompt.len(), fine, gain, &image_keys));
         }
-        let vtime = self.active.iter().map(|a| a.vtime).fold(f64::INFINITY, f64::min);
+        let vtime = self.active.iter().filter(|a| !a.stalled).map(|a| a.vtime).fold(f64::INFINITY, f64::min);
         Ok(Active {
             req,
             events: job.events,
@@ -1973,6 +2032,7 @@ impl<B: Backend> Worker<B> {
                 points: points.into(),
                 saved: cached,
                 min_snapshot,
+                reserved: false,
             }),
         })
     }
@@ -2116,18 +2176,18 @@ impl<B: Backend> Worker<B> {
 
     /// One action of a request: a prefill slice (with the snapshot that ends it, if
     /// any) or a decode step. Returns the outcome once the request ended.
-    fn step(&mut self, a: &mut Active<B::Session>, alone: bool) -> Result<Option<Outcome>, Abort> {
+    fn step(&mut self, a: &mut Active<B::Session>) -> Result<Option<Outcome>, Abort> {
         match a.phase {
-            Phase::Prefill(_) => self.prefill_step(a, alone),
+            Phase::Prefill(_) => self.prefill_step(a),
             Phase::Decode(_) => self.decode_step(a),
         }
     }
 
-    /// Prefills the next slice of the prompt: up to the next snapshot point, and at
-    /// most `prefill_slice` tokens while other requests run (twice that alone, so a
-    /// newcomer waits for one call at most). Once the prompt is in, saves its end state
-    /// and turns to decoding.
-    fn prefill_step(&mut self, a: &mut Active<B::Session>, alone: bool) -> Result<Option<Outcome>, Abort> {
+    /// Prefills the next slice of the prompt: up to the next snapshot point and at most
+    /// `prefill_slice` tokens, alone or not, so that the slices (and the results) do not
+    /// depend on the load. Once the prompt is in, saves its end state and turns to
+    /// decoding.
+    fn prefill_step(&mut self, a: &mut Active<B::Session>) -> Result<Option<Outcome>, Abort> {
         let Active {
             req,
             events,
@@ -2158,10 +2218,14 @@ impl<B: Backend> Worker<B> {
             }));
         }
         if p.pos < len {
+            if !p.reserved {
+                p.reserved = true;
+                if len - p.pos > self.config.prefill_slice.max(1) {
+                    self.reserve(session, len - p.pos)?;
+                }
+            }
             let target = p.points.front().copied().unwrap_or(len);
-            let slice = self.config.prefill_slice.max(1);
-            let limit = if alone { slice.saturating_mul(2) } else { slice };
-            let end = slice_end(p.pos, target, limit, &req.images);
+            let end = slice_end(p.pos, target, self.config.prefill_slice.max(1), &req.images);
             self.prefill(session, &req.prompt, &req.images, p.pos..end, cancel, trace)?;
             p.pos = end;
             if p.points.front() == Some(&end) {
@@ -2196,7 +2260,7 @@ impl<B: Backend> Worker<B> {
             drafts_proposed: 0,
             drafts_accepted: 0,
             reseed: true,
-            started: Instant::now(),
+            decode_ms: 0.0,
         }));
         Ok(None)
     }
@@ -2235,6 +2299,7 @@ impl<B: Backend> Worker<B> {
             &mut d.buf[..max_out],
             cancel,
         );
+        d.decode_ms += ms_since(t);
         let n = match step {
             Ok(DecodeStep {
                 tokens,
@@ -2314,7 +2379,7 @@ impl<B: Backend> Worker<B> {
             completion_tokens: d.completion_tokens,
             prefill_ms: trace.prefill_ms,
             fork_ms: trace.fork_ms,
-            decode_ms: ms_since(d.started),
+            decode_ms: d.decode_ms,
             drafts_proposed: d.drafts_proposed,
             drafts_accepted: d.drafts_accepted,
         };
