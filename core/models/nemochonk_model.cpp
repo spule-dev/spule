@@ -821,6 +821,16 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
     use_gdp_group_ = !env_flag_true("SPULE_NO_GDP_GROUP");
     use_prologue_fusion_ = !env_flag_true("SPULE_NO_PROLOGUE_FUSION");
     use_q1s_draft_ = !env_flag_true("SPULE_NO_Q1S_DRAFT");
+    // Microbench for batched decode: a greedy MTP step verifies the real token plus R-1 rows of
+    // pseudo-random tokens and keeps only the real row. A step then costs about what R unrelated
+    // sequences would (their attention is wrong, their expert mix is realistic); SPULE_TELEMETRY
+    // reports it under N=R. Output stays exact greedy. Every TP rank needs the same value.
+    if (const char* env_fr = std::getenv("SPULE_FOREIGN_ROWS"); env_fr && env_fr[0] != '\0') {
+        const long rows = std::strtol(env_fr, nullptr, 10);
+        foreign_rows_ = (rows >= 2 && rows <= kMaxVerifyTokens && cfg_.vocab_size > 2048u)
+                            ? static_cast<uint32_t>(rows)
+                            : 0u;
+    }
     // Default on; parsed like the TP fingerprint ("0", "false", "FALSE" disable it).
     mtp_adaptive_ = true;
     if (const char* env_ma = std::getenv("SPULE_MTP_ADAPTIVE"); env_ma && env_ma[0] != '\0') {
@@ -7212,6 +7222,8 @@ SpuleStatus NemoChonkEngine::decode_step(
     const uint32_t pos0 = session.pos;
     uint32_t verify_tokens[kMaxVerifyTokens];
     verify_tokens[0] = session.pending_token;
+    const bool foreign = foreign_rows_ > 1u && !mtp_sampled && foreign_rows_ <= max_out &&
+                         pos0 + foreign_rows_ <= max_context_;
 
     // Draft up to max_k tokens (slot pos0 - 1 uses exact trunk d_last_hidden).
     const float* cur_h = session.d_last_hidden;
@@ -7219,7 +7231,7 @@ SpuleStatus NemoChonkEngine::decode_step(
     uint32_t draft_calls = 0;
     MtpCostState cost_st{};
     const auto td0 = std::chrono::steady_clock::now();
-    for (uint32_t j = 0; j < max_k; ++j) {
+    for (uint32_t j = 0; j < max_k && !foreign; ++j) {
         const int slot = static_cast<int>(j & 1u);
         float* next_h = (slot == 0) ? d_mtp_h_a_ : d_mtp_h_b_;
         uint32_t draft_tok = 0;
@@ -7258,6 +7270,16 @@ SpuleStatus NemoChonkEngine::decode_step(
         if (is_stop_token(params, draft_tok)) {
             break;
         }
+    }
+    if (foreign) {
+        // The same tokens on every rank: a function of the position only. Ids below 1024 are
+        // skipped, where the special tokens sit.
+        uint64_t rng = 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(pos0);
+        for (uint32_t j = 1u; j < foreign_rows_; ++j) {
+            rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+            verify_tokens[j] = 1024u + static_cast<uint32_t>((rng >> 33) % (cfg_.vocab_size - 1024u));
+        }
+        k_drafted = foreign_rows_ - 1u;
     }
     const auto td1 = std::chrono::steady_clock::now();
     const double draft_ms = ms_between(td0, td1);
@@ -7335,7 +7357,7 @@ SpuleStatus NemoChonkEngine::decode_step(
             return fail_hip();
         }
         // A matching stop token is not consumed: it ends the step as its pending last token.
-        while (accepted < k_drafted && target_tok[accepted] == verify_tokens[accepted + 1u] &&
+        while (!foreign && accepted < k_drafted && target_tok[accepted] == verify_tokens[accepted + 1u] &&
                !is_stop_token(params, verify_tokens[accepted + 1u])) {
             out_tokens[accepted] = verify_tokens[accepted + 1u];
             push_recent(verify_tokens[accepted + 1u]);

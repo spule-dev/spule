@@ -852,6 +852,8 @@ private:
     std::unordered_map<LinearPlanKey, strix_linear_plan, LinearPlanKeyHash> linear_plans_;
 
     bool mtp_adaptive_ = true;
+    // Test aid SPULE_FOREIGN_ROWS (2..kMaxVerifyTokens): rows of a greedy MTP verify; 0 = off.
+    uint32_t foreign_rows_ = 0;
     MtpCostParams mtp_cost_{};
 
     hipStream_t stream_ = nullptr;
