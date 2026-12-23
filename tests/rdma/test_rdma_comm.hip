@@ -201,9 +201,18 @@ int main(int argc, char** argv) {
         {"prefill_512_bf16", 512 * 3072, 0, true},
         {"prefill_512_fp32", 512 * 3072, 0, false},
         {"prefill_8k_bf16", 8192 * 3072, 0, true},
+        // NemoChonk-Flash (D 5632, latent 1536): decode rows 1/4/8 (8 rows fill 115 KB of a 128 KiB
+        // doorbell slot on the BF16 wire), a prefill chunk of 8192 rows.
+        {"flash_n1_bf16", 5632, 0, true},
+        {"flash_n1_pair_bf16", 5632, 1536, true},
+        {"flash_n4_pair_fp32", 4 * 5632, 4 * 1536, false},
+        {"flash_n4_pair_bf16", 4 * 5632, 4 * 1536, true},
+        {"flash_n8_pair_bf16", 8 * 5632, 8 * 1536, true},
+        {"flash_prefill_200_pair", 200 * 5632, 200 * 1536, true},
+        {"flash_prefill_8k_bf16", 8192 * 5632, 0, true},
     };
-    const size_t max_n_a = 8192u * 3072u;
-    const size_t max_n_b = 170u * 768u;
+    const size_t max_n_a = 8192u * 5632u;
+    const size_t max_n_b = 200u * 1536u;
     float* d_a = nullptr;
     float* d_b = nullptr;
     if (hipMalloc(&d_a, max_n_a * sizeof(float)) != hipSuccess ||
@@ -379,11 +388,14 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 3. Verify HIP-Graph capture + multi-replay (8 back-to-back AllReduces in ONE hipGraphExec_t).
-    if (comm->supports_graph_capture()) {
-        const size_t na = 4u * 3072u;
-        const size_t nb = 4u * 768u;
+    // 3. Verify HIP-Graph capture + multi-replay (8 back-to-back AllReduces in ONE hipGraphExec_t),
+    //    for Nano verify rows (4 x 3072 + 4 x 768) and Flash verify rows (8 x 5632 + 8 x 1536 on the BF16
+    //    wire, 4 rows on the FP32 wire: both just below the 128 KiB doorbell slot).
+    for (int graph_shape = 0; graph_shape < 2 && comm->supports_graph_capture(); ++graph_shape) {
         const bool bf16 = comm->wire_bf16();
+        const size_t flash_rows = bf16 ? 8u : 4u;
+        const size_t na = graph_shape == 0 ? 4u * 3072u : flash_rows * 5632u;
+        const size_t nb = graph_shape == 0 ? 4u * 768u : flash_rows * 1536u;
         hipGraph_t graph = nullptr;
         hipGraphExec_t exec = nullptr;
         if (hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal) != hipSuccess) {
@@ -457,8 +469,8 @@ int main(int argc, char** argv) {
         }
         (void)hipGraphExecDestroy(exec);
         if (comm->rank() == 0u) {
-            std::printf("PASS HIP-Graph replay (%d iters x 8 back-to-back AllReduces = %d ops bit-exact)\n",
-                        graph_iters, graph_iters * 8);
+            std::printf("PASS HIP-Graph replay %s (%d iters x 8 back-to-back AllReduces = %d ops bit-exact)\n",
+                        graph_shape == 0 ? "nano 4 rows" : "flash", graph_iters, graph_iters * 8);
         }
     }
 

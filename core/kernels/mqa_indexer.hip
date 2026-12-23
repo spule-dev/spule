@@ -5,6 +5,7 @@
 // Copyright (c) 2026 NemoChonk Gufo Extension Contributors).
 
 #include "kernels/mqa_indexer.hpp"
+#include "kernels/fp8_scale.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -22,7 +23,7 @@ namespace {
 
 constexpr int kMqaDim = 256;
 constexpr int kMqaElemPerLane = kMqaDim / 32;  // 8
-constexpr float kFp8E4m3Max = 448.0f;
+constexpr float kFp8E4m3Max = kFp8E4m3MaxValue;  // fp8_scale.hpp
 constexpr float kFp8IdxAmaxFloor = 1e-10f;
 
 __device__ __forceinline__ float wave32_sum(float v) {
@@ -182,7 +183,7 @@ __launch_bounds__(256, 2) __global__
     }
 }
 
-template <int Keys, int Queries>
+template <int Keys, int Queries, int H = 4>
 __global__ void query_key_tile_kernel(const float* q,
                                       const float* weights,
                                       const __half* cache,
@@ -203,18 +204,18 @@ __global__ void query_key_tile_kernel(const float* q,
             keys[k][m] = first + k < end
                              ? __half2float(cache[static_cast<std::size_t>(first + k) * 128u + m * 32 + lane])
                              : 0.f;
-    const float scale = rsqrtf(512.f);
+    const float scale = rsqrtf(static_cast<float>(H * 128));
 #pragma unroll
     for (int u = 0; u < Queries; ++u) {
         const int t = start + u;
         if (t >= n) return;
         float total[Keys] = {};
 #pragma unroll
-        for (int h = 0; h < 4; ++h) {
+        for (int h = 0; h < H; ++h) {
             float dots[Keys] = {};
 #pragma unroll
             for (int m = 0; m < 4; ++m) {
-                const float x = q[(static_cast<std::size_t>(t) * 4u + h) * 128u + m * 32 + lane];
+                const float x = q[(static_cast<std::size_t>(t) * static_cast<unsigned>(H) + h) * 128u + m * 32 + lane];
 #pragma unroll
                 for (int k = 0; k < Keys; ++k)
                     dots[k] = fmaf(x, keys[k][m], dots[k]);
@@ -222,7 +223,7 @@ __global__ void query_key_tile_kernel(const float* q,
 #pragma unroll
             for (int k = 0; k < Keys; ++k) {
                 const float dot = wave32_sum(dots[k]);
-                total[k] = fmaf(fmaxf(dot, 0.f), weights[t * 4 + h] * scale, total[k]);
+                total[k] = fmaf(fmaxf(dot, 0.f), weights[t * H + h] * scale, total[k]);
             }
         }
         if (!lane) {
@@ -235,6 +236,7 @@ __global__ void query_key_tile_kernel(const float* q,
     }
 }
 
+template <int H = 4>
 __launch_bounds__(128, 3) __global__
     void indexer_score_wmma_f16_kernel(const float* __restrict__ q,
                                        const float* __restrict__ weights,
@@ -282,17 +284,17 @@ __launch_bounds__(128, 3) __global__
         }
     }
 
-    const float scale = rsqrtf(512.f);
+    const float scale = rsqrtf(static_cast<float>(H * 128));
     IdxFloatx8 total = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    for (int h = 0; h < 4; ++h) {
+    for (int h = 0; h < H; ++h) {
         for (int idx = tid; idx < 32 * 32; idx += 128) {
             const int u = idx >> 5;
             const int c4 = (idx & 31) << 2;
             _Float16* dst = &sQ[u][c4];
             if (u < q_cnt) {
                 const float4 qv = *reinterpret_cast<const float4*>(
-                    q + (static_cast<std::size_t>(q_base + u) * 4 + h) * 128 + c4);
+                    q + (static_cast<std::size_t>(q_base + u) * H + h) * 128 + c4);
                 dst[0] = static_cast<_Float16>(qv.x);
                 dst[1] = static_cast<_Float16>(qv.y);
                 dst[2] = static_cast<_Float16>(qv.z);
@@ -320,7 +322,7 @@ __launch_bounds__(128, 3) __global__
         for (int r = 0; r < 8; ++r) {
             const int u = wm * 16 + 2 * r + half;
             if (u < q_cnt) {
-                const float w = weights[(q_base + u) * 4 + h] * scale;
+                const float w = weights[(q_base + u) * H + h] * scale;
                 total[r] = fmaf(fmaxf(dot[r], 0.f), w, total[r]);
             }
         }
@@ -1188,12 +1190,7 @@ __device__ __forceinline__ void ue8m0_from_amax(float amax,
                                                 float amax_floor,
                                                 float* scale_out,
                                                 float* qscale_out) {
-    const float a = fmaxf(amax, amax_floor);
-    const float raw = a * (1.0f / kFp8E4m3Max);
-    const std::uint32_t sbits = (__float_as_uint(raw) + 0x007FFFFFu) & 0x7F800000u;
-    const float sc = __uint_as_float(sbits);
-    *scale_out = sc;
-    *qscale_out = (sc == 0.0f) ? 0.0f : (1.0f / sc);
+    ue8m0_scale_from_amax(amax, amax_floor, scale_out, qscale_out);
 }
 
 __device__ __forceinline__ std::uint8_t f32_to_e4m3_byte(float x) {
@@ -1389,7 +1386,7 @@ __launch_bounds__(256, 2) __global__
     }
 }
 
-template <int Queries>
+template <int Queries, int H = 4>
 __launch_bounds__(256, 2) __global__
     void indexer_score_fp8_dec_kernel(const float* __restrict__ q,
                                       const float* __restrict__ weights,
@@ -1398,6 +1395,8 @@ __launch_bounds__(256, 2) __global__
                                       int pos0,
                                       int n,
                                       int stride) {
+    static_assert(H == 4 || H == 8, "indexer heads");
+    constexpr int kHShift = (H == 4) ? 2 : 3;
     const int start = static_cast<int>(blockIdx.y) * Queries;
     const int nt = min(Queries, n - start);
     if (nt <= 0) return;
@@ -1410,32 +1409,32 @@ __launch_bounds__(256, 2) __global__
     if (t_lo >= n_tiles) return;
     const int t_hi = min(t_lo + per, n_tiles);
 
-    const float scale = rsqrtf(512.0f);
-    float4 qreg[4];
-    float wreg[4];
-    __shared__ float sh_q[Queries][4][128];
-    __shared__ float sh_w[Queries][4];
+    const float scale = rsqrtf(static_cast<float>(H * 128));
+    float4 qreg[H];
+    float wreg[H];
+    __shared__ float sh_q[Queries][H][128];
+    __shared__ float sh_w[Queries][H];
 
     if constexpr (Queries == 1) {
 #pragma unroll
-        for (int h = 0; h < 4; ++h) {
+        for (int h = 0; h < H; ++h) {
             qreg[h] = *reinterpret_cast<const float4*>(
-                q + (static_cast<std::size_t>(start) * 4 + h) * 128 + lane * 4);
-            wreg[h] = weights[static_cast<std::size_t>(start) * 4 + h] * scale;
+                q + (static_cast<std::size_t>(start) * H + h) * 128 + lane * 4);
+            wreg[h] = weights[static_cast<std::size_t>(start) * H + h] * scale;
         }
     } else {
-        for (int i = static_cast<int>(threadIdx.x); i < nt * 4 * 32; i += 256) {
-            const int u = i >> 7;
-            const int h = (i >> 5) & 3;
+        for (int i = static_cast<int>(threadIdx.x); i < nt * H * 32; i += 256) {
+            const int u = i >> (kHShift + 5);
+            const int h = (i >> 5) & (H - 1);
             const int l = i & 31;
             const float4 qv = *reinterpret_cast<const float4*>(
-                q + (static_cast<std::size_t>(start + u) * 4 + h) * 128 + l * 4);
+                q + (static_cast<std::size_t>(start + u) * H + h) * 128 + l * 4);
             *reinterpret_cast<float4*>(&sh_q[u][h][l * 4]) = qv;
         }
-        if (static_cast<int>(threadIdx.x) < nt * 4) {
-            const int u = static_cast<int>(threadIdx.x) >> 2;
-            const int h = static_cast<int>(threadIdx.x) & 3;
-            sh_w[u][h] = weights[static_cast<std::size_t>(start + u) * 4 + h] * scale;
+        if (static_cast<int>(threadIdx.x) < nt * H) {
+            const int u = static_cast<int>(threadIdx.x) >> kHShift;
+            const int h = static_cast<int>(threadIdx.x) & (H - 1);
+            sh_w[u][h] = weights[static_cast<std::size_t>(start + u) * H + h] * scale;
         }
         __syncthreads();
     }
@@ -1476,7 +1475,7 @@ __launch_bounds__(256, 2) __global__
             }
             float total = 0.0f;
 #pragma unroll
-            for (int h = 0; h < 4; ++h) {
+            for (int h = 0; h < H; ++h) {
                 float4 qv;
                 float wh;
                 if constexpr (Queries == 1) {
@@ -1497,6 +1496,7 @@ __launch_bounds__(256, 2) __global__
     }
 }
 
+template <int H = 4>
 __launch_bounds__(128, 3) __global__
     void indexer_score_wmma_fp8_kernel(const float* __restrict__ q,
                                        const float* __restrict__ weights,
@@ -1557,17 +1557,17 @@ __launch_bounds__(128, 3) __global__
         *reinterpret_cast<uint2*>(&sK[k][lane * 4]) = packed;
     }
 
-    const float scale = rsqrtf(512.0f);
+    const float scale = rsqrtf(static_cast<float>(H * 128));
     IdxFloatx8 total = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    for (int h = 0; h < 4; ++h) {
+    for (int h = 0; h < H; ++h) {
         for (int idx = tid; idx < 32 * 32; idx += 128) {
             const int u = idx >> 5;
             const int c4 = (idx & 31) << 2;
             _Float16* dst = &sQ[u][c4];
             if (u < q_cnt) {
                 const float4 qv = *reinterpret_cast<const float4*>(
-                    q + (static_cast<std::size_t>(q_base + u) * 4 + h) * 128 + c4);
+                    q + (static_cast<std::size_t>(q_base + u) * H + h) * 128 + c4);
                 dst[0] = static_cast<_Float16>(qv.x);
                 dst[1] = static_cast<_Float16>(qv.y);
                 dst[2] = static_cast<_Float16>(qv.z);
@@ -1595,7 +1595,7 @@ __launch_bounds__(128, 3) __global__
         for (int r = 0; r < 8; ++r) {
             const int u = wm * 16 + 2 * r + half;
             if (u < q_cnt) {
-                const float w = weights[(q_base + u) * 4 + h] * scale;
+                const float w = weights[(q_base + u) * H + h] * scale;
                 total[r] = fmaf(fmaxf(dot[r], 0.f), w, total[r]);
             }
         }
@@ -2288,12 +2288,14 @@ bool launch_indexer_scores(const float* q,
     if (dim <= 0 || dim > 128 || (dim & 31) != 0 || heads <= 0 || stride < pos0 + n) return false;
     const auto* cache = reinterpret_cast<const __half*>(keys);
     const int blocks = (stride + 7) / 8;
-    if (tiled && heads == 4 && dim == 128) {
+    // Tiled/WMMA fast paths: 4 heads (NemoChonk) and 8 heads (NemoChonk-Flash), dim 128.
+    if (tiled && (heads == 4 || heads == 8) && dim == 128) {
+        const bool h8 = heads == 8;
         if (n >= 5 && is_rdna3_idx_device() &&
             (reinterpret_cast<std::uintptr_t>(keys) & 15u) == 0u &&
             (reinterpret_cast<std::uintptr_t>(q) & 15u) == 0u) {
             const dim3 grid((stride + 31) / 32, (n + 31) / 32);
-            hipLaunchKernelGGL(indexer_score_wmma_f16_kernel,
+            hipLaunchKernelGGL((h8 ? indexer_score_wmma_f16_kernel<8> : indexer_score_wmma_f16_kernel<4>),
                                grid,
                                dim3(128),
                                0,
@@ -2309,7 +2311,7 @@ bool launch_indexer_scores(const float* q,
         }
         const int groups = (stride + 31) / 32;
         if (n == 1) {
-            hipLaunchKernelGGL((query_key_tile_kernel<4, 1>),
+            hipLaunchKernelGGL((h8 ? query_key_tile_kernel<4, 1, 8> : query_key_tile_kernel<4, 1, 4>),
                                dim3(groups),
                                dim3(256),
                                0,
@@ -2322,7 +2324,7 @@ bool launch_indexer_scores(const float* q,
                                n,
                                stride);
         } else if (n == 2) {
-            hipLaunchKernelGGL((query_key_tile_kernel<4, 2>),
+            hipLaunchKernelGGL((h8 ? query_key_tile_kernel<4, 2, 8> : query_key_tile_kernel<4, 2, 4>),
                                dim3(groups),
                                dim3(256),
                                0,
@@ -2335,7 +2337,7 @@ bool launch_indexer_scores(const float* q,
                                n,
                                stride);
         } else {
-            hipLaunchKernelGGL((query_key_tile_kernel<4, 4>),
+            hipLaunchKernelGGL((h8 ? query_key_tile_kernel<4, 4, 8> : query_key_tile_kernel<4, 4, 4>),
                                dim3(groups, (n + 3) / 4),
                                dim3(256),
                                0,
@@ -2380,11 +2382,12 @@ bool launch_indexer_scores_fp8(const float* q,
                                bool tiled) {
     if (n <= 0) return true;
     if (dim != 128 || heads <= 0 || stride < pos0 + n) return false;
-    if (tiled && heads == 4 && dim == 128 &&
+    if (tiled && (heads == 4 || heads == 8) && dim == 128 &&
         (reinterpret_cast<std::uintptr_t>(q) & 15u) == 0u) {
+        const bool h8 = heads == 8;
         if (n >= 5 && is_rdna3_idx_device()) {
             const dim3 grid((stride + 31) / 32, (n + 31) / 32);
-            hipLaunchKernelGGL(indexer_score_wmma_fp8_kernel,
+            hipLaunchKernelGGL((h8 ? indexer_score_wmma_fp8_kernel<8> : indexer_score_wmma_fp8_kernel<4>),
                                grid,
                                dim3(128),
                                0,
@@ -2400,7 +2403,7 @@ bool launch_indexer_scores_fp8(const float* q,
         }
         const int n_blocks = std::min((stride + 7) / 8, 160);
         if (n == 1) {
-            hipLaunchKernelGGL((indexer_score_fp8_dec_kernel<1>),
+            hipLaunchKernelGGL((h8 ? indexer_score_fp8_dec_kernel<1, 8> : indexer_score_fp8_dec_kernel<1, 4>),
                                dim3(n_blocks, 1),
                                dim3(256),
                                0,
@@ -2413,7 +2416,7 @@ bool launch_indexer_scores_fp8(const float* q,
                                n,
                                stride);
         } else if (n == 2) {
-            hipLaunchKernelGGL((indexer_score_fp8_dec_kernel<2>),
+            hipLaunchKernelGGL((h8 ? indexer_score_fp8_dec_kernel<2, 8> : indexer_score_fp8_dec_kernel<2, 4>),
                                dim3(n_blocks, 1),
                                dim3(256),
                                0,
@@ -2426,7 +2429,7 @@ bool launch_indexer_scores_fp8(const float* q,
                                n,
                                stride);
         } else {
-            hipLaunchKernelGGL((indexer_score_fp8_dec_kernel<4>),
+            hipLaunchKernelGGL((h8 ? indexer_score_fp8_dec_kernel<4, 8> : indexer_score_fp8_dec_kernel<4, 4>),
                                dim3(n_blocks, (n + 3) / 4),
                                dim3(256),
                                0,

@@ -106,6 +106,36 @@ bool decode_view_to_f32(const loader::TensorView& tv, std::vector<float>& out, s
     return false;
 }
 
+// y[rows, out] = x[rows, in] · Wᵀ through the EXL3 callback or the F16 WMMA GEMM.
+bool run_linear(const VisionLinear& w, const float* x, float* y, int rows, int in, int out,
+                const VisionDenseCallbacks& dense, hipStream_t stream, std::string& err) {
+    if (w.f16 != nullptr) {
+        if (!kernels::launch_f16_linear(w.f16, x, y, rows, in, out, false, stream)) {
+            err = "vision F16 linear failed (" + std::to_string(in) + " -> " + std::to_string(out) + ")";
+            return false;
+        }
+        return true;
+    }
+    return dense.single(w.exl3, x, y, rows, in, out, err);
+}
+
+// Several linears over the same input: one batched EXL3 call when all are EXL3, else one call each.
+bool run_linear_batch(const VisionLinear* ws, float* const* outs, const int* odims, int n, const float* x,
+                      int rows, int in, const VisionDenseCallbacks& dense, hipStream_t stream, std::string& err) {
+    constexpr int kMaxBatch = 4;
+    bool all_exl3 = n <= kMaxBatch;
+    for (int i = 0; i < n && all_exl3; ++i) all_exl3 = ws[i].exl3 != nullptr;
+    if (all_exl3) {
+        strix_weights handles[kMaxBatch] = {};
+        for (int i = 0; i < n; ++i) handles[i] = ws[i].exl3;
+        return dense.batch(handles, outs, odims, n, x, rows, in, err);
+    }
+    for (int i = 0; i < n; ++i) {
+        if (!run_linear(ws[i], x, outs[i], rows, in, odims[i], dense, stream, err)) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 NemoChonkVisionTower::~NemoChonkVisionTower() {
@@ -137,8 +167,9 @@ void NemoChonkVisionTower::release() noexcept {
     d_ln_pre_w_ = nullptr;
     d_pre_mm_norm_w_ = nullptr;
     d_patch_merger_f16_ = nullptr;
-    proj_w_in_ = nullptr;
-    proj_w_out_ = nullptr;
+    proj_w_in_ = {};
+    proj_w_out_ = {};
+    f16_linears_ = 0;
     loaded_ = false;
 }
 
@@ -365,7 +396,13 @@ SpuleStatus NemoChonkVisionTower::load(const loader::HfModelConfig& cfg,
             }
             for (size_t r = 0; r < rows; ++r) {
                 for (size_t c = 0; c < cols; ++c) {
-                    host_f16[r * padded_cols + c] = f32_to_fp16(host_f32[r * cols + c]);
+                    const float v = host_f32[r * cols + c];
+                    // A BF16 value beyond the F16 range would become inf; refuse instead.
+                    if (!std::isfinite(v) || std::fabs(v) > 65504.0f) {
+                        err = "vision tensor " + name + " has a value outside the F16 range";
+                        return SPULE_ERR_UNSUPPORTED_MODEL;
+                    }
+                    host_f16[r * padded_cols + c] = f32_to_fp16(v);
                 }
             }
         }
@@ -411,6 +448,22 @@ SpuleStatus NemoChonkVisionTower::load(const loader::HfModelConfig& cfg,
         return SPULE_OK;
     };
 
+    // EXL3 checkpoints carry each vision linear as an EXL3 linear; unquantized ones (Flash) as a
+    // BF16/F16 [out, in] weight, uploaded as F16.
+    auto load_linear = [&](const std::string& prefix,
+                           uint32_t exp_in,
+                           uint32_t exp_out,
+                           VisionLinear& dst) -> SpuleStatus {
+        if (dense_map.count(prefix) != 0u) return load_exl3(prefix, exp_in, exp_out, dst.exl3);
+        if (comp_map.count(prefix + ".weight") != 0u) {
+            const SpuleStatus fst = upload_f16_mat(prefix + ".weight", exp_out, exp_in, exp_in, false, dst.f16);
+            if (fst == SPULE_OK) ++f16_linears_;
+            return fst;
+        }
+        err = "missing vision linear: " + prefix + " (neither EXL3 nor .weight)";
+        return SPULE_ERR_IO;
+    };
+
     // 1. Patch embedding conv + ln_pre
     SpuleStatus st = upload_f16_mat("model.vision_tower.patch_conv.weight",
                                     hidden_size_, raw_patch_dim, padded_patch_dim_, true,
@@ -426,14 +479,14 @@ SpuleStatus NemoChonkVisionTower::load(const loader::HfModelConfig& cfg,
         const std::string pfx = "model.vision_tower.layers." + std::to_string(i);
         VisionLayerWeights& L = layers_[i];
         if ((st = upload_f32_vec(pfx + ".attention_norm.weight", hidden_size_, L.attn_norm_w)) != SPULE_OK ||
-            (st = load_exl3(pfx + ".attention.q_proj", hidden_size_, hidden_size_, L.q_proj)) != SPULE_OK ||
-            (st = load_exl3(pfx + ".attention.k_proj", hidden_size_, hidden_size_, L.k_proj)) != SPULE_OK ||
-            (st = load_exl3(pfx + ".attention.v_proj", hidden_size_, hidden_size_, L.v_proj)) != SPULE_OK ||
-            (st = load_exl3(pfx + ".attention.o_proj", hidden_size_, hidden_size_, L.o_proj)) != SPULE_OK ||
+            (st = load_linear(pfx + ".attention.q_proj", hidden_size_, hidden_size_, L.q_proj)) != SPULE_OK ||
+            (st = load_linear(pfx + ".attention.k_proj", hidden_size_, hidden_size_, L.k_proj)) != SPULE_OK ||
+            (st = load_linear(pfx + ".attention.v_proj", hidden_size_, hidden_size_, L.v_proj)) != SPULE_OK ||
+            (st = load_linear(pfx + ".attention.o_proj", hidden_size_, hidden_size_, L.o_proj)) != SPULE_OK ||
             (st = upload_f32_vec(pfx + ".ffn_norm.weight", hidden_size_, L.ffn_norm_w)) != SPULE_OK ||
-            (st = load_exl3(pfx + ".feed_forward.w1", hidden_size_, intermediate_size_, L.w1)) != SPULE_OK ||
-            (st = load_exl3(pfx + ".feed_forward.w2", intermediate_size_, hidden_size_, L.w2)) != SPULE_OK ||
-            (st = load_exl3(pfx + ".feed_forward.w3", hidden_size_, intermediate_size_, L.w3)) != SPULE_OK) {
+            (st = load_linear(pfx + ".feed_forward.w1", hidden_size_, intermediate_size_, L.w1)) != SPULE_OK ||
+            (st = load_linear(pfx + ".feed_forward.w2", intermediate_size_, hidden_size_, L.w2)) != SPULE_OK ||
+            (st = load_linear(pfx + ".feed_forward.w3", hidden_size_, intermediate_size_, L.w3)) != SPULE_OK) {
             return fail(st);
         }
     }
@@ -450,10 +503,10 @@ SpuleStatus NemoChonkVisionTower::load(const loader::HfModelConfig& cfg,
                         hidden_size_, merger_in, merger_in, false, d_patch_merger_f16_);
     if (st != SPULE_OK) return fail(st);
 
-    st = load_exl3("model.multi_modal_projector.w_in", hidden_size_, text_hidden_size_, proj_w_in_);
+    st = load_linear("model.multi_modal_projector.w_in", hidden_size_, text_hidden_size_, proj_w_in_);
     if (st != SPULE_OK) return fail(st);
 
-    st = load_exl3("model.multi_modal_projector.w_out", text_hidden_size_, text_hidden_size_, proj_w_out_);
+    st = load_linear("model.multi_modal_projector.w_out", text_hidden_size_, text_hidden_size_, proj_w_out_);
     if (st != SPULE_OK) return fail(st);
 
     if (hipStreamSynchronize(stream) != hipSuccess) {
@@ -475,8 +528,9 @@ bool NemoChonkVisionTower::query_max_workspace_bytes(strix_context strix_ctx,
         return false;
     }
     const int row_probes[] = {1, 4, 8, 63, 255, kVisionGemmChunk};
-    auto query_one = [&](strix_weights w, uint32_t in_dim, uint32_t out_dim) -> bool {
-        if (!w) return true;
+    auto query_one = [&](const VisionLinear& vl, uint32_t in_dim, uint32_t out_dim) -> bool {
+        const strix_weights w = vl.exl3;
+        if (!w) return true;  // F16 linears need no strix workspace
         for (int rows : row_probes) {
             const uint64_t in_bytes = static_cast<uint64_t>(rows) * in_dim * sizeof(float);
             const uint64_t out_bytes = static_cast<uint64_t>(rows) * out_dim * sizeof(float);
@@ -743,13 +797,13 @@ SpuleStatus NemoChonkVisionTower::encode_image(const SpuleImageInput& img,
         const VisionLayerWeights& L = layers_[il];
 
         // Q, K, V projections (batched input transform, chunked to cap strix workspace).
-        const strix_weights qkv_ws[3] = {L.q_proj, L.k_proj, L.v_proj};
+        const VisionLinear qkv_ws[3] = {L.q_proj, L.k_proj, L.v_proj};
         const int qkv_odims[3] = {Dv, Dv, Dv};
         for (int r0 = 0; r0 < Np; r0 += kVisionGemmChunk) {
             const int rc = std::min(kVisionGemmChunk, Np - r0);
             const size_t row_off = static_cast<size_t>(r0) * Dv;
             float* outs[3] = {d_q + row_off, d_k + row_off, d_v + row_off};
-            if (!dense.batch(qkv_ws, outs, qkv_odims, 3, scratch.d_norm + row_off, rc, Dv, err)) {
+            if (!run_linear_batch(qkv_ws, outs, qkv_odims, 3, scratch.d_norm + row_off, rc, Dv, dense, stream, err)) {
                 return SPULE_ERR_HIP;
             }
         }
@@ -774,7 +828,7 @@ SpuleStatus NemoChonkVisionTower::encode_image(const SpuleImageInput& img,
         for (int r0 = 0; r0 < Np; r0 += kVisionGemmChunk) {
             const int rc = std::min(kVisionGemmChunk, Np - r0);
             const size_t row_off = static_cast<size_t>(r0) * Dv;
-            if (!dense.single(L.o_proj, d_attn_out + row_off, d_q + row_off, rc, Dv, Dv, err)) {
+            if (!run_linear(L.o_proj, d_attn_out + row_off, d_q + row_off, rc, Dv, Dv, dense, stream, err)) {
                 return SPULE_ERR_HIP;
             }
         }
@@ -788,14 +842,14 @@ SpuleStatus NemoChonkVisionTower::encode_image(const SpuleImageInput& img,
         // SwiGLU FFN in chunks of <= kVisionGemmChunk, fusing residual add + next norm.
         const float* next_norm_w =
             (il + 1u < num_layers_) ? layers_[il + 1u].attn_norm_w : d_pre_mm_norm_w_;
-        const strix_weights mlp_ws[2] = {L.w1, L.w3};
+        const VisionLinear mlp_ws[2] = {L.w1, L.w3};
         const int mlp_odims[2] = {Iv, Iv};
         float* mlp_outs[2] = {d_w1, d_w3};
         for (int r0 = 0; r0 < Np; r0 += mlp_chunk) {
             const int rc = std::min(mlp_chunk, Np - r0);
             const size_t row_off = static_cast<size_t>(r0) * Dv;
-            if (!dense.batch(mlp_ws, mlp_outs, mlp_odims, 2,
-                             scratch.d_norm + row_off, rc, Dv, err)) {
+            if (!run_linear_batch(mlp_ws, mlp_outs, mlp_odims, 2,
+                                  scratch.d_norm + row_off, rc, Dv, dense, stream, err)) {
                 return SPULE_ERR_HIP;
             }
             if (!kernels::launch_silu_mul(d_w1, d_w3, d_w1,
@@ -803,7 +857,7 @@ SpuleStatus NemoChonkVisionTower::encode_image(const SpuleImageInput& img,
                 err = "vision silu_mul failed at layer " + std::to_string(il);
                 return SPULE_ERR_HIP;
             }
-            if (!dense.single(L.w2, d_w1, d_ffn_out, rc, Iv, Dv, err)) {
+            if (!run_linear(L.w2, d_w1, d_ffn_out, rc, Iv, Dv, dense, stream, err)) {
                 return SPULE_ERR_HIP;
             }
             if (next_norm_w != nullptr) {
@@ -855,10 +909,10 @@ SpuleStatus NemoChonkVisionTower::encode_image(const SpuleImageInput& img,
     }
     for (int r0 = 0; r0 < Nm; r0 += kVisionGemmChunk) {
         const int rc = std::min(kVisionGemmChunk, Nm - r0);
-        if (!dense.single(proj_w_in_,
-                          d_merged + static_cast<size_t>(r0) * Dv,
-                          d_mid + static_cast<size_t>(r0) * Dt,
-                          rc, Dv, Dt, err)) {
+        if (!run_linear(proj_w_in_,
+                        d_merged + static_cast<size_t>(r0) * Dv,
+                        d_mid + static_cast<size_t>(r0) * Dt,
+                        rc, Dv, Dt, dense, stream, err)) {
             return SPULE_ERR_HIP;
         }
     }
@@ -868,10 +922,10 @@ SpuleStatus NemoChonkVisionTower::encode_image(const SpuleImageInput& img,
     }
     for (int r0 = 0; r0 < Nm; r0 += kVisionGemmChunk) {
         const int rc = std::min(kVisionGemmChunk, Nm - r0);
-        if (!dense.single(proj_w_out_,
-                          d_mid + static_cast<size_t>(r0) * Dt,
-                          d_embeds_out + static_cast<size_t>(r0) * Dt,
-                          rc, Dt, Dt, err)) {
+        if (!run_linear(proj_w_out_,
+                        d_mid + static_cast<size_t>(r0) * Dt,
+                        d_embeds_out + static_cast<size_t>(r0) * Dt,
+                        rc, Dt, Dt, dense, stream, err)) {
             return SPULE_ERR_HIP;
         }
     }

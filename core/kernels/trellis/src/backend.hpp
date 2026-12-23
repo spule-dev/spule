@@ -1,6 +1,6 @@
 #pragma once
 // Modified by spule-dev (2026): added get_device_weights() internal accessor, the grouped
-// fused_both launch and fused-input completion prologues.
+// fused_both launch, fused-input completion prologues and the per-context fused_both LDS budget.
 // Also included by host-compiler translation units (core/models): keep this header plain C++.
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +18,7 @@ struct DeviceWeights {
     int codebook;
     bool fused_output_capable = false;
     bool fused_both_capable = false;
+    size_t fused_both_lds_budget = 49152;  // kFusedBothLdsBase, or 65536 for an opted-in context
 };
 bool get_device_weights(strix_weights w, DeviceWeights& out);
 // Creation-time probe only; unknown HIP errors propagate to the caller.

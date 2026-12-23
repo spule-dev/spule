@@ -17,6 +17,7 @@ It targets both **single-box setups (`TP=1`)** and **2-node clusters (`TP=2`)** 
 
 - **Native EXL3 (`K=1..8`):** Loads Hugging Face EXL3 safetensors directly via `mmap` with on-the-fly expert-bank packing and custom zero-spill `gfx1151` Wave32 HIP kernels (ROCm 10.1 & ROCm 7.2.4).
 - **NemoChonk-Nano-95B-A7B end-to-end:** Full hybrid trunk (32× Gated DeltaProduct + 8× Sparse MQA/DSA + 28× Latent MoE + 3-stream Hyper-Connections), **1M context**, **Pixtral Vision**, and **embedded MTP** speculative decoding.
+- **NemoChonk-Flash-422B-A24B on two nodes:** The 422B Flash model (40× Gated DeltaProduct + 12× Sparse MQA/DSA, 36× Latent MoE with 512 experts / top-10) runs on `TP=2` with **256k context**, **Vision**, and **3-draft MTP** (requantized to EXL3 by spule's own `spule_exl3_quant`).
 - **Native FP8 KV & on-demand growth:** FP8 KV + DSA indexer cache (`~5.8 KiB/tok` total across all 9 attention/MTP layers) grows dynamically in 8,192-token granules, keeping session forks around `~7 ms` even at `max_context=1048576`.
 - **Fast sampled & greedy MTP:** Device-side `min_p` filtering and exact speculative sampling for `temperature > 0` (matching official model-card defaults without dropping MTP).
 - **Adaptive MTP depth:** Each decode step picks its draft count from the draft confidence and a per-row verify cost table calibrated for `TP=1` and `TP=2`. On `TP=2` both ranks reach the same decision locally, without a per-draft broadcast.
@@ -29,7 +30,7 @@ It targets both **single-box setups (`TP=1`)** and **2-node clusters (`TP=2`)** 
 | Model | Quant | Size / memory | Included | Model cards |
 |---|---|---|---|---|
 | **NemoChonk-Nano-95B-A7B-Preview** (95.2B total / 6.7B active) | EXL3 `sc_4.12bpw` (5-bit head, 6-bit vision) | ~49 GiB download. `TP=1`: 49.1 GiB weights + 4.1 GiB pool. `TP=2`: 25.5 GiB weights + 4.1 GiB pool per node | MTP, Pixtral Vision, 1M context | [mistralai (original)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [turboderp (EXL3)](https://huggingface.co/turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3/tree/sc_4.12bpw) |
-| *WIP:* **NemoChonk-Flash-422B-A24B-Preview** | EXL3 3.0bpw | `TP=2` only | Vision | [mistralai (original)](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) · [Mia-AiLab (EXL3)](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw) |
+| **NemoChonk-Flash-422B-A24B-Preview** (422B total / 24B active) | EXL3 3.0bpw (Mia-AiLab preview quant) + spule EXL3 K4 MTP | ~160 GiB download + 17 GiB vision shard from the original. `TP=2` only: 84.7 GiB weights + 7.3 GiB pool per node | MTP (requantized, see [Running NemoChonk-Flash](#running-nemochonk-flash-tp2)), Vision, 256k context | [mistralai (original)](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) · [Mia-AiLab (EXL3)](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw) |
 
 Key numbers for NemoChonk-Nano (`main` @ `461d7d7`, official sampling defaults `temperature=1.0`, `min_p=0.005`, `mtp_drafts=3`; greedy = `temperature=0.0`):
 
@@ -40,6 +41,20 @@ Key numbers for NemoChonk-Nano (`main` @ `461d7d7`, official sampling defaults `
 | Prefill, cold 25.6k document | `16.71 s` (`1,535 tok/s`) | `62.6 tok/s` | `12.94 s` (`1,982 tok/s`) | `84.5 tok/s` |
 | **Average decode** (all 8 sampled workloads) | | **`60.2 tok/s`** | | **`81.5 tok/s`** |
 | **Peak decode** (warm 25.6k, sampled / greedy) | `0.79 s` / `0.91 s` | `69.5` / `75.1 tok/s` | `0.42 s` / `0.40 s` | **`95.2` / `108.4 tok/s`** |
+
+Key numbers for NemoChonk-Flash on `TP=2` (`main` @ `3654b81`, greedy `temperature=0.0`, `reasoning_effort=low`, `mtp_drafts=3`, `max_context=262144`):
+
+| Workload | `TP=2` TTFT | `TP=2` Decode |
+|---|---:|---:|
+| `short_decode` (44 → 256) | `0.36 s` | `36.9 tok/s` |
+| `code_gen` (61 → 384) | `0.42 s` | `37.4 tok/s` |
+| `cold_8k` (6.4k) | `9.34 s` (`685 tok/s`) | `43.0 tok/s` |
+| `cold_32k` (25.6k) | `37.67 s` (`681 tok/s`) | `40.7 tok/s` |
+| `warm_32k` (25.3k cached) | `1.39 s` | `29.2 tok/s` |
+
+With official sampling defaults (`temperature=1.0`, `min_p=0.005`, `reasoning_effort=high`), real-world chat/code decode runs around **~30–35 tok/s** (`31.0` short German chat, `34.8` Python code gen on `7671c7e`).
+
+> **Flash is a preview.** The weights are Mia-AiLab's 3.0bpw EXL3 preview quant of the Mistral preview model. In German (and likely other non-English) output we see occasional single words in another script (Thai, Hindi, Korean, Chinese) in long answers, also with stricter sampling; Nano does not show this. We believe it comes from the quantization (calibration data), not from spule: tokenizer, chat template and sampling defaults match the model card. Contributions of better quants are welcome.
 
 All workloads, greedy numbers and memory details are under [Benchmarks](#benchmarks) below.
 
@@ -212,6 +227,53 @@ Check that `ibv_devices` lists the `usb4_rdma*` devices on both nodes before sta
 
 ---
 
+### Running NemoChonk-Flash (`TP=2`)
+
+Flash needs both nodes (84.7 GiB weights + 7.3 GiB pool per node; 128 GB machines). The model directory combines three sources, identical on both nodes:
+
+1. All files of [Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw) (~160 GiB, includes `params.json`, `tekken.json` and the original-format MTP layer `model-mtp.safetensors` with MXFP4 experts and BF16 linears).
+2. The vision shard `consolidated-00013-of-00013.safetensors` (~17 GiB) from [mistralai/NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview).
+3. *(Optional, for MTP3)* The MTP layer requantized to EXL3 (experts K4, linears K6; `mtp_linear` stays F16 from `model-mtp.safetensors`) with `./build/rocm10/spule_exl3_quant` (built with `core/`). You can parallelize across both nodes with `--shard 0/2` and `--shard 1/2` (~18 min per node), or skip this step and run with `--mtp-drafts 0`:
+
+```bash
+# GPU encoder, resumable; check compares every unit against the source, merge writes the file spule loads
+./build/rocm10/spule_exl3_quant gpu-self-test
+./build/rocm10/spule_exl3_quant encode --src model-mtp.safetensors --out mtp-rq --gpu
+./build/rocm10/spule_exl3_quant check  --src model-mtp.safetensors --out mtp-rq
+./build/rocm10/spule_exl3_quant merge  --src model-mtp.safetensors --out mtp-rq --file model-mtp-exl3.safetensors
+```
+
+Then add a `spule-model.json` manifest next to the weights:
+
+```json
+{
+  "dialect": "mistral_large5",
+  "params": "params.json",
+  "extra_sources": [
+    { "file": "consolidated-00013-of-00013.safetensors",
+      "include_prefixes": ["vision_encoder.", "patch_merger.", "pre_mm_projector_norm.", "vision_language_adapter."] },
+    { "file": "model-mtp-exl3.safetensors",
+      "include_prefixes": ["mtp_layers."] }
+  ]
+}
+```
+
+Start it like any `TP=2` model, with the context set to 256k:
+
+```bash
+# Node 2 (rank 1 worker):
+spule worker --model /path/to/nemochonk-flash --max-context 262144 --mtp-drafts 3 \
+  --rdma-peer :29500 --disk-cache-dir ~/.cache/spule/snapshots-flash
+
+# Node 1 (rank 0 leader):
+spule serve --model /path/to/nemochonk-flash --host 127.0.0.1 --port 8102 \
+  --world-size 2 --rdma-peer node2:29500 --max-context 262144 --mtp-drafts 3 \
+  --served-model-name nemochonk-flash --prefix-cache-slots 12 \
+  --disk-cache-dir ~/.cache/spule/snapshots-flash --disk-cache-max-gb 64
+```
+
+Loading takes about 3 minutes from a warm page cache. To switch between Nano and Flash, stop the leader first, then the worker, and start the other model the same way (worker first). Use a separate `--disk-cache-dir` per model. `--model-alias <id>` adds a second model ID, so clients can keep one fixed name across a switch.
+
 <a id="benchmarks"></a>
 
 <details>
@@ -254,6 +316,39 @@ Memory footprint for `sc_4.12bpw` (including MTP + Pixtral Vision):
 </details>
 
 <details>
+<summary><strong>Benchmarks (NemoChonk-Flash-422B-A24B EXL3 3.0bpw, <code>TP=2</code>, 256k context)</strong></summary>
+
+Measured end-to-end over HTTP SSE (`spule serve`, ROCm 10.1, `max_context=262144`, `kv_fp8=true`, `mtp_drafts=3`, Vision enabled, 12 cache slots, driver in native framed mode). Single runs.
+
+#### Greedy (`temperature=0.0`, `reasoning_effort=low`), `main` @ `3654b81`
+
+| Workload | `TP=2` TTFT / PP | `TP=2` Decode |
+|---|---:|---:|
+| `short_decode` (44 → 256) | `0.36 s` | `36.9 tok/s` |
+| `code_gen` (61 → 384) | `0.42 s` | `37.4 tok/s` |
+| `cold_8k` (6.4k) | `9.34 s` (`685 tok/s`) | `43.0 tok/s` |
+| `cold_32k` (25.6k) | `37.67 s` (`681 tok/s`) | `40.7 tok/s` |
+| `warm_32k` (25.3k cached) | `1.39 s` | `29.2 tok/s` |
+| `tool_call` (end-to-end) | ok | — |
+
+#### Official model-card defaults (`temperature=1.0`, `top_p=1.0`, `min_p=0.005`, `reasoning_effort=high`)
+
+On `7671c7e` (with the Q1S draft head): `31.0 tok/s` short German chat, `34.8 tok/s` Python code gen. Full breakdown from earlier build `56a4f25` (before Q1S `7671c7e`, +5–8 % MTP decode in core bench, and prefill snapshots in one call `3654b81`, cold 6.4k TTFT −1.8 s):
+
+| Workload | `TP=2` TTFT | `TP=2` Decode |
+|---|---:|---:|
+| Short German chat | — | `27.5 tok/s` |
+| Python code gen | — | `33.1 tok/s` |
+| Cold 6.4k doc | `11.0 s` | — |
+| Cold 25.6k doc | `39.2 s` | — |
+| Warm 25.6k doc | `1.36 s` | — |
+| Multi-turn agent chat (cold → 2 tools / after tool / follow-up) | `11.5 s` / `0.55 s` / `0.44 s` | — |
+
+Memory per node: `84.7 GiB` weights + `7.3 GiB` workspace pool (rank 0); load about 160–200 s. Prefill on `TP=2` is bound by GPU compute and the per-layer AllReduce over USB4 (about 1.16 MB per token); with unequal nodes the slower one sets the pace.
+
+</details>
+
+<details>
 <summary><strong>Architecture &amp; Directory Layout</strong></summary>
 
 `spule` splits the system across a strict token-level C ABI (`core/include/spule_api.h`):
@@ -274,6 +369,7 @@ spule/
 │       ├── spule-server/      # axum OpenAI HTTP/SSE server, minijinja templates, tokenizer, vision prep, prefix/disk cache
 │       └── spule-cli/         # spule serve | worker | bench | inspect
 ├── install.sh                 # Interactive Strix Halo installer (TP=1 and TP=2)
+├── tools/exl3_quant/          # GPU/CPU EXL3 requantizer for Flash MTP
 └── tests/                     # CPU, GPU, RDMA, and offline installer tests
 ```
 
@@ -298,6 +394,7 @@ spule/
 |---|---:|---|
 | `--host` / `--port` | `127.0.0.1` / `8102` | Bind address and port (loopback by default) |
 | `--served-model-name` | derived from dir | Model ID returned by `/v1/models` |
+| `--model-alias` | none | Extra model ID `/v1/models` also lists (repeatable), e.g. a fixed name clients keep when the model behind the server changes |
 | `--max-context` | `32768` | Maximum context length (grows on demand up to this limit) |
 | `--mtp-drafts` | `3` | MTP draft tokens per decode step (`0` disables MTP) |
 | `--kv-fp16` | off (`FP8`) | Use FP16 KV/indexer cache instead of native FP8 |

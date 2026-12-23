@@ -3,10 +3,13 @@
 
 #include "kernels/exl3_embed.hpp"
 
+#include "loader/staged_upload.hpp"
+
 #include <hip/hip_fp16.h>
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 
 namespace spule::kernels {
 
@@ -107,6 +110,30 @@ __global__ __launch_bounds__(GroupSize) void exl3_embed_lookup_kernel(
     }
 }
 
+// One block per (token, 2048-column slice): each thread widens 8 BF16 values to F32.
+__global__ __launch_bounds__(256) void bf16_embed_lookup_kernel(
+    const uint4* __restrict__ table,
+    const uint32_t* __restrict__ d_token_ids,
+    float4* __restrict__ d_out,
+    uint32_t vocab_size,
+    uint32_t hidden8) {
+    const uint32_t tok_pos = blockIdx.x;
+    const uint32_t c8 = blockIdx.y * 256u + threadIdx.x;
+    if (c8 >= hidden8) return;
+    const uint32_t token_id = d_token_ids[tok_pos];
+    float4* dst = d_out + (static_cast<size_t>(tok_pos) * hidden8 + c8) * 2u;
+    if (token_id >= vocab_size) {
+        dst[0] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        dst[1] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    const uint4 w = table[static_cast<size_t>(token_id) * hidden8 + c8];
+    auto lo = [](uint32_t u) { return __uint_as_float(u << 16); };
+    auto hi = [](uint32_t u) { return __uint_as_float(u & 0xFFFF0000u); };
+    dst[0] = make_float4(lo(w.x), hi(w.x), lo(w.y), hi(w.y));
+    dst[1] = make_float4(lo(w.z), hi(w.z), lo(w.w), hi(w.w));
+}
+
 template <int GroupSize>
 hipError_t dispatch_bits(
     const Exl3EmbedGpu& embed,
@@ -150,6 +177,7 @@ Exl3EmbedGpu::~Exl3EmbedGpu() {
 Exl3EmbedGpu::Exl3EmbedGpu(Exl3EmbedGpu&& other) noexcept
     : d_trellis(other.d_trellis),
       d_signs(other.d_signs),
+      d_bf16(other.d_bf16),
       vocab_size(other.vocab_size),
       hidden_size(other.hidden_size),
       groups(other.groups),
@@ -158,6 +186,7 @@ Exl3EmbedGpu::Exl3EmbedGpu(Exl3EmbedGpu&& other) noexcept
       bits(other.bits) {
     other.d_trellis = nullptr;
     other.d_signs = nullptr;
+    other.d_bf16 = nullptr;
     other.vocab_size = 0;
     other.hidden_size = 0;
     other.groups = 0;
@@ -171,6 +200,7 @@ Exl3EmbedGpu& Exl3EmbedGpu::operator=(Exl3EmbedGpu&& other) noexcept {
         release();
         d_trellis = other.d_trellis;
         d_signs = other.d_signs;
+        d_bf16 = other.d_bf16;
         vocab_size = other.vocab_size;
         hidden_size = other.hidden_size;
         groups = other.groups;
@@ -179,6 +209,7 @@ Exl3EmbedGpu& Exl3EmbedGpu::operator=(Exl3EmbedGpu&& other) noexcept {
         bits = other.bits;
         other.d_trellis = nullptr;
         other.d_signs = nullptr;
+        other.d_bf16 = nullptr;
         other.vocab_size = 0;
         other.hidden_size = 0;
         other.groups = 0;
@@ -197,6 +228,10 @@ void Exl3EmbedGpu::release() noexcept {
     if (d_signs) {
         (void)hipFree(d_signs);
         d_signs = nullptr;
+    }
+    if (d_bf16) {
+        (void)hipFree(d_bf16);
+        d_bf16 = nullptr;
     }
     vocab_size = 0;
     hidden_size = 0;
@@ -287,6 +322,55 @@ bool upload_exl3_embed(
     return true;
 }
 
+bool validate_bf16_embed(const loader::TensorView& table, uint32_t vocab_size, uint32_t hidden_size,
+                         std::string& err) {
+    if (table.dtype != loader::DType::BF16 || table.shape.size() != 2 ||
+        table.shape[0] != static_cast<int64_t>(vocab_size) || table.shape[1] != static_cast<int64_t>(hidden_size)) {
+        err = "BF16 embedding: expected BF16 [" + std::to_string(vocab_size) + ", " +
+              std::to_string(hidden_size) + "] for " + table.name;
+        return false;
+    }
+    if (vocab_size == 0u || hidden_size == 0u || (hidden_size % 8u) != 0u) {
+        err = "BF16 embedding: hidden_size must be a positive multiple of 8";
+        return false;
+    }
+    const size_t bytes = static_cast<size_t>(vocab_size) * hidden_size * sizeof(uint16_t);
+    if (table.nbytes != bytes || table.data == nullptr) {
+        err = "BF16 embedding: tensor byte size mismatch for " + table.name;
+        return false;
+    }
+    return true;
+}
+
+bool upload_bf16_embed(
+    const loader::TensorView& table,
+    uint32_t vocab_size,
+    uint32_t hidden_size,
+    hipStream_t stream,
+    Exl3EmbedGpu& out,
+    std::string& err) {
+    if (!validate_bf16_embed(table, vocab_size, hidden_size, err)) return false;  // `out` stays intact
+    out.release();
+    const size_t bytes = static_cast<size_t>(vocab_size) * hidden_size * sizeof(uint16_t);
+    hipError_t rc = hipMalloc(&out.d_bf16, bytes);
+    // Through the pinned bounce buffers, so the mapped table can be dropped afterwards.
+    std::string up_err;
+    if (rc == hipSuccess &&
+        !loader::staged_uploader().copy(out.d_bf16, table.data, bytes, stream, up_err)) {
+        rc = hipErrorUnknown;
+    }
+    if (rc == hipSuccess) rc = hipStreamSynchronize(stream);
+    if (rc != hipSuccess) {
+        (void)hipStreamSynchronize(stream);
+        out.release();
+        err = std::string("upload_bf16_embed: ") + (up_err.empty() ? hipGetErrorString(rc) : up_err);
+        return false;
+    }
+    out.vocab_size = vocab_size;
+    out.hidden_size = hidden_size;
+    return true;
+}
+
 hipError_t launch_exl3_embed_lookup(
     const Exl3EmbedGpu& embed,
     const uint32_t* d_token_ids,
@@ -295,6 +379,17 @@ hipError_t launch_exl3_embed_lookup(
     hipStream_t stream) {
     if (n_tokens == 0) {
         return hipSuccess;
+    }
+    if (embed.d_bf16) {
+        if (!d_token_ids || !d_out || (embed.hidden_size % 8u) != 0u ||
+            (reinterpret_cast<uintptr_t>(d_out) & 15u) != 0u) {
+            return hipErrorInvalidValue;
+        }
+        const uint32_t hidden8 = embed.hidden_size / 8u;
+        bf16_embed_lookup_kernel<<<dim3(n_tokens, (hidden8 + 255u) / 256u), dim3(256), 0, stream>>>(
+            reinterpret_cast<const uint4*>(embed.d_bf16), d_token_ids, reinterpret_cast<float4*>(d_out),
+            embed.vocab_size, hidden8);
+        return hipGetLastError();
     }
     if (!embed.d_trellis || !embed.d_signs || !d_token_ids || !d_out || embed.groups == 0u) {
         return hipErrorInvalidValue;

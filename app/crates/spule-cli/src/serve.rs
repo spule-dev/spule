@@ -168,6 +168,10 @@ pub struct ServeArgs {
     /// Model id reported by /v1/models (default: from the model directory)
     #[arg(long)]
     pub served_model_name: Option<String>,
+    /// Extra model id /v1/models also reports (repeatable), e.g. a fixed name clients keep
+    /// when the model behind the server changes
+    #[arg(long = "model-alias", value_name = "ID")]
+    pub model_aliases: Vec<String>,
     /// Saved session states for prompt-prefix reuse (0 disables the cache)
     #[arg(long, default_value_t = 8)]
     pub prefix_cache_slots: usize,
@@ -318,6 +322,18 @@ pub fn run(args: ServeArgs) -> Result<(), String> {
         .served_model_name
         .clone()
         .unwrap_or_else(|| args.engine.model_name(&files.name));
+    let mut aliases: Vec<String> = Vec::new();
+    for a in &args.model_aliases {
+        if a.is_empty() || a.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(format!("invalid --model-alias '{a}'"));
+        }
+        if *a != name && !aliases.contains(a) {
+            aliases.push(a.clone());
+        }
+    }
+    if !aliases.is_empty() {
+        log_line(&format!("model aliases: {}", aliases.join(", ")));
+    }
 
     let mut default_kwargs = Map::new();
     if let Some(effort) = &args.reasoning_effort {
@@ -381,6 +397,7 @@ pub fn run(args: ServeArgs) -> Result<(), String> {
         prompts,
         ServerConfig {
             model_name: name.clone(),
+            model_aliases: aliases,
             defaults: files.defaults,
             eos: files.eos,
             default_kwargs,

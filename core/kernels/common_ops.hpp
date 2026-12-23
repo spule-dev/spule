@@ -123,9 +123,12 @@ bool launch_hc_write_read_rmsnorm_pair(float* streams,
                                        float eps,
                                        hipStream_t stream);
 
+// Widest hidden size of the BF16 hyper-connection stream kernels (256 threads x 6 float4).
+inline constexpr int kHcBf16MaxHidden = 6144;
+
 // BF16 wide-residual stream variants (residual_in_fp32=false) for prefill bandwidth reduction.
 // All HC mixing, writing, reading, and RMSNorm stay in FP32 registers; only streams [n_tokens, 3, d]
-// are stored in BF16 (half the DRAM traffic). Requires (d & 7) == 0, d <= 4096, 16B alignment.
+// are stored in BF16 (half the DRAM traffic). Requires (d & 7) == 0, d <= kHcBf16MaxHidden, 16B alignment.
 bool launch_hc_init_streams_bf16(const float* x,
                                  uint16_t* streams_bf16,
                                  int n_tokens,

@@ -56,6 +56,9 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub model_name: String,
+    /// Further ids /v1/models reports for the same model (e.g. a fixed name clients keep
+    /// while the model behind it changes). Responses echo an alias the request named.
+    pub model_aliases: Vec<String>,
     /// Sampling for fields a request leaves out (from `generation_config.json`).
     pub defaults: SamplingParams,
     /// Token ids that end generation.
@@ -77,6 +80,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             model_name: String::new(),
+            model_aliases: Vec::new(),
             defaults: SamplingParams::greedy(),
             eos: Vec::new(),
             default_kwargs: Map::new(),
@@ -239,6 +243,7 @@ async fn health(State(app): State<Arc<AppState>>) -> Response {
         EngineState::Ready => Json(json!({
             "status": "ok",
             "model": app.config.model_name,
+            "aliases": app.config.model_aliases,
             "max_context": app.engine.info().map(|i| i.max_context),
             "vision": vision_enabled(&app),
             "busy": st.busy,
@@ -309,13 +314,20 @@ async fn queue(State(app): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
-fn model_object(app: &AppState) -> Value {
+fn is_alias(app: &AppState, id: &str) -> bool {
+    app.config.model_aliases.iter().any(|a| a == id)
+}
+
+fn model_object(app: &AppState, id: &str) -> Value {
     let mut m = json!({
-        "id": app.config.model_name,
+        "id": id,
         "object": "model",
         "created": app.started,
         "owned_by": "spule",
     });
+    if id != app.config.model_name {
+        m["root"] = json!(app.config.model_name);
+    }
     if let Some(info) = app.engine.info() {
         m["max_model_len"] = json!(info.max_context);
         m["vision"] = json!(info.has_vision && app.prompts.vision().is_some());
@@ -324,12 +336,16 @@ fn model_object(app: &AppState) -> Value {
 }
 
 async fn list_models(State(app): State<Arc<AppState>>) -> Json<Value> {
-    Json(json!({ "object": "list", "data": [model_object(&app)] }))
+    let data: Vec<Value> = std::iter::once(&app.config.model_name)
+        .chain(app.config.model_aliases.iter())
+        .map(|id| model_object(&app, id))
+        .collect();
+    Json(json!({ "object": "list", "data": data }))
 }
 
 async fn get_model(State(app): State<Arc<AppState>>, Path(model): Path<String>) -> Response {
-    if model == app.config.model_name {
-        Json(model_object(&app)).into_response()
+    if model == app.config.model_name || is_alias(&app, &model) {
+        Json(model_object(&app, &model)).into_response()
     } else {
         ApiError::model_not_found(format!("model '{model}' does not exist")).into_response()
     }
@@ -469,7 +485,11 @@ async fn chat(app: Arc<AppState>, body: Bytes, priority: Option<Priority>) -> Re
     let meta = ResponseMeta {
         id: random_id("chatcmpl-", 24),
         created: unix_now(),
-        model: app.config.model_name.clone(),
+        model: req
+            .model
+            .as_deref()
+            .filter(|m| is_alias(&app, m))
+            .map_or_else(|| app.config.model_name.clone(), str::to_owned),
     };
     let job = app
         .engine

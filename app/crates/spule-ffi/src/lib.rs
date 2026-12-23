@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
 
 pub const SPULE_API_VERSION_MAJOR: u32 = 0;
-pub const SPULE_API_VERSION_MINOR: u32 = 4;
+pub const SPULE_API_VERSION_MINOR: u32 = 5;
 pub const SPULE_API_VERSION_PATCH: u32 = 0;
 pub const SPULE_API_VERSION: u32 =
     (SPULE_API_VERSION_MAJOR << 16) | (SPULE_API_VERSION_MINOR << 8) | SPULE_API_VERSION_PATCH;
@@ -251,6 +251,14 @@ extern "C" {
     pub fn spule_session_reset(session: *mut SpuleSession) -> i32;
     pub fn spule_session_reserve(session: *mut SpuleSession, n_tokens: usize) -> i32;
     pub fn spule_session_destroy(session: *mut SpuleSession);
+    pub fn spule_session_arm_prefix_forks(
+        engine: *mut SpuleEngine,
+        session: *mut SpuleSession,
+        at: *const u32,
+        n_at: usize,
+        out: *mut *mut SpuleSession,
+    ) -> i32;
+    pub fn spule_session_ready(session: *const SpuleSession) -> i32;
 
     pub fn spule_session_save(
         session: *const SpuleSession,
@@ -600,6 +608,39 @@ impl Engine {
             ptr,
         })
     }
+
+    /// Most prefix forks one call arms.
+    pub const MAX_PREFIX_FORKS: usize = 4;
+
+    /// New sessions that the next prefill of `src` fills with its state after `at[i]` of that
+    /// call's tokens (ascending, each below its token count); see
+    /// `spule_session_arm_prefix_forks`. Check [`Session::ready`] after that prefill.
+    pub fn arm_prefix_forks(&self, src: &mut Session, at: &[u32]) -> Result<Vec<Session>, Status> {
+        if !Arc::ptr_eq(&self.inner, &src.engine) || at.is_empty() || at.len() > Self::MAX_PREFIX_FORKS {
+            return Err(Status::InvalidArg);
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = [ptr::null_mut::<SpuleSession>(); Self::MAX_PREFIX_FORKS];
+        Status::from_raw(unsafe {
+            spule_session_arm_prefix_forks(
+                guard.ptr.as_ptr(),
+                src.ptr.as_ptr(),
+                at.as_ptr(),
+                at.len(),
+                out.as_mut_ptr(),
+            )
+        })
+        .into_result()?;
+        let mut sessions = Vec::with_capacity(at.len());
+        for p in out.iter().take(at.len()) {
+            let ptr = NonNull::new(*p).ok_or(Status::Internal)?;
+            sessions.push(Session {
+                engine: Arc::clone(&self.inner),
+                ptr,
+            });
+        }
+        Ok(sessions)
+    }
 }
 
 pub struct Session {
@@ -610,6 +651,12 @@ pub struct Session {
 unsafe impl Send for Session {}
 
 impl Session {
+    /// False for an armed prefix fork whose prefill has not completed (or failed).
+    pub fn ready(&self) -> bool {
+        let _guard = self.engine.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { spule_session_ready(self.ptr.as_ptr()) != 0 }
+    }
+
     /// Writes this session's state as snapshot `key` (in the background); returns the size of
     /// rank 0's file.
     pub fn save(&self, key: &SnapshotKey, meta: &[u8]) -> Result<u64, Status> {

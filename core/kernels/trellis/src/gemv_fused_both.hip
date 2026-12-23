@@ -1,6 +1,7 @@
 // Literal independent prototype b79f058; see reports/runtime-v15-candidate.md.
 // Modified by spule-dev (2026): added 2-phase SaddrLane prefetch, K=2..8, Rows=1..4 multi-row support,
-// flattened multi-row prologue with overlapped first-tile prefetch, and grouped launch (both_group).
+// flattened multi-row prologue with overlapped first-tile prefetch, grouped launch (both_group), and the
+// opt-in 64 KiB LDS probe.
 #include "gemv_fused_both.hpp"
 #include "fused_both_policy.hpp"
 #include "packed_decoder.hpp"
@@ -177,9 +178,10 @@ __global__ __launch_bounds__(1024) void both_group(GroupArgs args) {
 const void* direct_function() { return reinterpret_cast<const void*>(both<5,Mode::Direct,1>); }
 }
 namespace strix_trellis {
-hipError_t query_fused_both_resources(size_t shared,bool* supported) {
+hipError_t query_fused_both_resources(size_t shared,bool* supported,bool* wide) {
     if(!supported) return hipErrorInvalidValue;
     *supported=false;
+    if(wide) *wide=false;
     struct Entry { const void* fn; size_t static_bytes; };
     const Entry fns[]={
         #define FB_ENTRY(B, R) { reinterpret_cast<const void*>(fused_both::both<B,fused_both::Mode::Direct,R>), fused_both_static_bytes(R) }
@@ -191,21 +193,31 @@ hipError_t query_fused_both_resources(size_t shared,bool* supported) {
         #undef FBG_ENTRY
         #undef FB_ENTRY
     };
+    bool all_wide=true;
     for(const Entry& entry : fns) {
         bool ok=false;
         hipError_t e=probe_fused_both_image<hipError_t,hipFuncAttributes>(shared,&ok,
             hipSuccess,hipErrorInvalidValue,entry.fn,hipFuncGetAttributes,entry.static_bytes);
         if(e!=hipSuccess) return e;
         if(!ok) return hipSuccess;
+        if(wide && all_wide) {
+            bool ok_wide=false;
+            e=probe_fused_both_image<hipError_t,hipFuncAttributes>(shared,&ok_wide,
+                hipSuccess,hipErrorInvalidValue,entry.fn,hipFuncGetAttributes,entry.static_bytes,
+                kFusedBothLdsWide);
+            if(e!=hipSuccess) return e;
+            all_wide=ok_wide;
+        }
     }
     *supported=true;
+    if(wide) *wide=all_wide;
     return hipSuccess;
 }
 hipError_t launch_fused_both_trusted(const DeviceWeights& w,const float* x,float* y,
     int rows,bool prefer_wmma,hipStream_t stream,float alpha,float beta) {
     FusedBothLayout layout{};
     if(!fused_both_layout(w.input,w.output,w.bits,w.codebook,rows,prefer_wmma,
-        w.fused_both_capable,w.trellis,x,w.suh,w.svh,w.bias,y,layout))
+        w.fused_both_capable,w.trellis,x,w.suh,w.svh,w.bias,y,layout,w.fused_both_lds_budget))
         return hipErrorInvalidValue;
     #define RUN_FB(B, R) case B: fused_both::both<B,fused_both::Mode::Direct,R><<<layout.blocks,1024,layout.dynamic_bytes,stream>>>(w.trellis,x,w.suh,w.svh,w.bias,y,nullptr,nullptr,nullptr,w.input,w.output,alpha,beta); break
     #define DISPATCH_FB_ROW(R) \
@@ -230,6 +242,7 @@ bool fused_both_group_eligible(const DeviceWeights* const* w,float* const* y,int
     if(!w || !y || count<1 || count>kFusedBothGroupMax || rows<1 || rows>4 ||
        !fused_both_aligned(x,4) || !w[0]) return false;
     const int input=w[0]->input, bits=w[0]->bits;
+    size_t lds_budget=w[0]->fused_both_lds_budget;
     if(bits<2 || bits>8 || input<1024 || input>8192 || (input%128)!=0) return false;
     for(int i=0;i<count;++i) {
         if(!w[i]) return false;
@@ -239,8 +252,9 @@ bool fused_both_group_eligible(const DeviceWeights* const* w,float* const* y,int
            !fused_both_aligned(d.trellis,4) || !fused_both_aligned(y[i],4) ||
            !fused_both_aligned(d.suh,2) || !fused_both_aligned(d.svh,2) ||
            (d.bias && !fused_both_aligned(d.bias,4))) return false;
+        if(d.fused_both_lds_budget<lds_budget) lds_budget=d.fused_both_lds_budget;
     }
-    return fused_both_lds_fits(input,rows);
+    return fused_both_lds_fits(input,rows,lds_budget);
 }
 hipError_t launch_fused_both_group(const DeviceWeights* const* w,float* const* y,int count,
     const float* x,int rows,hipStream_t stream) {

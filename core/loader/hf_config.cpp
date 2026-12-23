@@ -8,6 +8,7 @@
 #include <limits>
 
 #include "loader/json_lite.hpp"
+#include "loader/model_manifest.hpp"
 
 namespace spule::loader {
 
@@ -115,6 +116,65 @@ void parse_quant_object(const JsonValue& q, QuantizationConfig& out) {
 
 }  // namespace
 
+namespace detail {
+
+bool apply_preprocessor_config(const std::filesystem::path& root, HfModelConfig& out, std::string& err) {
+    namespace fs = std::filesystem;
+    // Optional preprocessor_config.json overrides CLIP default normalization stats
+    // and longest_edge if present (matches Rust modeldir.rs precedence).
+    const fs::path pp_path = root / "preprocessor_config.json";
+    std::error_code pp_ec;
+    if (fs::is_regular_file(pp_path, pp_ec) && !pp_ec) {
+        JsonValue pp;
+        if (!parse_json_file(pp_path.string(), pp, err)) {
+            return false;
+        }
+        if (!pp.is_object()) {
+            err = "preprocessor_config.json root must be a JSON object";
+            return false;
+        }
+        auto parse_rgb = [&](const JsonValue* arr, const char* key, float dst[3]) -> bool {
+            if (!arr || arr->is_null()) return true;
+            if (!arr->is_array() || arr->as_array().size() != 3) {
+                err = std::string("preprocessor_config.json: ") + key +
+                      " must be an array of 3 numbers";
+                return false;
+            }
+            const auto& items = arr->as_array();
+            float tmp[3]{};
+            for (size_t i = 0; i < 3; ++i) {
+                if (!items[i].is_number()) {
+                    err = std::string("preprocessor_config.json: ") + key +
+                          " element must be a number";
+                    return false;
+                }
+                const float f = static_cast<float>(items[i].as_double(0.0));
+                if (!std::isfinite(f)) {
+                    err = std::string("preprocessor_config.json: ") + key +
+                          " element must be finite";
+                    return false;
+                }
+                tmp[i] = f;
+            }
+            for (size_t i = 0; i < 3; ++i) dst[i] = tmp[i];
+            return true;
+        };
+        if (!parse_rgb(pp.get("image_mean"), "image_mean", out.vision_image_mean) ||
+            !parse_rgb(pp.get("image_std"), "image_std", out.vision_image_std)) {
+            return false;
+        }
+        if (const JsonValue* sz = pp.get("size"); sz && sz->is_object()) {
+            const uint32_t le = clamp_u32(sz->get_int("longest_edge", 0));
+            if (le > 0) {
+                out.vision_image_size = le;
+            }
+        }
+    }
+    return true;
+}
+
+}  // namespace detail
+
 bool parse_hybrid_layer_pattern(
     const std::string& pattern,
     std::vector<LayerSpec>& out,
@@ -170,6 +230,28 @@ bool load_hf_config(const std::string& model_dir, HfModelConfig& out, std::strin
     }
     if (!cfg.is_object()) {
         err = "config.json root must be a JSON object";
+        return false;
+    }
+
+    ModelManifest manifest;
+    if (!load_model_manifest(model_dir, manifest, err)) {
+        return false;
+    }
+    const std::string cfg_model_type = cfg.get_string("model_type");
+    if (manifest.dialect == "nemochonk" && cfg_model_type == "mistral_large5") {
+        err = "spule-model.json selects dialect nemochonk but config.json model_type is \"mistral_large5\"";
+        return false;
+    }
+    if (manifest.dialect == "mistral_large5" || cfg_model_type == "mistral_large5") {
+        if (cfg_model_type != "mistral_large5") {
+            err = "spule-model.json selects dialect mistral_large5 but config.json model_type is \"" +
+                  cfg_model_type + "\"";
+            return false;
+        }
+        return detail::parse_mistral_large5(root, cfg, manifest.params_file, out, err);
+    }
+    if (!manifest.params_file.empty() || !manifest.extra_sources.empty()) {
+        err = "spule-model.json: params and extra_sources are only supported for dialect mistral_large5";
         return false;
     }
 
@@ -302,55 +384,8 @@ bool load_hf_config(const std::string& model_dir, HfModelConfig& out, std::strin
             get_bool_either(cfg, *vis, "add_pre_mm_projector_layer_norm", true);
         out.adapter_bias = get_bool_either(cfg, *vis, "adapter_bias", false);
 
-        // Optional preprocessor_config.json overrides CLIP default normalization stats
-        // and longest_edge if present (matches Rust modeldir.rs precedence).
-        const fs::path pp_path = root / "preprocessor_config.json";
-        std::error_code pp_ec;
-        if (fs::is_regular_file(pp_path, pp_ec) && !pp_ec) {
-            JsonValue pp;
-            if (!parse_json_file(pp_path.string(), pp, err)) {
-                return false;
-            }
-            if (!pp.is_object()) {
-                err = "preprocessor_config.json root must be a JSON object";
-                return false;
-            }
-            auto parse_rgb = [&](const JsonValue* arr, const char* key, float dst[3]) -> bool {
-                if (!arr || arr->is_null()) return true;
-                if (!arr->is_array() || arr->as_array().size() != 3) {
-                    err = std::string("preprocessor_config.json: ") + key +
-                          " must be an array of 3 numbers";
-                    return false;
-                }
-                const auto& items = arr->as_array();
-                float tmp[3]{};
-                for (size_t i = 0; i < 3; ++i) {
-                    if (!items[i].is_number()) {
-                        err = std::string("preprocessor_config.json: ") + key +
-                              " element must be a number";
-                        return false;
-                    }
-                    const float f = static_cast<float>(items[i].as_double(0.0));
-                    if (!std::isfinite(f)) {
-                        err = std::string("preprocessor_config.json: ") + key +
-                              " element must be finite";
-                        return false;
-                    }
-                    tmp[i] = f;
-                }
-                for (size_t i = 0; i < 3; ++i) dst[i] = tmp[i];
-                return true;
-            };
-            if (!parse_rgb(pp.get("image_mean"), "image_mean", out.vision_image_mean) ||
-                !parse_rgb(pp.get("image_std"), "image_std", out.vision_image_std)) {
-                return false;
-            }
-            if (const JsonValue* sz = pp.get("size"); sz && sz->is_object()) {
-                const uint32_t le = clamp_u32(sz->get_int("longest_edge", 0));
-                if (le > 0) {
-                    out.vision_image_size = le;
-                }
-            }
+        if (!detail::apply_preprocessor_config(root, out, err)) {
+            return false;
         }
     }
 

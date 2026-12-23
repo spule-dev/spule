@@ -41,6 +41,7 @@ struct MqaLayerWeights {
     float* idx_k_norm_w = nullptr;
     float* idx_k_norm_b = nullptr;
     uint16_t* idx_wq_b_f16 = nullptr;
+    strix_weights idx_wq_b = nullptr;  // EXL3 (NemoChonk-Flash), replicated; set instead of idx_wq_b_f16
     uint16_t* idx_wk_f16 = nullptr;
     uint16_t* idx_wproj_f16 = nullptr;
 };
@@ -100,10 +101,16 @@ struct MtpWeights {
     float* pre_fc_norm_embed = nullptr;  // [D]
     float* pre_fc_norm_hidden = nullptr; // [D]
     strix_weights fc = nullptr;          // [2*D -> D]
+    // NemoChonk-Flash keeps fc unquantized: F16 [D, local 2*D/tp] (this rank's input columns),
+    // set instead of fc. Its EXL3 requant clips the outliers of the hidden half (cos 0.94 at K6).
+    uint16_t* fc_f16 = nullptr;
     float* attn_norm = nullptr;          // [D]
     MqaLayerWeights mqa;
     float* ffn_norm = nullptr;           // [D]
     bool is_moe = false;
+    // NemoChonk-Flash: the MoE is a plain FFN MoE (router + routed experts on the ffn_norm output);
+    // NemoChonk routes on the pre-attention shortcut input.
+    bool moe_on_ffn_input = false;
     strix_weights dense_w1 = nullptr;
     strix_weights dense_w2 = nullptr;
     MoeLayerWeights moe;
@@ -204,6 +211,19 @@ public:
                              std::unique_ptr<NemoChonkSession>& out,
                              std::string& err);
     SpuleStatus reset_session(NemoChonkSession& session, std::string& err);
+
+    // Prefix snapshots inside one prefill (instead of splitting the prefill there): out[i]
+    // becomes the state of `src` after at[i] more tokens of its next prefill call. at must be
+    // strictly ascending; that call must pass more than at.back() tokens. Until that prefill
+    // succeeds the new sessions are poisoned. They stay so if src changes before it (a decode,
+    // a reset) or that prefill fails; destroying src or one of them disarms all. Needs the MTP
+    // layer (its chunk hidden buffer supplies last_hidden), else SPULE_ERR_NOT_IMPLEMENTED.
+    SpuleStatus arm_prefix_forks(NemoChonkSession& src,
+                                 const uint32_t* at,
+                                 size_t n_at,
+                                 std::vector<std::unique_ptr<NemoChonkSession>>& out,
+                                 std::string& err);
+    static constexpr size_t kMaxPrefixForks = 4;
 
     // Ends a session (instead of destroying it directly): its device buffers are parked
     // for the next create/fork, which then skips hipMalloc, or freed when the pool is full
@@ -375,6 +395,8 @@ private:
         }
     };
 
+    // MTP fc over d_mtp_concat_ -> d_mtp_x_ (rows tokens): EXL3, or F16 for Flash.
+    bool run_mtp_fc(int rows, std::string& err);
     bool run_dense_exl3(strix_weights w,
                         const float* d_in,
                         float* d_out,
@@ -385,6 +407,9 @@ private:
                         bool allow_plan = true,
                         float beta = 0.0f,
                         bool on_aux = false);
+
+    // Indexer query projection [rows, D] (d_tmp_d_) -> [rows, heads * head_dim] (d_idx_q_), F16 or EXL3.
+    bool run_idx_q_proj(const MqaLayerWeights& w, int rows, std::string& err);
 
     bool all_reduce_pair_checked(float* a,
                                  size_t na,
@@ -530,6 +555,21 @@ private:
                              size_t n_img_spans = 0,
                              size_t chunk_off = 0);
 
+    // SPULE_DUMP_DIR (debug aid for the CPU parity reference tests/cpu/flash_reference.cpp): each
+    // eager prefill chunk writes its per-block hidden states, the inputs a block replay needs
+    // (streams, normed inputs, MoE routing) and the logits of its last rows as raw float32 files
+    // plus an index.tsv into <dir>/r<rank>/c<seq>_p<pos0>_n<n_tokens>/. SPULE_DUMP_BLOCKS=N keeps
+    // the per-block files to the first N blocks.
+    bool dump_begin(int pos0, int n_tokens, std::string& err);
+    bool dump_host(const std::string& tag, const float* host, int rows, int cols,
+                   int row0, int col0, std::string& err);
+    bool dump_rows(const std::string& tag, const float* d_src, int rows, int cols,
+                   int row0, int col0, std::string& err);
+    bool dump_streams(const std::string& tag, bool bf16, int n_tokens, int pos0, std::string& err);
+    bool dump_routing(const std::string& pfx, int n_tokens, int pos0, std::string& err);
+    bool dump_chunk_logits(int pos0, int n_tokens, std::string& err);
+    bool dump_chunk_meta(int pos0, int n_tokens, bool bf16_streams, std::string& err);
+
     // Pieces of the prefill trunk shared by forward_trunk_chunk and forward_trunk_dmb.
     bool trunk_prologue(const uint32_t* host_tokens,
                         int n_tokens,
@@ -549,7 +589,12 @@ private:
                              NemoChonkSession& session,
                              int n_tokens,
                              bool record_gdp_steps,
-                             std::string& err);
+                             std::string& err,
+                             int abs_pos0 = -1);
+    // Copies this layer's GDP conv/ssm state of `src` into every armed prefix fork at `pos`.
+    bool capture_gdp_state(const TrunkLayer& L, const NemoChonkSession& src, uint32_t pos,
+                           std::string& err);
+    bool finalize_prefix_forks(NemoChonkSession& session, std::string& err);
 
     // Dual micro-batch TP prefill: a chunk is split into two micro-batches that run one
     // AllReduce apart on two streams, so each one's AllReduce overlaps the other's compute.
@@ -867,6 +912,14 @@ private:
     bool dmb_enabled_ = false;
     bool dmb_reference_ = false;
     bool prefill_trace_ = false;
+    // SPULE_DUMP_DIR state (see dump_begin): root directory, chunk counter, current chunk directory
+    // (empty when the chunk is not dumped) and a device buffer for the dumped logits rows.
+    std::string dump_dir_;
+    int dump_blocks_ = -1;  // SPULE_DUMP_BLOCKS, -1 = every block
+    uint32_t dump_seq_ = 0;
+    std::string dump_cur_;
+    float* d_dump_logits_ = nullptr;
+    bool dump_gdp_bf16_ = false;  // a GDP block of the dumped chunk ran its projections in BF16
     // SPULE_PREFILL_TRACE: GPU time of the dual micro-batch steps (timing events, read per chunk).
     std::vector<hipEvent_t> trace_ev_;
     size_t trace_ev_used_ = 0;
@@ -993,6 +1046,21 @@ private:
     size_t gdp_ssm_stride_floats_ = 0;
     size_t gdp_ssm_base_floats_ = 0;
     size_t gdp_blob_bytes_ = 0;
+
+    // Armed prefix forks (arm_prefix_forks): `pos` is the absolute position, set when the
+    // prefill of armed_src_ starts; gdp_caps_live_ is true only inside that prefill.
+    struct PrefixFork {
+        uint32_t at = 0;
+        uint32_t pos = 0;
+        NemoChonkSession* dst = nullptr;
+        bool hidden_done = false;
+    };
+    const NemoChonkSession* armed_src_ = nullptr;
+    uint32_t armed_pos0_ = 0;
+    bool armed_pending_ = false;
+    std::vector<PrefixFork> armed_forks_;
+    bool gdp_caps_live_ = false;
+    void disarm_prefix_forks() noexcept;
 
     // Released sessions whose device buffers the next create/fork reuses (see release_session).
     // Two cover a request's evict-then-fork pairs. Sessions with KV caches past

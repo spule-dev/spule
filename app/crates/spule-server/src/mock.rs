@@ -34,6 +34,8 @@ pub const PREFILL_CHUNK: usize = 64;
 pub struct MockStats {
     pub sessions_created: usize,
     pub forks: usize,
+    /// Prefix forks armed (MockBackend::prefix_forks).
+    pub prefix_forks: usize,
     pub resets: usize,
     /// Token count of every completed prefill call, in order.
     pub prefills: Vec<usize>,
@@ -154,6 +156,9 @@ struct MockState {
     rng_seed: u64,
 }
 
+/// A prefix fork's state, filled by the source session's next prefill.
+type ForkFill = Arc<Mutex<Option<MockState>>>;
+
 #[derive(Debug, Clone)]
 struct MockFile {
     meta: Vec<u8>,
@@ -174,7 +179,30 @@ pub struct MockSession {
     rng_seed: u64,
     /// A prefill was cancelled midway: part of it is in the session, without logits.
     interrupted: bool,
+    /// Prefix forks armed on this session for its next prefill: (tokens into it, slot).
+    armed: Vec<(usize, ForkFill)>,
+    /// Set for a prefix fork: its state once the source's prefill filled it.
+    fill: Option<ForkFill>,
     stats: Arc<Mutex<MockStats>>,
+}
+
+impl MockSession {
+    /// The state this session stands for (a prefix fork's filled state, if it is one).
+    fn state(&self) -> MockState {
+        if let Some(st) = self.fill.as_ref().and_then(|f| f.lock().unwrap().clone()) {
+            return st;
+        }
+        MockState {
+            history: self.history.clone(),
+            images: self.images.clone(),
+            pending_token: self.pending_token,
+            pending_logits: self.pending_logits,
+            plan: self.plan.clone(),
+            cursor: self.cursor,
+            rng_seeded: self.rng_seeded,
+            rng_seed: self.rng_seed,
+        }
+    }
 }
 
 impl Drop for MockSession {
@@ -199,6 +227,8 @@ pub struct MockBackend {
     pub stats: Arc<Mutex<MockStats>>,
     /// Snapshot files (None: the backend has none).
     pub disk: Option<Arc<Mutex<MockDisk>>>,
+    /// Supports arm_prefix_forks (snapshots inside one prefill).
+    pub prefix_forks: bool,
 }
 
 impl MockBackend {
@@ -214,6 +244,7 @@ impl MockBackend {
             faults: Arc::new(Mutex::new(MockFaults::default())),
             stats: Arc::new(Mutex::new(MockStats::default())),
             disk: None,
+            prefix_forks: false,
         }
     }
 
@@ -247,6 +278,8 @@ impl MockBackend {
             rng_seeded: false,
             rng_seed: 0,
             interrupted: false,
+            armed: Vec::new(),
+            fill: None,
             stats: Arc::clone(&self.stats),
         })
     }
@@ -290,14 +323,15 @@ impl Backend for MockBackend {
         let injected = self.faults.lock().unwrap().fork.take();
         let mut s = self.allocate(injected)?;
         self.stats.lock().unwrap().forks += 1;
-        s.history = src.history.clone();
-        s.images = src.images.clone();
-        s.pending_token = src.pending_token;
-        s.pending_logits = src.pending_logits;
-        s.plan = src.plan.clone();
-        s.cursor = src.cursor;
-        s.rng_seeded = src.rng_seeded;
-        s.rng_seed = src.rng_seed;
+        let st = src.state();
+        s.history = st.history;
+        s.images = st.images;
+        s.pending_token = st.pending_token;
+        s.pending_logits = st.pending_logits;
+        s.plan = st.plan;
+        s.cursor = st.cursor;
+        s.rng_seeded = st.rng_seeded;
+        s.rng_seed = st.rng_seed;
         s.interrupted = src.interrupted;
         Ok(s)
     }
@@ -313,11 +347,33 @@ impl Backend for MockBackend {
         Ok(())
     }
 
+    fn arm_prefix_forks(&mut self, src: &mut MockSession, at: &[u32]) -> Result<Option<Vec<MockSession>>, BackendError> {
+        if !self.prefix_forks {
+            return Ok(None);
+        }
+        src.armed.clear();
+        let mut forks = Vec::with_capacity(at.len());
+        for &a in at {
+            let mut f = self.allocate(None)?;
+            let slot: ForkFill = Arc::new(Mutex::new(None));
+            f.fill = Some(Arc::clone(&slot));
+            src.armed.push((a as usize, slot));
+            forks.push(f);
+        }
+        self.stats.lock().unwrap().prefix_forks += at.len();
+        Ok(Some(forks))
+    }
+
+    fn session_ready(&self, s: &MockSession) -> bool {
+        s.fill.as_ref().is_none_or(|f| f.lock().unwrap().is_some())
+    }
+
     fn reset_session(&mut self, s: &mut MockSession) -> Result<(), BackendError> {
         if let Some(err) = self.faults.lock().unwrap().reset.take() {
             return Err(err);
         }
         self.stats.lock().unwrap().resets += 1;
+        s.armed.clear();
         s.history.clear();
         s.images.clear();
         s.pending_token = None;
@@ -331,6 +387,7 @@ impl Backend for MockBackend {
     }
 
     fn prefill(&mut self, s: &mut MockSession, tokens: &[u32], cancel: &AtomicU8) -> Result<(), BackendError> {
+        let armed = std::mem::take(&mut s.armed);
         check_cancel(cancel)?;
         self.note_stale_use(s);
         if tokens.is_empty() {
@@ -347,6 +404,7 @@ impl Backend for MockBackend {
         if let Some(t) = s.pending_token.take() {
             s.history.push(t);
         }
+        let start = s.history.len();
         s.pending_logits = false;
         for (i, chunk) in tokens.chunks(PREFILL_CHUNK).enumerate() {
             if i > 0 && cancel.load(Ordering::Relaxed) != 0 {
@@ -360,6 +418,14 @@ impl Backend for MockBackend {
             }
         }
         s.pending_logits = true;
+        for (at, slot) in armed {
+            if at > 0 && at < tokens.len() {
+                let mut st = s.state();
+                st.history.truncate(start + at);
+                st.images.retain(|im| im.token_offset + im.token_span <= start + at);
+                *slot.lock().unwrap() = Some(st);
+            }
+        }
         self.stats.lock().unwrap().prefills.push(tokens.len());
         Ok(())
     }
@@ -374,6 +440,8 @@ impl Backend for MockBackend {
         if images.is_empty() {
             return self.prefill(s, tokens, cancel);
         }
+        // Forks stay unfilled here: images join the history after the prefill below.
+        s.armed.clear();
         if !self.has_vision {
             return Err(BackendError::InvalidArgument(
                 "mock backend does not have vision enabled".into(),
@@ -405,6 +473,7 @@ impl Backend for MockBackend {
         out: &mut [u32],
         cancel: &AtomicU8,
     ) -> Result<DecodeStep, BackendError> {
+        s.armed.clear();
         let reseed = step.reseed;
         check_cancel(cancel)?;
         self.note_stale_use(s);
@@ -517,20 +586,12 @@ impl Backend for MockBackend {
         }
         disk.clock += 1;
         disk.saves += 1;
-        disk.save_log.push((s.history.clone(), prefills));
-        let bytes = 4096 + 64 * s.history.len() as u64;
+        let state = s.state();
+        disk.save_log.push((state.history.clone(), prefills));
+        let bytes = 4096 + 64 * state.history.len() as u64;
         let file = MockFile {
             meta: meta.to_vec(),
-            state: MockState {
-                history: s.history.clone(),
-                images: s.images.clone(),
-                pending_token: s.pending_token,
-                pending_logits: s.pending_logits,
-                plan: s.plan.clone(),
-                cursor: s.cursor,
-                rng_seeded: s.rng_seeded,
-                rng_seed: s.rng_seed,
-            },
+            state,
             bytes,
             mtime: disk.clock,
         };

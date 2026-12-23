@@ -47,6 +47,7 @@ struct Options {
     default_kwargs: Map<String, Value>,
     api_key: Option<String>,
     allowed_origins: Vec<String>,
+    model_aliases: Vec<String>,
     /// Makes the model load fail with this message.
     load_error: Option<String>,
 }
@@ -62,6 +63,7 @@ impl Default for Options {
             default_kwargs: Map::new(),
             api_key: None,
             allowed_origins: Vec::new(),
+            model_aliases: Vec::new(),
             load_error: None,
         }
     }
@@ -113,6 +115,7 @@ fn server_with(
         max_body_bytes: opts.max_body_bytes,
         api_key: opts.api_key,
         allowed_origins: opts.allowed_origins,
+        model_aliases: opts.model_aliases,
         ..ServerConfig::default()
     };
     let state = AppState::new(engine.clone(), prompts, config);
@@ -189,6 +192,31 @@ impl TestServer {
 
 fn user(text: &str) -> Value {
     json!([{ "role": "user", "content": text }])
+}
+
+#[tokio::test]
+async fn model_alias_is_listed_and_echoed() {
+    let s = server_with(
+        Options {
+            model_aliases: vec!["spule_tp2".into()],
+            ..Options::default()
+        },
+        |_| {},
+        |_| "x".into(),
+    );
+    let models = s.get("/v1/models").await.json();
+    assert_eq!(models["data"][0]["id"], "test-model");
+    assert!(models["data"][0].get("root").is_none());
+    assert_eq!(models["data"][1]["id"], "spule_tp2");
+    assert_eq!(models["data"][1]["root"], "test-model");
+    assert_eq!(s.get("/v1/models/spule_tp2").await.status, StatusCode::OK);
+    assert_eq!(s.get("/health").await.json()["aliases"], json!(["spule_tp2"]));
+    for (asked, echoed) in [("spule_tp2", "spule_tp2"), ("test-model", "test-model"), ("other", "test-model")] {
+        let body = json!({ "model": asked, "messages": user("Hi"), "max_tokens": 4, "temperature": 0 });
+        let r = s.chat(body).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.json()["model"], echoed, "asked {asked}");
+    }
 }
 
 #[tokio::test]

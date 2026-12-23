@@ -126,6 +126,18 @@ impl Backend for FfiBackend {
         session.reserve(n_tokens).map_err(|e| map_status(e, "session_reserve"))
     }
 
+    fn arm_prefix_forks(&mut self, session: &mut Session, at: &[u32]) -> Result<Option<Vec<Session>>, BackendError> {
+        match self.engine.arm_prefix_forks(session, at) {
+            Ok(forks) => Ok(Some(forks)),
+            Err(Status::NotImplemented) => Ok(None),
+            Err(e) => Err(map_status(e, "arm_prefix_forks")),
+        }
+    }
+
+    fn session_ready(&self, session: &Session) -> bool {
+        session.ready()
+    }
+
     fn prefill(&mut self, session: &mut Session, tokens: &[u32], cancel: &AtomicU8) -> Result<(), BackendError> {
         session
             .prefill(tokens, Some(cancel))

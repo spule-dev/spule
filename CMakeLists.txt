@@ -145,8 +145,13 @@ add_library(spule_core STATIC
   core/loader/json_lite.cpp
   core/loader/safetensors_mmap.cpp
   core/loader/hf_config.cpp
+  core/loader/hf_config_mistral_large5.cpp
+  core/loader/model_archive.cpp
+  core/loader/model_manifest.cpp
+  core/loader/tensor_name_map.cpp
   core/loader/exl3_loader.cpp
   core/loader/expert_bank_packer.cpp
+  core/loader/staged_upload.cpp
   core/models/nemochonk_model.cpp
   core/models/nemochonk_vision.cpp
 )
@@ -211,19 +216,90 @@ if(SPULE_BUILD_TESTS)
   add_test(NAME abi_contract COMMAND spule_test_abi_contract)
   set_tests_properties(abi_contract PROPERTIES LABELS cpu)
 
+  find_package(Threads REQUIRED)
   add_executable(spule_test_loader_synthetic tests/cpu/test_loader_synthetic.cpp)
   target_include_directories(spule_test_loader_synthetic
     PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/core"
       "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/include"
   )
-  target_link_libraries(spule_test_loader_synthetic PRIVATE spule_core)
+  target_link_libraries(spule_test_loader_synthetic PRIVATE spule_core Threads::Threads)
   target_compile_options(spule_test_loader_synthetic PRIVATE -Wall -Wextra -Wpedantic)
   set_target_properties(spule_test_loader_synthetic PROPERTIES
     BUILD_RPATH "${_spule_rpath}"
   )
   add_test(NAME loader_synthetic COMMAND spule_test_loader_synthetic)
   set_tests_properties(loader_synthetic PROPERTIES LABELS cpu)
+
+  add_executable(spule_test_flash_dialect tests/cpu/test_flash_dialect.cpp)
+  target_include_directories(spule_test_flash_dialect
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/core"
+      "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/include"
+  )
+  target_link_libraries(spule_test_flash_dialect PRIVATE spule_core)
+  target_compile_options(spule_test_flash_dialect PRIVATE -Wall -Wextra -Wpedantic)
+  set_target_properties(spule_test_flash_dialect PROPERTIES
+    BUILD_RPATH "${_spule_rpath}"
+  )
+  add_test(NAME flash_dialect COMMAND spule_test_flash_dialect)
+  set_tests_properties(flash_dialect PROPERTIES LABELS cpu)
+
+  add_executable(spule_test_fp8_scale tests/cpu/test_fp8_scale.cpp)
+  target_include_directories(spule_test_fp8_scale
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/core"
+  )
+  target_compile_options(spule_test_fp8_scale PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME fp8_scale COMMAND spule_test_fp8_scale)
+  set_tests_properties(fp8_scale PROPERTIES LABELS cpu)
+
+  add_executable(spule_test_fused_both_policy tests/cpu/test_fused_both_policy.cpp)
+  target_include_directories(spule_test_fused_both_policy
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/src"
+  )
+  target_compile_options(spule_test_fused_both_policy PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME fused_both_policy COMMAND spule_test_fused_both_policy)
+  set_tests_properties(fused_both_policy PROPERTIES LABELS cpu)
+
+  # Stage-A parity reference (CPU only; spule_core provides the loader, no HIP call is made).
+  find_package(Threads REQUIRED)
+  add_executable(spule_flash_reference tests/cpu/flash_reference.cpp)
+  target_include_directories(spule_flash_reference
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/core"
+      "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/src"
+  )
+  target_link_libraries(spule_flash_reference PRIVATE spule_core Threads::Threads)
+  target_compile_options(spule_flash_reference PRIVATE -Wall -Wextra -Wpedantic -march=x86-64-v3 -ffp-contract=off)
+  set_target_properties(spule_flash_reference PROPERTIES
+    BUILD_RPATH "${_spule_rpath}"
+  )
+  add_test(NAME flash_reference_selftest COMMAND spule_flash_reference self-test)
+  set_tests_properties(flash_reference_selftest PROPERTIES LABELS cpu)
+
+  # EXL3 requantization of the Flash MTP layer (M7.5): CPU reference + bit-exact GPU encoder; a tool, not core.
+  add_executable(spule_exl3_quant
+    tools/exl3_quant/main.cpp
+    tools/exl3_quant/exl3_codec.cpp
+    tools/exl3_quant/viterbi_gpu.hip
+  )
+  target_include_directories(spule_exl3_quant
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/core"
+      "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/src"
+  )
+  target_link_libraries(spule_exl3_quant PRIVATE spule_core Threads::Threads)
+  target_compile_options(spule_exl3_quant PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic -march=x86-64-v3 -ffp-contract=off>
+    $<$<COMPILE_LANGUAGE:HIP>:-O3 -ffp-contract=off -Wall -Wextra -Wno-unused-command-line-argument>
+  )
+  set_target_properties(spule_exl3_quant PROPERTIES
+    BUILD_RPATH "${_spule_rpath}"
+  )
+  add_test(NAME exl3_quant_selftest COMMAND spule_exl3_quant self-test)
+  set_tests_properties(exl3_quant_selftest PROPERTIES LABELS cpu)
 
   add_executable(spule_test_sampling_speculative tests/cpu/test_sampling_speculative.cpp)
   target_include_directories(spule_test_sampling_speculative
@@ -285,6 +361,7 @@ if(SPULE_BUILD_TESTS)
   target_include_directories(spule_test_nemochonk_ops
     PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/core"
+      "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/include"
   )
   target_link_libraries(spule_test_nemochonk_ops PRIVATE spule_core)
   target_compile_options(spule_test_nemochonk_ops PRIVATE -O3 -ffp-contract=off -Wno-unused-command-line-argument)

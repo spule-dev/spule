@@ -6,6 +6,8 @@
  * You may obtain a copy of the License at
  *
  *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * SPDX-License-Identifier: Apache-2.0
  */
 
 #ifndef SPULE_API_H
@@ -19,7 +21,7 @@ extern "C" {
 #endif
 
 #define SPULE_API_VERSION_MAJOR 0u
-#define SPULE_API_VERSION_MINOR 4u
+#define SPULE_API_VERSION_MINOR 5u
 #define SPULE_API_VERSION_PATCH 0u
 #define SPULE_API_VERSION \
     (((SPULE_API_VERSION_MAJOR) << 16) | ((SPULE_API_VERSION_MINOR) << 8) | (SPULE_API_VERSION_PATCH))
@@ -172,6 +174,24 @@ SpuleStatus spule_session_create(SpuleEngine* engine, SpuleSession** out);
 SpuleStatus spule_session_fork(SpuleEngine* engine, const SpuleSession* src, SpuleSession** out);
 SpuleStatus spule_session_reset(SpuleSession* session);
 void spule_session_destroy(SpuleSession* session);
+
+/*
+ * Prefix snapshots taken inside one prefill instead of splitting the prefill there.
+ * out[i] receives a new session that, once the NEXT spule_prefill / spule_prefill_multimodal
+ * of `session` succeeds, holds the state after the first at[i] tokens that call passes (as if
+ * that prefill had stopped there, pending logits included). at: 1..4 strictly ascending
+ * positions, each below that call's token count. Until then, and for good if that prefill
+ * fails or does not reach them, the new sessions are unusable (spule_session_ready 0):
+ * destroy them. SPULE_ERR_NOT_IMPLEMENTED: the model cannot (no MTP layer); split instead.
+ */
+SpuleStatus spule_session_arm_prefix_forks(
+    SpuleEngine* engine,
+    SpuleSession* session,
+    const uint32_t* at,
+    size_t n_at,
+    SpuleSession** out);
+/* 1 if the session can be used (not poisoned, not an unfinished prefix fork), else 0. */
+int spule_session_ready(const SpuleSession* session);
 
 /*
  * Session snapshots on disk (the second tier of a prefix cache).

@@ -31,7 +31,7 @@ enum Commands {
     /// Measure prefill, decode and prefix-cache reuse through the serving path
     Bench(bench::BenchArgs),
     /// Start the OpenAI-compatible HTTP server (/v1/chat/completions, /v1/models)
-    Serve(serve::ServeArgs),
+    Serve(Box<serve::ServeArgs>),
     /// Run a rank-1 tensor-parallel worker node over RDMA
     Worker(worker::WorkerArgs),
 }
@@ -103,7 +103,7 @@ fn main() -> ExitCode {
             hip_selftest,
         } => run_inspect(model, hip_selftest),
         Commands::Bench(args) => bench::run(args),
-        Commands::Serve(args) => serve::run(args),
+        Commands::Serve(args) => serve::run(*args),
         Commands::Worker(args) => worker::run(args),
     };
 

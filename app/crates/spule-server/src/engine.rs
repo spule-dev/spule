@@ -1073,6 +1073,8 @@ struct PrefillState {
     min_snapshot: usize,
     /// Memory for the rest of the prompt was reserved (or did not need to be).
     reserved: bool,
+    /// The backend took no prefix forks: slices end at snapshot points instead.
+    split: bool,
 }
 
 struct DecodeState {
@@ -1120,6 +1122,16 @@ fn ms_since(t: Instant) -> f64 {
 }
 
 /// Image keys that lie wholly inside the first `end` tokens.
+/// Tokens for the next slice when `rest` remain: `slice`, but the whole rest once it is
+/// under two slices, so no call is a short tail (on TP=2 a call under 4096 tokens loses
+/// the micro-batch overlap). Depends on the prompt only, not on the load.
+fn slice_limit(rest: usize, slice: usize) -> usize {
+    if rest < slice.saturating_mul(2) { rest } else { slice }
+}
+
+/// Prefix forks one prefill call takes at most (the core's limit).
+const MAX_PREFIX_FORKS: usize = 4;
+
 fn keys_before(keys: &[ImageKey], end: usize) -> Vec<ImageKey> {
     keys.iter()
         .filter(|im| im.token_offset + im.token_span <= end)
@@ -1950,6 +1962,47 @@ impl<B: Backend> Worker<B> {
         }
     }
 
+    /// Arms one prefix fork per point (absolute prompt lengths past `cached`) for the next
+    /// prefill of `session`. `None`: split the prefill instead (backend cannot, or no memory).
+    fn arm_prefix_forks(
+        &mut self,
+        session: &mut B::Session,
+        cached: usize,
+        points: &[usize],
+        trace: &mut Trace,
+    ) -> Result<Option<Vec<B::Session>>, BackendError> {
+        let at: Vec<u32> = match points.iter().map(|&b| u32::try_from(b - cached)).collect() {
+            Ok(at) => at,
+            Err(_) => return Ok(None),
+        };
+        let evicted = self.cache.make_room_for(points.len());
+        self.retire(evicted);
+        let t = Instant::now();
+        let armed = self.backend.arm_prefix_forks(session, &at);
+        trace.fork_ms += ms_since(t);
+        match armed {
+            Ok(forks) => Ok(forks),
+            Err(e) if e.is_fatal() => Err(e),
+            Err(e) => {
+                self.note(&format!("prefix forks skipped, splitting the prefill: {e}"));
+                Ok(None)
+            }
+        }
+    }
+
+    /// Caches a prefix fork the prefill just filled (see [`Self::arm_prefix_forks`]).
+    /// Returns whether it was filled (and cached).
+    fn keep_prefix_fork(&mut self, fork: B::Session, tokens: &[u32], images: Vec<ImageKey>, trace: &mut Trace) -> bool {
+        if !self.backend.session_ready(&fork) {
+            self.note(&format!("prefix fork at {} tokens was not filled", tokens.len()));
+            return false;
+        }
+        trace.snapshots += 1;
+        let evicted = self.cache.insert(tokens.to_vec(), images, fork, EntryKind::Snapshot);
+        self.retire(evicted);
+        true
+    }
+
     /// Whether reusing `hit` beats recomputing it. Taking a generation end state
     /// costs nothing. Forking a snapshot costs about as much as creating a session,
     /// so it pays off unless a spare session is at hand and the snapshot covers
@@ -2014,6 +2067,9 @@ impl<B: Backend> Worker<B> {
             let gain = min_snapshot.max(fine.saturating_mul(2));
             points.extend(snapshot_point_safe(from, req.prompt.len(), fine, gain, &image_keys));
         }
+        if self.cache.is_enabled() {
+            points.retain(|&b| !self.cache.covers(&req.prompt[..b], &keys_before(&image_keys, b)));
+        }
         let vtime = self.active.iter().filter(|a| !a.stalled).map(|a| a.vtime).fold(f64::INFINITY, f64::min);
         Ok(Active {
             req,
@@ -2033,6 +2089,7 @@ impl<B: Backend> Worker<B> {
                 saved: cached,
                 min_snapshot,
                 reserved: false,
+                split: false,
             }),
         })
     }
@@ -2220,13 +2277,44 @@ impl<B: Backend> Worker<B> {
         if p.pos < len {
             if !p.reserved {
                 p.reserved = true;
-                if len - p.pos > self.config.prefill_slice.max(1) {
+                if slice_limit(len - p.pos, self.config.prefill_slice.max(1)) < len - p.pos {
                     self.reserve(session, len - p.pos)?;
                 }
             }
-            let target = p.points.front().copied().unwrap_or(len);
-            let end = slice_end(p.pos, target, self.config.prefill_slice.max(1), &req.images);
-            self.prefill(session, &req.prompt, &req.images, p.pos..end, cancel, trace)?;
+            let slice = self.config.prefill_slice.max(1);
+            // Snapshot points inside this slice become prefix forks of its one prefill
+            // call where the backend can (a split prefill costs Flash ~17 % on a cold 6k
+            // prompt); otherwise, and past the fork limit, the slice ends at the next one.
+            let limit = slice_limit(len - p.pos, slice);
+            let mut end = slice_end(p.pos, len, limit, &req.images);
+            if let Some(&cut) = p.points.get(MAX_PREFIX_FORKS) {
+                end = end.min(cut);
+            }
+            let inside: Vec<usize> = p.points.iter().copied().take_while(|&b| b < end).collect();
+            let forks = if inside.is_empty() || p.split || !self.cache.is_enabled() {
+                None
+            } else {
+                self.arm_prefix_forks(session, p.pos, &inside, trace)?
+            };
+            match forks.filter(|f| f.len() == inside.len()) {
+                Some(forks) => {
+                    self.prefill(session, &req.prompt, &req.images, p.pos..end, cancel, trace)?;
+                    for (&b, fork) in inside.iter().zip(forks) {
+                        p.points.pop_front();
+                        if self.keep_prefix_fork(fork, &req.prompt[..b], keys_before(image_keys, b), trace) {
+                            p.saved = b;
+                        }
+                    }
+                }
+                None => {
+                    if !inside.is_empty() {
+                        p.split = true;
+                    }
+                    let target = p.points.front().copied().unwrap_or(len);
+                    end = slice_end(p.pos, target, slice_limit(target - p.pos, slice), &req.images);
+                    self.prefill(session, &req.prompt, &req.images, p.pos..end, cancel, trace)?;
+                }
+            }
             p.pos = end;
             if p.points.front() == Some(&end) {
                 p.points.pop_front();

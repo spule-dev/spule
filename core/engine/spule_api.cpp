@@ -697,6 +697,81 @@ SpuleStatus spule_session_reset(SpuleSession* session) {
     }
 }
 
+SpuleStatus spule_session_arm_prefix_forks(
+    SpuleEngine* engine,
+    SpuleSession* src,
+    const uint32_t* at,
+    size_t n_at,
+    SpuleSession** out) {
+    try {
+        if (engine == nullptr || src == nullptr || out == nullptr || src->engine != engine ||
+            at == nullptr || n_at == 0u || n_at > spule::models::NemoChonkEngine::kMaxPrefixForks) {
+            return SPULE_ERR_INVALID_ARG;
+        }
+        for (size_t i = 0; i < n_at; ++i) out[i] = nullptr;
+        std::lock_guard<std::mutex> lock(engine->mu);
+        if (engine->is_stub || !engine->nemochonk || !src->nemochonk) {
+            return SPULE_ERR_NOT_IMPLEMENTED;
+        }
+        auto& eng = *engine->nemochonk;
+        if (eng.is_poisoned() || src->nemochonk->poisoned) {
+            return SPULE_ERR_HIP;
+        }
+        if (engine->leader && engine->leader->is_broken()) {
+            return SPULE_ERR_RDMA;
+        }
+        std::vector<std::unique_ptr<SpuleSession>> wraps;
+        wraps.reserve(n_at);
+        uint64_t sids[spule::models::NemoChonkEngine::kMaxPrefixForks] = {};
+        for (size_t i = 0; i < n_at; ++i) {
+            auto w = std::unique_ptr<SpuleSession>(new (std::nothrow) SpuleSession());
+            if (!w) return SPULE_ERR_OUT_OF_MEMORY;
+            w->engine = engine;
+            w->sid = ++engine->next_sid;
+            sids[i] = w->sid;
+            wraps.push_back(std::move(w));
+        }
+        const uint64_t base = static_cast<uint64_t>(src->nemochonk->pos) +
+                              (src->nemochonk->has_pending_token ? 1u : 0u);
+        std::string err;
+        std::vector<std::unique_ptr<spule::models::NemoChonkSession>> made;
+        const SpuleStatus st = eng.arm_prefix_forks(*src->nemochonk, at, n_at, made, err);
+        if (st != SPULE_OK) {
+            if (st != SPULE_ERR_NOT_IMPLEMENTED) {
+                std::fprintf(stderr, "spule_session_arm_prefix_forks failed: %s\n", err.c_str());
+            }
+            return st;
+        }
+        if (engine->leader) {
+            const SpuleStatus wst = engine->leader->arm_prefix_forks(src->sid, at, sids, n_at, err);
+            if (wst != SPULE_OK) {
+                std::fprintf(stderr, "spule_session_arm_prefix_forks worker failed: %s\n", err.c_str());
+                for (auto& m : made) eng.release_session(std::move(m));
+                if (engine->leader->is_broken()) eng.poison();
+                return wst;
+            }
+        }
+        for (size_t i = 0; i < n_at; ++i) {
+            wraps[i]->nemochonk = std::move(made[i]);
+            wraps[i]->position = static_cast<size_t>(base + at[i]);
+            wraps[i]->kv_reserved = eng.kv_initial_rows(static_cast<uint32_t>(base + at[i]));
+            out[i] = wraps[i].release();
+        }
+        return SPULE_OK;
+    } catch (const std::bad_alloc&) {
+        return SPULE_ERR_OUT_OF_MEMORY;
+    } catch (...) {
+        return SPULE_ERR_INTERNAL;
+    }
+}
+
+int spule_session_ready(const SpuleSession* session) {
+    if (session == nullptr || session->engine == nullptr) return 0;
+    if (session->engine->is_stub) return 1;
+    std::lock_guard<std::mutex> lock(session->engine->mu);
+    return (session->nemochonk && !session->nemochonk->poisoned) ? 1 : 0;
+}
+
 void spule_session_destroy(SpuleSession* session) {
     if (session == nullptr) {
         return;

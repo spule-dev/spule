@@ -24,7 +24,9 @@ constexpr uint32_t kCtrlReqMagic = 0x53504354u;  // "SPCT"
 constexpr uint32_t kCtrlRepMagic = 0x53504352u;  // "SPCR"
 constexpr uint8_t kLoadStatusOk = 0x5Au;
 constexpr uint8_t kLoadStatusFail = 0xEEu;
-constexpr uint32_t kLoadReadyTimeoutSec = 300u;
+// Ranks finish loading at different times (page cache, swap, disk): NemoChonk-Flash takes 9-16 min
+// per rank, and minutes of skew between the ranks are normal.
+constexpr uint32_t kLoadReadyTimeoutSec = 900u;
 
 void set_ctrl_timeout_sec(int fd, uint32_t sec) noexcept {
     if (fd < 0) return;
@@ -37,6 +39,7 @@ void set_ctrl_timeout_sec(int fd, uint32_t sec) noexcept {
 
 void mix_env_flag(uint64_t& h, const char* name, bool default_val) noexcept;
 void mix_env_str(uint64_t& h, const char* name) noexcept;
+void mix_env_present(uint64_t& h, const char* name) noexcept;
 
 enum class ControlOp : uint32_t {
     CreateSession = 1u,
@@ -51,16 +54,24 @@ enum class ControlOp : uint32_t {
     SaveSession = 10u,    // arg0 nonce, payload the snapshot key
     LoadSession = 11u,    // payload WireLoadSession
     PruneSnapshots = 12u, // arg0 key count, payload the keys to keep
+    ArmPrefixForks = 13u, // sid the source, arg0 count, payload WirePrefixFork[count]
 };
 
 // Bump with every change to the control wire format (an opcode, a header or payload
 // layout): it is part of the TP fingerprint, so ranks that speak different formats
 // refuse each other at the handshake instead of failing on the first request that differs.
-constexpr uint32_t kControlWireVersion = 3u;
+constexpr uint32_t kControlWireVersion = 4u;
 
 constexpr size_t kMaxTpImages = 64u;
 constexpr uint64_t kMaxPruneKeys = 1u << 20;
 constexpr uint64_t kMaxTpMultimodalBytes = 256ull * 1024ull * 1024ull;
+
+struct WirePrefixFork {
+    uint32_t at = 0u;
+    uint32_t pad = 0u;
+    uint64_t dst_sid = 0u;
+};
+static_assert(sizeof(WirePrefixFork) == 16, "WirePrefixFork size mismatch");
 
 struct WireImageDesc {
     uint32_t width = 0u;
@@ -159,6 +170,12 @@ void mix_env_str(uint64_t& h, const char* name) noexcept {
     if (n > 0u) fnv1a_mix(h, v, n);
 }
 
+// Only whether the variable is set (non-empty): its value may be a node-local path.
+void mix_env_present(uint64_t& h, const char* name) noexcept {
+    const char* v = std::getenv(name);
+    fnv1a_val(h, static_cast<uint8_t>((v && v[0]) ? 1u : 0u));
+}
+
 }  // namespace
 
 uint64_t compute_tp_model_fingerprint(
@@ -247,8 +264,16 @@ uint64_t compute_tp_model_fingerprint(
     // byte also keeps builds from before the filter (other collectives) from pairing with this one.
     mix_env_flag(h, "SPULE_SAMPLE_HOST", false);
     mix_env_str(h, "SPULE_PREFILL_CHUNK");
+    mix_env_str(h, "SPULE_FOREIGN_ROWS");  // skips the MTP draft collectives
     mix_env_str(h, "SPULE_KV_GRANULE");
     mix_env_str(h, "SPULE_MTP_GAMMA");
+    // Parity dumps turn the DMB prefill off on the rank that dumps, which changes its collective
+    // sequence; a dump on one node only would hang. The paths differ per node, so only presence.
+    mix_env_present(h, "SPULE_DUMP_DIR");
+    // The 64 KiB fused GEMV selects other kernels for the replicated EXL3 indexer: a per-node
+    // difference would make the ranks' top-k diverge. Hashed as the engine resolves it (default
+    // on for Flash), so "1" and "true", or unset and the explicit default, still pair.
+    mix_env_flag(h, "SPULE_FUSED_BOTH_LDS64", mcfg.dialect == loader::ConfigDialect::MistralLarge5);
     return h;
 }
 
@@ -348,6 +373,37 @@ SpuleStatus TpControlLeader::fork_session(uint64_t src_sid, uint64_t dst_sid, st
     if (!send_all_ctrl(fd_, &hdr, sizeof(hdr))) {
         mark_broken();
         err = "failed to send ForkSession to TP worker";
+        return SPULE_ERR_RDMA;
+    }
+    return recv_reply(err);
+}
+
+SpuleStatus TpControlLeader::arm_prefix_forks(uint64_t src_sid,
+                                              const uint32_t* at,
+                                              const uint64_t* dst_sids,
+                                              size_t n,
+                                              std::string& err) {
+    if (is_broken()) {
+        err = "TP control channel is broken";
+        return SPULE_ERR_RDMA;
+    }
+    if (n == 0u || n > models::NemoChonkEngine::kMaxPrefixForks) {
+        err = "prefix fork count out of range";
+        return SPULE_ERR_INVALID_ARG;
+    }
+    WirePrefixFork forks[models::NemoChonkEngine::kMaxPrefixForks];
+    for (size_t i = 0; i < n; ++i) {
+        forks[i].at = at[i];
+        forks[i].dst_sid = dst_sids[i];
+    }
+    ControlMsgHeader hdr{};
+    hdr.op = static_cast<uint32_t>(ControlOp::ArmPrefixForks);
+    hdr.sid = src_sid;
+    hdr.arg0 = n;
+    hdr.payload_bytes = static_cast<uint32_t>(n * sizeof(WirePrefixFork));
+    if (!send_all_ctrl(fd_, &hdr, sizeof(hdr)) || !send_all_ctrl(fd_, forks, n * sizeof(WirePrefixFork))) {
+        mark_broken();
+        err = "failed to send ArmPrefixForks to TP worker";
         return SPULE_ERR_RDMA;
     }
     return recv_reply(err);
@@ -723,6 +779,35 @@ SpuleStatus run_tp_worker_loop(
                     st = engine.fork_session(*it->second, s, op_err);
                     if (st == SPULE_OK) {
                         sessions[hdr.sid] = std::move(s);
+                    }
+                }
+                break;
+            }
+            case ControlOp::ArmPrefixForks: {
+                const uint64_t n = hdr.arg0;
+                if (n == 0u || n > models::NemoChonkEngine::kMaxPrefixForks ||
+                    hdr.payload_bytes != n * sizeof(WirePrefixFork)) {
+                    err = "TP ArmPrefixForks payload mismatch";
+                    return SPULE_ERR_RDMA;
+                }
+                WirePrefixFork forks[models::NemoChonkEngine::kMaxPrefixForks];
+                if (!recv_all_ctrl(control_fd, forks, static_cast<size_t>(n) * sizeof(WirePrefixFork))) {
+                    err = "TP ArmPrefixForks payload receive failed";
+                    return SPULE_ERR_RDMA;
+                }
+                auto it = sessions.find(hdr.sid);
+                if (it == sessions.end() || !it->second) {
+                    st = SPULE_ERR_INVALID_ARG;
+                    op_err = "unknown source session id in ArmPrefixForks";
+                    break;
+                }
+                uint32_t at[models::NemoChonkEngine::kMaxPrefixForks];
+                for (size_t i = 0; i < n; ++i) at[i] = forks[i].at;
+                std::vector<std::unique_ptr<models::NemoChonkSession>> made;
+                st = engine.arm_prefix_forks(*it->second, at, static_cast<size_t>(n), made, op_err);
+                if (st == SPULE_OK) {
+                    for (size_t i = 0; i < made.size(); ++i) {
+                        sessions[forks[i].dst_sid] = std::move(made[i]);
                     }
                 }
                 break;
