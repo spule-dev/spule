@@ -1037,6 +1037,10 @@ struct Worker<B: Backend> {
     costs: CostModel,
     /// The requests being computed.
     active: Vec<Active<B::Session>>,
+    /// Virtual time at which the last step started: where a newcomer joins. Joining at the
+    /// others' current value would put it behind the slice that just ended, and a long
+    /// prompt would take another one before the newcomer's first token.
+    vclock: f64,
 }
 
 /// A request the engine computes.
@@ -1175,6 +1179,7 @@ impl<B: Backend> Worker<B> {
             max_context: info.max_context,
             costs: CostModel::default(),
             active: Vec::new(),
+            vclock: 0.0,
         }
     }
 
@@ -1320,6 +1325,7 @@ impl<B: Backend> Worker<B> {
             return;
         };
         let mut a = self.active.swap_remove(i);
+        self.vclock = a.vtime;
         let t = Instant::now();
         let result = panic::catch_unwind(AssertUnwindSafe(|| self.step(&mut a)));
         let weight = match a.req.priority {
@@ -2070,7 +2076,6 @@ impl<B: Backend> Worker<B> {
         if self.cache.is_enabled() {
             points.retain(|&b| !self.cache.covers(&req.prompt[..b], &keys_before(&image_keys, b)));
         }
-        let vtime = self.active.iter().filter(|a| !a.stalled).map(|a| a.vtime).fold(f64::INFINITY, f64::min);
         Ok(Active {
             req,
             events: job.events,
@@ -2079,8 +2084,7 @@ impl<B: Backend> Worker<B> {
             image_keys,
             cached,
             trace,
-            // A newcomer starts level with the request that had the least so far.
-            vtime: if vtime.is_finite() { vtime } else { 0.0 },
+            vtime: self.vclock,
             stalled: false,
             seq: job.seq,
             phase: Phase::Prefill(PrefillState {

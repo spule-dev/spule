@@ -1583,6 +1583,31 @@ fn a_new_request_does_not_wait_for_a_long_generation() {
 }
 
 #[test]
+fn a_newcomer_waits_for_one_slice_only() {
+    let config = EngineConfig { prefill_slice: 32, snapshot_block: 0, ..cfg() };
+    let r = rig(config, |b| b.prefill_per_token = Duration::from_millis(4), |_| "ok".into());
+    let doc = r.request(&format!("<s>[INST]Dokument: {}[/INST]", "Satz. ".repeat(60)));
+    let long = r.engine.submit(doc).unwrap();
+    let short = r.request("<s>[INST]kurze Frage[/INST]");
+    let len = short.prompt.len();
+    assert!(len < 20, "{len}");
+    let slices = || r.stats.lock().unwrap().prefills.len();
+    // Submitted at the start of a slice: that one ends, then the newcomer runs.
+    let from = slices().max(2);
+    while slices() <= from {
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let running = slices();
+    let ev = untimed(&collect_timed(r.engine.submit(short).unwrap()).join().unwrap());
+    let after = r.stats.lock().unwrap().prefills[running..].to_vec();
+    assert_eq!(content(&ev), "ok");
+    // The slice that ran, then the newcomer to its end: no other slice before or within.
+    assert_eq!(after, [32, len]);
+    drop(long);
+    wait_idle(&r.engine);
+}
+
+#[test]
 fn long_prompts_prefill_in_slices_while_others_decode() {
     let config = EngineConfig { prefill_slice: 16, snapshot_block: 0, ..cfg() };
     let r = rig(
