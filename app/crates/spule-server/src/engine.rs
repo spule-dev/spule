@@ -96,7 +96,8 @@ pub struct EngineConfig {
     /// time). 1 serves them one after the other.
     pub max_active: usize,
     /// Prompt tokens per prefill step, alone or not: other requests wait for one such
-    /// slice (the last one of a prompt is up to twice as long). None: the model's
+    /// slice (up to twice as long at the end of a prompt or before a snapshot point, and
+    /// never cut inside an image). None: the model's
     /// default (`ModelInfo::prefill_slice`).
     pub prefill_slice: Option<usize>,
     /// Longest wait in the queue before a request is refused (None: no limit).
@@ -1126,10 +1127,9 @@ fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e3
 }
 
-/// Image keys that lie wholly inside the first `end` tokens.
-/// Tokens for the next slice when `rest` remain: `slice`, but the whole rest once it is
-/// under two slices, so no call is a short tail (on TP=2 a call under 4096 tokens loses
-/// the micro-batch overlap). Depends on the prompt only, not on the load.
+/// Tokens for the next slice when `rest` remain (to the prompt's end, or to a snapshot
+/// point where the call has to stop): `slice`, but the whole rest once it is under two
+/// slices, so no call is a short tail. Depends on the prompt only, not on the load.
 fn slice_limit(rest: usize, slice: usize) -> usize {
     if rest < slice.saturating_mul(2) { rest } else { slice }
 }
@@ -1137,6 +1137,7 @@ fn slice_limit(rest: usize, slice: usize) -> usize {
 /// Prefix forks one prefill call takes at most (the core's limit).
 const MAX_PREFIX_FORKS: usize = 4;
 
+/// Image keys that lie wholly inside the first `end` tokens.
 fn keys_before(keys: &[ImageKey], end: usize) -> Vec<ImageKey> {
     keys.iter()
         .filter(|im| im.token_offset + im.token_span <= end)
@@ -1328,7 +1329,8 @@ impl<B: Backend> Worker<B> {
             return;
         };
         let mut a = self.active.swap_remove(i);
-        self.vclock = a.vtime;
+        // A cancelled request that waited for memory may be behind the clock.
+        self.vclock = self.vclock.max(a.vtime);
         let t = Instant::now();
         let result = panic::catch_unwind(AssertUnwindSafe(|| self.step(&mut a)));
         let weight = match a.req.priority {
@@ -1336,6 +1338,11 @@ impl<B: Backend> Worker<B> {
             Priority::Background => 1.0,
         };
         a.vtime += ms_since(t) / weight;
+        if !matches!(result, Ok(Ok(None))) {
+            // It leaves (or waits for memory): its time still counts, so that requests that
+            // end within their first step cannot keep the others from running.
+            self.vclock = self.vclock.max(a.vtime.min(self.least_vtime()));
+        }
         match result {
             Ok(Ok(None)) => self.active.push(a),
             Ok(Ok(Some(outcome))) => self.end(a, outcome),
@@ -1357,6 +1364,11 @@ impl<B: Backend> Worker<B> {
             }
         }
         self.publish_active();
+    }
+
+    /// The least virtual time among the requests that can run (infinite without one).
+    fn least_vtime(&self) -> f64 {
+        self.active.iter().filter(|a| !a.stalled).map(|a| a.vtime).fold(f64::INFINITY, f64::min)
     }
 
     /// A step found no memory and nothing to free. Its state is unchanged: while another
@@ -1416,10 +1428,11 @@ impl<B: Backend> Worker<B> {
     /// next one would be dropped unwritten.
     fn after_end(&mut self) {
         // A stalled request did not compute meanwhile: it rejoins at the others' virtual
-        // time instead of taking every step until it caught up.
-        let floor = self.active.iter().filter(|a| !a.stalled).map(|a| a.vtime).fold(f64::INFINITY, f64::min);
+        // time (or where the last one left) instead of taking every step until it caught up.
+        let least = self.least_vtime();
+        let floor = if least.is_finite() { least } else { self.vclock };
         for a in &mut self.active {
-            if a.stalled && floor.is_finite() {
+            if a.stalled {
                 a.vtime = a.vtime.max(floor);
             }
             a.stalled = false;

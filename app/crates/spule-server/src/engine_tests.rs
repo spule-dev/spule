@@ -1598,6 +1598,8 @@ fn a_newcomer_waits_for_one_slice_only() {
         std::thread::sleep(Duration::from_micros(200));
     }
     let running = slices();
+    // Past the moment between two slices, when waiting requests are admitted.
+    std::thread::sleep(Duration::from_millis(20));
     let ev = untimed(&collect_timed(r.engine.submit(short).unwrap()).join().unwrap());
     let after = r.stats.lock().unwrap().prefills[running..].to_vec();
     assert_eq!(content(&ev), "ok");
@@ -1768,6 +1770,31 @@ fn a_request_out_of_memory_waits_for_another_to_end() {
     assert_eq!(content(&untimed(&b)), numbered_reply("22"));
     assert_eq!(r.faults.lock().unwrap().decode_oom, 0);
     assert_eq!(r.stale_uses(), 0);
+}
+
+#[test]
+fn a_request_back_from_waiting_for_memory_does_not_hold_up_a_newcomer() {
+    let config = EngineConfig { prefix_cache_slots: 0, max_active: 2, ..cfg() };
+    let r = rig(
+        config,
+        |b| b.step_delay = Duration::from_millis(1),
+        |p| if p.contains("neu") { "ok".into() } else { "x".repeat(400) },
+    );
+    let a = collect_timed(r.engine.submit(r.request("<s>[INST]eins[/INST]")).unwrap());
+    let b = collect_timed(r.engine.submit(r.request("<s>[INST]zwei[/INST]")).unwrap());
+    while r.stats.lock().unwrap().decode_steps < 4 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // One waits for memory while the other computes alone to its end.
+    r.faults.lock().unwrap().decode_oom = 1;
+    let start = Instant::now();
+    let new = collect_timed(r.engine.submit(r.request("<s>[INST]neu[/INST]")).unwrap());
+    let (a, b, new) = (a.join().unwrap(), b.join().unwrap(), new.join().unwrap());
+    let first_end = last_at(&a).min(last_at(&b));
+    let alone = first_end - start;
+    let wait = first_output_at(&new) - first_end;
+    assert!(wait < alone / 4, "{wait:?} of {alone:?}");
+    assert_eq!(content(&untimed(&new)), "ok");
 }
 
 #[test]

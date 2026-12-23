@@ -194,9 +194,10 @@ pub struct ServeArgs {
     /// (header x-spule-priority: background, or "service_tier": "flex")
     #[arg(long, default_value_t = 4, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=64))]
     pub max_active: usize,
-    /// Prompt tokens prefilled per step (other requests wait for at most one slice); the
-    /// same alone or not, so results do not depend on the load. A slice above the core's
-    /// chunk (SPULE_PREFILL_CHUNK, 8192) runs as several chunks in one step.
+    /// Prompt tokens prefilled per step (other requests wait for one slice, up to twice as
+    /// long at the end of a prompt or before a snapshot point); the same alone or not, so
+    /// results do not depend on the load. A slice above the core's chunk
+    /// (SPULE_PREFILL_CHUNK, 8192) runs as several chunks in one step.
     /// Default: 2048 for NemoChonk-Flash, 4096 for other models
     #[arg(long, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(256..))]
     pub prefill_slice: Option<usize>,
