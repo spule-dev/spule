@@ -309,6 +309,7 @@ impl Backend for MockBackend {
             has_mtp: self.tokens_per_step > 1,
             has_vision: self.has_vision,
             max_tokens_per_step: self.tokens_per_step.max(1),
+            prefill_slice: 4096,
         }
     }
 

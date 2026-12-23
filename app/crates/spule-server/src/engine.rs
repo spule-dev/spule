@@ -95,11 +95,10 @@ pub struct EngineConfig {
     /// Requests computed at the same time, time-sliced (one step of one of them at a
     /// time). 1 serves them one after the other.
     pub max_active: usize,
-    /// Tokens per prefill call while other requests are active: they wait for at most
-    /// one such slice. Alone, a request prefills twice as much per call (a newcomer
-    /// still waits only for one call). 4096 is the smallest chunk the TP=2 prefill
-    /// runs as two overlapped micro-batches, so it costs no prefill speed there.
-    pub prefill_slice: usize,
+    /// Prompt tokens per prefill step, alone or not: other requests wait for one such
+    /// slice (the last one of a prompt is up to twice as long). None: the model's
+    /// default (`ModelInfo::prefill_slice`).
+    pub prefill_slice: Option<usize>,
     /// Longest wait in the queue before a request is refused (None: no limit).
     pub max_queue_wait: Option<Duration>,
     /// GPU time share of an interactive request relative to a background one.
@@ -123,7 +122,7 @@ impl Default for EngineConfig {
             snapshot_min_tokens: 128,
             queue_capacity: 16,
             max_active: 4,
-            prefill_slice: 4096,
+            prefill_slice: None,
             max_queue_wait: Some(Duration::from_secs(300)),
             interactive_weight: 3,
             log_requests: false,
@@ -1034,6 +1033,8 @@ struct Worker<B: Backend> {
     spare: Option<B::Session>,
     max_tokens_per_step: usize,
     max_context: usize,
+    /// Prompt tokens per prefill step (configured, or the model's default).
+    prefill_slice: usize,
     costs: CostModel,
     /// The requests being computed.
     active: Vec<Active<B::Session>>,
@@ -1165,6 +1166,7 @@ impl<B: Backend> Worker<B> {
     fn new(backend: B, tokenizer: Arc<TextTokenizer>, config: EngineConfig, shared: Arc<Shared>) -> Self {
         let markers = MarkerIds::from_specials(tokenizer.specials());
         let info = backend.info();
+        let prefill_slice = config.prefill_slice.unwrap_or(info.prefill_slice).max(1);
         Self {
             backend,
             markers,
@@ -1177,6 +1179,7 @@ impl<B: Backend> Worker<B> {
             spare: None,
             max_tokens_per_step: info.max_tokens_per_step.max(1),
             max_context: info.max_context,
+            prefill_slice,
             costs: CostModel::default(),
             active: Vec::new(),
             vclock: 0.0,
@@ -2281,11 +2284,11 @@ impl<B: Backend> Worker<B> {
         if p.pos < len {
             if !p.reserved {
                 p.reserved = true;
-                if slice_limit(len - p.pos, self.config.prefill_slice.max(1)) < len - p.pos {
+                if slice_limit(len - p.pos, self.prefill_slice) < len - p.pos {
                     self.reserve(session, len - p.pos)?;
                 }
             }
-            let slice = self.config.prefill_slice.max(1);
+            let slice = self.prefill_slice;
             // Snapshot points inside this slice become prefix forks of its one prefill
             // call where the backend can (a split prefill costs Flash ~17 % on a cold 6k
             // prompt); otherwise, and past the fork limit, the slice ends at the next one.

@@ -404,7 +404,7 @@ spule/
 | `--disk-cache-dir` / `--disk-cache-max-gb` | off / `32` | Persistent NVMe L2 prefix cache directory and GiB budget |
 | `--max-active` | `4` | Requests computed at the same time, time-sliced step by step (`1` serves them one after the other) |
 | `--queue` / `--max-queue-wait` | `16` / `300` | Requests that may wait beyond `--max-active`, and seconds one may wait before a `503 queue_timeout` (`0`: no limit) |
-| `--prefill-slice` | `4096` | Prompt tokens prefilled per step, alone or not (other requests stall for at most one slice) |
+| `--prefill-slice` | `2048` (Flash), `4096` | Prompt tokens prefilled per step, alone or not (other requests stall for one slice; the last one of a prompt is up to twice as long) |
 | `--reasoning-effort` | template default | Default `reasoning_effort` when omitted by requests |
 | `--world-size` / `--rdma-peer` / `--rdma-rails` | `1` / none / `0` | Enable `TP=2` over RDMA (`--world-size 2 --rdma-peer host:29500`) |
 | `--api-key` / `--allow-origin` | none | Optional Bearer auth (`SPULE_API_KEY`) and CORS origins |

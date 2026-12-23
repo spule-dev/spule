@@ -196,9 +196,10 @@ pub struct ServeArgs {
     pub max_active: usize,
     /// Prompt tokens prefilled per step (other requests wait for at most one slice); the
     /// same alone or not, so results do not depend on the load. A slice above the core's
-    /// chunk (SPULE_PREFILL_CHUNK, 8192) runs as several chunks in one step
-    #[arg(long, default_value_t = 4096, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(256..))]
-    pub prefill_slice: usize,
+    /// chunk (SPULE_PREFILL_CHUNK, 8192) runs as several chunks in one step.
+    /// Default: 2048 for NemoChonk-Flash, 4096 for other models
+    #[arg(long, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(256..))]
+    pub prefill_slice: Option<usize>,
     /// Seconds a request may wait in the queue before it is refused (0: no limit)
     #[arg(long, default_value_t = 300)]
     pub max_queue_wait: u64,
@@ -240,6 +241,7 @@ pub fn start_engine(
 ) -> EngineHandle {
     let mut cfg = args.engine_config();
     cfg.disk_cache_dir = disk_cache_dir.map(|d| d.to_string_lossy().into_owned());
+    let (max_active, prefill_slice) = (config.max_active, config.prefill_slice);
     EngineHandle::start(
         move || {
             let t0 = Instant::now();
@@ -264,6 +266,10 @@ pub fn start_engine(
                     raw.world_size
                 ));
             }
+            log_line(&format!(
+                "  up to {max_active} requests at a time, {} prompt tokens per prefill step",
+                prefill_slice.unwrap_or(info.prefill_slice)
+            ));
             Ok(backend)
         },
         tokenizer,

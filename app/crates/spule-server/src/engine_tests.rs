@@ -1584,7 +1584,7 @@ fn a_new_request_does_not_wait_for_a_long_generation() {
 
 #[test]
 fn a_newcomer_waits_for_one_slice_only() {
-    let config = EngineConfig { prefill_slice: 32, snapshot_block: 0, ..cfg() };
+    let config = EngineConfig { prefill_slice: Some(32), snapshot_block: 0, ..cfg() };
     let r = rig(config, |b| b.prefill_per_token = Duration::from_millis(4), |_| "ok".into());
     let doc = r.request(&format!("<s>[INST]Dokument: {}[/INST]", "Satz. ".repeat(60)));
     let long = r.engine.submit(doc).unwrap();
@@ -1608,8 +1608,25 @@ fn a_newcomer_waits_for_one_slice_only() {
 }
 
 #[test]
+fn the_models_prefill_slice_applies_unless_configured() {
+    // The mock's own slice is 4096.
+    let slices = |prefill_slice| {
+        let r = rig(EngineConfig { prefill_slice, snapshot_block: 0, ..cfg() }, |b| b.max_context = 32_768, |_| "ok".into());
+        let doc = r.request(&format!("<s>[INST]{}[/INST]", "Satz. ".repeat(2000)));
+        let len = doc.prompt.len();
+        r.run(doc);
+        let p = r.stats.lock().unwrap().prefills.clone();
+        assert_eq!(p.iter().sum::<usize>(), len);
+        assert!(len > 8192, "{len}");
+        p[0]
+    };
+    assert_eq!(slices(None), 4096);
+    assert_eq!(slices(Some(2048)), 2048);
+}
+
+#[test]
 fn long_prompts_prefill_in_slices_while_others_decode() {
-    let config = EngineConfig { prefill_slice: 16, snapshot_block: 0, ..cfg() };
+    let config = EngineConfig { prefill_slice: Some(16), snapshot_block: 0, ..cfg() };
     let r = rig(
         config,
         |b| {
@@ -1792,7 +1809,7 @@ fn a_request_without_memory_to_start_waits_for_a_running_one() {
 
 #[test]
 fn a_cancel_between_prefill_slices_keeps_the_prompt_part() {
-    let config = EngineConfig { prefill_slice: 8, snapshot_block: 0, ..cfg() };
+    let config = EngineConfig { prefill_slice: Some(8), snapshot_block: 0, ..cfg() };
     let r = rig(config, |b| b.prefill_per_token = Duration::from_micros(300), |_| "ok".into());
     let prompt = format!("<s>[INST]{}[/INST]", "Lang. ".repeat(100));
     let job = r.engine.submit(r.request(&prompt)).unwrap();
@@ -1910,7 +1927,7 @@ fn a_request_blocked_for_memory_still_times_out() {
 
 #[test]
 fn a_long_prompt_reserves_its_memory_once() {
-    let config = EngineConfig { prefill_slice: 16, snapshot_block: 0, ..cfg() };
+    let config = EngineConfig { prefill_slice: Some(16), snapshot_block: 0, ..cfg() };
     let r = rig(config, |_| {}, |_| "ok".into());
     let short = r.request("<s>[INST]kurz[/INST]");
     assert!(short.prompt.len() <= 16);
@@ -1930,7 +1947,7 @@ fn a_long_prompt_reserves_its_memory_once() {
 
 #[test]
 fn prefix_forks_work_inside_prefill_slices() {
-    let config = EngineConfig { snapshot_block: 256, snapshot_fine_block: 32, prefill_slice: 64, ..cfg() };
+    let config = EngineConfig { snapshot_block: 256, snapshot_fine_block: 32, prefill_slice: Some(64), ..cfg() };
     let r = rig(config, |b| b.prefix_forks = true, |_| "a".into());
     let doc: String = "Ein langes Dokument mit vielen Zeilen. ".repeat(24);
     let p1 = r.request(&format!("<s>[INST]{doc}Frage A?[/INST]")).prompt;

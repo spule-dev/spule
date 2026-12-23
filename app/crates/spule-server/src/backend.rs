@@ -151,6 +151,8 @@ pub struct ModelInfo {
     pub has_vision: bool,
     /// Largest number of tokens one decode step can return.
     pub max_tokens_per_step: usize,
+    /// Prompt tokens per prefill step when the server sets none (`EngineConfig::prefill_slice`).
+    pub prefill_slice: usize,
 }
 
 /// Result of one decode step.

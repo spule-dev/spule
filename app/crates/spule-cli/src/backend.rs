@@ -19,6 +19,17 @@ use spule_server::disk_cache::{file_name, key_from_file_name, SnapshotKey};
 /// Largest number of tokens one MTP verify step returns (`kMaxVerifyTokens` in the core).
 const MAX_VERIFY_TOKENS: u32 = 8;
 
+/// Prompt tokens per prefill step. A step is what a short request waits for next to a long
+/// prompt. NemoChonk-Flash ("mistral_large5") on TP=2: 2.6 s at 2048 against 5.8 s at 4096,
+/// for 7 % less prefill speed. The others stay at 4096, the smallest call that TP=2 runs as
+/// two overlapped micro-batches.
+fn default_prefill_slice(model_type: &str) -> usize {
+    match model_type {
+        "mistral_large5" => 2048,
+        _ => 4096,
+    }
+}
+
 pub struct FfiBackend {
     engine: Engine,
     info: ModelInfo,
@@ -38,6 +49,7 @@ impl FfiBackend {
             has_mtp: raw.has_mtp,
             has_vision: raw.has_vision,
             max_tokens_per_step: drafts as usize + 1,
+            prefill_slice: default_prefill_slice(&raw.model_type),
         };
         Ok(Self {
             engine,
@@ -239,5 +251,17 @@ impl Backend for FfiBackend {
         self.engine
             .prune_snapshots(keep)
             .map_err(|e| map_snapshot_status(e, "snapshot_prune"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flash_prefills_in_smaller_steps() {
+        assert_eq!(default_prefill_slice("mistral_large5"), 2048);
+        assert_eq!(default_prefill_slice("nemochonk"), 4096);
+        assert_eq!(default_prefill_slice(""), 4096);
     }
 }
