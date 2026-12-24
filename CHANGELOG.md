@@ -10,7 +10,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Low-bit routed experts:** The loader, the expert banks and the MoE kernels accept the EXL3 half rates `K=1.5/2.5/3.5` (mul1 codebook), and `K=1` now takes the fast paths. Experts of one bank may differ in rate: mixes up to `K=4` run in one dispatch per step on the decode, grouped and WMMA paths, wider mixes use the generic fallback. Dense layers, the head and embeddings stay at whole rates.
 - **32-head Sparse MQA (`TP=1` on NemoChonk-Flash):** the WMMA prefill and split-KV decode attention kernels (FP16 and FP8 KV) now also serve 32 query heads, as two groups of 16, instead of falling back to the generic kernel. The 8- and 16-head kernels are unchanged.
 
+### Fixed
+- **Vision:** An image that found no memory no longer makes later GPU work fail with a stale out-of-memory error.
+- **Loader:** An EXL3 token embedding whose size differs from `config.json` is refused instead of writing past its buffers.
+- **`TP=2` worker:** It notices after about 30 s that the leader machine is gone (power loss, cable) and ends, and a stray connection to its port no longer ends the wait for the leader or gets an answer. Both nodes must now report the same model fingerprint.
+- **Server:** Large request bodies share a memory budget (503 `server_busy` beyond it), one request may hold at most 1,000,000 JSON values, and large requests are parsed only a few at a time. An image URL with a multi-byte character near its start is answered with an error instead of a panic. A missing `generation_config.json` is reported at startup.
+- **Installer:** Running the `curl | bash` command again updates and uses the existing clone. An API key in the service survives a re-run and moves to `~/.config/spule/env` (mode 0600). The worker service also restarts after a clean exit. An interrupted `--verify-model` no longer leaves the model marked complete.
+
 ### Documentation
+- **NemoChonk-Flash setup:** The README names the three files the Flash repositories lack, shows the manifest without MTP, and points to the 1.75bpw quant, because 3.0bpw is currently not publicly available.
 - **NemoChonk-Flash on one machine:** The README describes the 1.75bpw quant on a single 128 GB node (`TP=1`), with settings and measured numbers.
 
 ## [0.1.0] - 2026-12-24

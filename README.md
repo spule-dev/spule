@@ -30,7 +30,7 @@ It targets both **single-box setups (`TP=1`)** and **2-node clusters (`TP=2`)** 
 | Model | Quant | Size / memory | Included | Model cards |
 |---|---|---|---|---|
 | **NemoChonk-Nano-95B-A7B-Preview** (95.2B total / 6.7B active) | EXL3 `sc_4.12bpw` (5-bit head, 6-bit vision) | ~49 GiB download. `TP=1`: 49.1 GiB weights + 4.1 GiB pool. `TP=2`: 25.5 GiB weights + 4.1 GiB pool per node | MTP, Pixtral Vision, 1M context | [mistralai (original)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [turboderp (EXL3)](https://huggingface.co/turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3/tree/sc_4.12bpw) |
-| **NemoChonk-Flash-422B-A24B-Preview** (422B total / 24B active) | EXL3 3.0bpw (Mia-AiLab preview quant) + spule EXL3 K4 MTP | ~160 GiB download + 17 GiB vision shard from the original. `TP=2` only: 84.7 GiB weights + 7.3 GiB pool per node. For `TP=1` see [Flash on one machine](#flash-on-one-machine) (1.75bpw) | MTP (requantized, see [Running NemoChonk-Flash](#running-nemochonk-flash-tp2)), Vision, 256k context | [mistralai (original)](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) · [Mia-AiLab (EXL3)](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw) |
+| **NemoChonk-Flash-422B-A24B-Preview** (422B total / 24B active) | EXL3 1.75bpw (Mia-AiLab preview quant) + spule EXL3 K4 MTP | ~101 GiB download + 17 GiB vision shard from the original. Runs on `TP=1` (see [Flash on one machine](#flash-on-one-machine)) and `TP=2`. The 3.0bpw quant (~160 GiB, `TP=2` only: 84.7 GiB weights + 7.3 GiB pool per node) is currently not publicly available | MTP (requantized, see [Running NemoChonk-Flash](#running-nemochonk-flash-tp2)), Vision, 256k context | [mistralai (original)](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) · [Mia-AiLab (EXL3)](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw) |
 
 Key numbers for NemoChonk-Nano (`main` @ `461d7d7`, official sampling defaults `temperature=1.0`, `min_p=0.005`, `mtp_drafts=3`; greedy = `temperature=0.0`):
 
@@ -42,7 +42,7 @@ Key numbers for NemoChonk-Nano (`main` @ `461d7d7`, official sampling defaults `
 | **Average decode** (all 8 sampled workloads) | | **`60.2 tok/s`** | | **`81.5 tok/s`** |
 | **Peak decode** (warm 25.6k, sampled / greedy) | `0.79 s` / `0.91 s` | `69.5` / `75.1 tok/s` | `0.42 s` / `0.40 s` | **`95.2` / `108.4 tok/s`** |
 
-Key numbers for NemoChonk-Flash on `TP=2` (`main` @ `3654b81`, greedy `temperature=0.0`, `reasoning_effort=low`, `mtp_drafts=3`, `max_context=262144`):
+Key numbers for NemoChonk-Flash 3.0bpw (currently not publicly available) on `TP=2` (`main` @ `3654b81`, greedy `temperature=0.0`, `reasoning_effort=low`, `mtp_drafts=3`, `max_context=262144`):
 
 | Workload | `TP=2` TTFT | `TP=2` Decode |
 |---|---:|---:|
@@ -54,7 +54,7 @@ Key numbers for NemoChonk-Flash on `TP=2` (`main` @ `3654b81`, greedy `temperatu
 
 With official sampling defaults (`temperature=1.0`, `min_p=0.005`, `reasoning_effort=high`), real-world chat/code decode runs around **~30–35 tok/s** (`31.0` short German chat, `34.8` Python code gen on `7671c7e`).
 
-> **Flash is a preview.** The weights are Mia-AiLab's 3.0bpw EXL3 preview quant of the Mistral preview model. In German (and likely other non-English) output we see occasional single words in another script (Thai, Hindi, Korean, Chinese) in long answers, also with stricter sampling; Nano does not show this. We believe it comes from the quantization (calibration data), not from spule: tokenizer, chat template and sampling defaults match the model card. Contributions of better quants are welcome.
+> **Flash is a preview.** The weights are Mia-AiLab's EXL3 preview quants of the Mistral preview model. With the 3.0bpw quant, in German (and likely other non-English) output we see occasional single words in another script (Thai, Hindi, Korean, Chinese) in long answers, also with stricter sampling; Nano does not show this. We believe it comes from the quantization (calibration data), not from spule: tokenizer, chat template and sampling defaults match the model card. Contributions of better quants are welcome.
 
 All workloads, greedy numbers and memory details are under [Benchmarks](#benchmarks) below.
 
@@ -203,7 +203,7 @@ spule serve \
   --disk-cache-max-gb 64
 ```
 
-> With `--world-size 2`, both nodes must run the same build and matching model/context/MTP/vision flags (validated at handshake). Stop the leader first on shutdown so in-memory cache entries flush cleanly to disk. A new build discards the disk-cache snapshots of the previous one on first start.
+> With `--world-size 2`, both nodes must run the same build and matching model/context/MTP/vision flags (validated at handshake). The worker port (29500) has no authentication and no encryption: use it only on a trusted network. `:29500` listens on every interface; `--rdma-peer <node-2-ip>:29500` on node 2 limits it to one, where `<node-2-ip>` is the IPv4 address under which the leader reaches node 2 (not that of the dummy device `tbv0`). Stop the leader first on shutdown so in-memory cache entries flush cleanly to disk. A new build discards the disk-cache snapshots of the previous one on first start.
 
 #### USB4 RDMA driver setup (`TP=2`)
 
@@ -229,11 +229,12 @@ Check that `ibv_devices` lists the `usb4_rdma*` devices on both nodes before sta
 
 ### Running NemoChonk-Flash (`TP=2`)
 
-The 3.0bpw quant needs both nodes (84.7 GiB weights + 7.3 GiB pool per node; 128 GB machines). With only one machine, use the 1.75bpw quant, see [below](#flash-on-one-machine). The model directory combines three sources, identical on both nodes:
+The quant to download is 1.75bpw. It runs on two nodes as described here and on [one machine](#flash-on-one-machine), and needs a build newer than `v0.1.0`. The 3.0bpw quant from the benchmarks is currently not publicly available; if you have it, it needs both nodes (84.7 GiB weights + 7.3 GiB pool per node; 128 GB machines) and is set up the same way. The model directory combines these sources, identical on both nodes:
 
-1. All files of [Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw) (~160 GiB, includes `params.json`, `tekken.json` and the original-format MTP layer `model-mtp.safetensors` with MXFP4 experts and BF16 linears).
+1. All files of [Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw) (~101 GiB, includes `params.json`, `tekken.json` and the original-format MTP layer `model-mtp.safetensors` with MXFP4 experts and BF16 linears).
 2. The vision shard `consolidated-00013-of-00013.safetensors` (~17 GiB) from [mistralai/NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview).
-3. *(Optional, for MTP3)* The MTP layer requantized to EXL3 (experts K4, linears K6; `mtp_linear` stays F16 from `model-mtp.safetensors`) with `./build/rocm10/spule_exl3_quant` (built with `core/`). You can parallelize across both nodes with `--shard 0/2` and `--shard 1/2` (~18 min per node), or skip this step and run with `--mtp-drafts 0`:
+3. `chat_template.jinja`, `generation_config.json` and `preprocessor_config.json` from [turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3](https://huggingface.co/turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3/tree/sc_4.12bpw) (revision `sc_4.12bpw`). The Flash repositories do not contain them; `spule` is tested with Nano's. Without the template `spule serve` does not start, without `generation_config.json` requests that set no temperature are answered greedily.
+4. *(Optional, for MTP3)* The MTP layer requantized to EXL3 (experts K4, linears K6; `mtp_linear` stays F16 from `model-mtp.safetensors`) with `./build/rocm10/spule_exl3_quant` (built with `core/`). You can parallelize across both nodes with `--shard 0/2` and `--shard 1/2` (~18 min per node), or skip this step and run with `--mtp-drafts 0`:
 
 ```bash
 # GPU encoder, resumable; check compares every unit against the source, merge writes the file spule loads
@@ -258,6 +259,19 @@ Then add a `spule-model.json` manifest next to the weights:
 }
 ```
 
+Without the MTP step, leave out the second entry; a file the manifest names must exist, also with `--mtp-drafts 0`:
+
+```json
+{
+  "dialect": "mistral_large5",
+  "params": "params.json",
+  "extra_sources": [
+    { "file": "consolidated-00013-of-00013.safetensors",
+      "include_prefixes": ["vision_encoder.", "patch_merger.", "pre_mm_projector_norm.", "vision_language_adapter."] }
+  ]
+}
+```
+
 Start it like any `TP=2` model, with the context set to 256k:
 
 ```bash
@@ -278,7 +292,7 @@ Loading takes about 3 minutes from a warm page cache. To switch between Nano and
 
 #### Flash on one 128 GB machine (`TP=1`, 1.75bpw)
 
-[Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw) (~101 GiB) stores the experts at 1 to 2.5 bits and fits on a single node. It needs a build newer than `v0.1.0`. Set up the model directory as above, with the 1.75bpw files in place of the 3.0bpw ones. The MTP layer has the same weights in both quants, so an existing `model-mtp-exl3.safetensors` can be reused.
+[Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw) (~101 GiB) stores the experts at 1 to 2.5 bits and fits on a single node. It needs a build newer than `v0.1.0`. Set up the model directory [as above](#running-nemochonk-flash-tp2). The MTP layer has the same weights in both quants, so an existing `model-mtp-exl3.safetensors` can be reused.
 
 ```bash
 SPULE_PREFILL_CHUNK=2048 spule serve --model /path/to/nemochonk-flash-1.75 \
@@ -297,7 +311,7 @@ Measured on one node over HTTP (`main` @ `c930ded`, ROCm 10.1, greedy, Vision an
 | 4 requests at once, 6k to 8k tokens each | `342–353 tok/s`, first token after `82–85 s` | `19–22 tok/s` each |
 
 - **Memory is tight:** 107 GiB in use after loading and 111 GiB at the peak of these runs, which left 8 GiB for everything else. Close other large programs first. Each context token takes about 8.6 KB per conversation. A full 256k context was not tested, so the command above stops at 128k.
-- **Two nodes:** 1.75bpw is not faster than 3.0bpw on `TP=2`, it only saves memory. Stay with 3.0bpw there.
+- **Two nodes:** 1.75bpw also runs on `TP=2`. It is not faster there than 3.0bpw was, it only needs less memory.
 - **Quality:** we did not compare the two quants. Expect more errors from 1.75bpw; in our samples, German text contained more stray English words.
 
 <a id="benchmarks"></a>
@@ -342,7 +356,7 @@ Memory footprint for `sc_4.12bpw` (including MTP + Pixtral Vision):
 </details>
 
 <details>
-<summary><strong>Benchmarks (NemoChonk-Flash-422B-A24B EXL3 3.0bpw, <code>TP=2</code>, 256k context)</strong></summary>
+<summary><strong>Benchmarks (NemoChonk-Flash-422B-A24B EXL3 3.0bpw, currently not publicly available, <code>TP=2</code>, 256k context)</strong></summary>
 
 Measured end-to-end over HTTP SSE (`spule serve`, ROCm 10.1, `max_context=262144`, `kv_fp8=true`, `mtp_drafts=3`, Vision enabled, 12 cache slots, driver in native framed mode). Single runs.
 
@@ -411,7 +425,7 @@ spule/
 
 - `spule inspect [--hip-selftest] [--model <dir>]` — check ABI version, GPU/RDMA capabilities, and optionally open a model.
 - `spule serve --model <dir> [options]` — start the OpenAI-compatible HTTP server.
-- `spule worker --model <dir> --rdma-peer :29500 [options]` — run the rank-1 RDMA worker for `TP=2`.
+- `spule worker --model <dir> --rdma-peer :29500 [options]` — run the rank-1 RDMA worker for `TP=2` (`:29500` listens on every interface, `<ip>:29500` on one; the port is unauthenticated).
 - `spule bench --model <dir> [options]` — run cold/warm/repeat benchmarks through the serving path without HTTP.
 
 #### Common `spule serve` flags
@@ -433,7 +447,7 @@ spule/
 | `--prefill-slice` | `2048` (Flash), `4096` | Prompt tokens prefilled per step, alone or not (other requests stall for one slice; up to twice as long at the end of a prompt or before a snapshot point) |
 | `--reasoning-effort` | template default | Default `reasoning_effort` when omitted by requests |
 | `--world-size` / `--rdma-peer` / `--rdma-rails` | `1` / none / `0` | Enable `TP=2` over RDMA (`--world-size 2 --rdma-peer host:29500`) |
-| `--api-key` / `--allow-origin` | none | Optional Bearer auth (`SPULE_API_KEY`) and CORS origins |
+| `--api-key` / `--allow-origin` | none | Optional Bearer auth (or `SPULE_API_KEY` in the environment; the service set up by `install.sh` reads it from `~/.config/spule/env`) and CORS origins |
 
 #### HTTP Endpoints
 
@@ -459,7 +473,7 @@ ctest --preset rocm10 --output-on-failure
 SPULE_CORE_BUILD_DIR=$PWD/build/rocm10 cargo test --manifest-path app/Cargo.toml
 SPULE_CORE_BUILD_DIR=$PWD/build/rocm10 cargo clippy --manifest-path app/Cargo.toml --all-targets -- -D warnings
 
-# Offline installer test suite (53 stubbed cases, touches nothing on host)
+# Offline installer test suite (57 stubbed cases, touches nothing on host)
 ./tests/installer/test_install.sh
 
 # Core model parity check (prefix fork + exact MTP verification)
