@@ -18,7 +18,9 @@ use crate::backend::{BackendError, SamplingParams};
 use crate::engine::{EngineConfig, EngineHandle, EngineState};
 use crate::mock::{MockBackend, MockStats, Script};
 use crate::prompt::PromptBuilder;
-use crate::server::{router, AppState, ServerConfig};
+use crate::server::{
+    json_values, router, AppState, ServerConfig, MAX_JSON_VALUES, PROMPT_BUILDS, SMALL_BODY_BYTES,
+};
 use crate::template::ChatTemplate;
 use crate::tokenizer::test_support::toy_tokenizer;
 
@@ -39,6 +41,7 @@ struct TestServer {
     router: Router,
     stats: Arc<Mutex<MockStats>>,
     engine: EngineHandle,
+    app: Arc<AppState>,
 }
 
 struct Options {
@@ -120,9 +123,10 @@ fn server_with(
     };
     let state = AppState::new(engine.clone(), prompts, config);
     TestServer {
-        router: router(state),
+        router: router(Arc::clone(&state)),
         stats,
         engine,
+        app: state,
     }
 }
 
@@ -434,6 +438,99 @@ async fn stop_sequences_and_max_tokens() {
     assert_eq!(r["usage"]["completion_tokens"], 4);
 }
 
+fn large_body_server(reply: &'static str) -> TestServer {
+    server_with(
+        Options { max_body_bytes: 32 << 20, ..Options::default() },
+        |b| b.max_context = 4 << 20,
+        move |_| reply.into(),
+    )
+}
+
+/// A valid request whose body is a little over [`SMALL_BODY_BYTES`].
+fn large_request() -> String {
+    let pad = " ".repeat(SMALL_BODY_BYTES);
+    format!(r#"{{"messages":[{{"role":"user","content":"ok"}}],"max_tokens":4{pad}}}"#)
+}
+
+#[tokio::test]
+async fn bodies_of_many_tiny_values_are_refused_unparsed() {
+    let s = large_body_server("x");
+    let r = s.post_raw(format!(r#"{{"messages":[0{}]}}"#, ",0".repeat(MAX_JSON_VALUES))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.body.contains("JSON values"), "{}", r.body);
+}
+
+#[test]
+fn json_values_is_an_upper_bound() {
+    let cases = [
+        ("0", 1),
+        ("[]", 2),
+        ("[1,2,3]", 4),
+        (r#"{"a":1,"b":[2]}"#, 4),
+        // Text does not count, whatever it contains.
+        (r#"["a,b\\",",[{\""]"#, 3),
+    ];
+    for (text, n) in cases {
+        assert_eq!(json_values(text.as_bytes()), n, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn large_bodies_share_a_memory_budget() {
+    let s = large_body_server("eins");
+    let all = s.app.large_bodies.available_permits();
+    assert!(all >= 32 << 20, "one request of the maximum size always fits");
+    let taken = Arc::clone(&s.app.large_bodies).try_acquire_many_owned(all as u32).unwrap();
+    let r = s.post_raw(large_request()).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.body);
+    assert_eq!(r.json()["error"]["code"], "server_busy");
+    // Ordinary chats do not depend on it.
+    let r = s.chat(json!({ "messages": user("z"), "max_tokens": 4 })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    drop(taken);
+    let r = s.post_raw(large_request()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(s.app.large_bodies.available_permits(), all, "given back");
+}
+
+#[tokio::test]
+async fn large_bodies_are_parsed_only_with_a_build_slot() {
+    let s = large_body_server("x");
+    let slots = Arc::clone(&s.app.builds).try_acquire_many_owned(PROMPT_BUILDS as u32).unwrap();
+    // A small one is parsed (and refused) at once, a large one has to wait.
+    assert_eq!(s.post_raw("{not json").await.status, StatusCode::BAD_REQUEST);
+    let large = s.post_raw(format!("{{not json{}", " ".repeat(SMALL_BODY_BYTES)));
+    // Under 1 MiB, but tens of megabytes once parsed.
+    let many = s.post_raw(format!("{{not json{}", ",0".repeat(400_000)));
+    tokio::pin!(large, many);
+    assert!(tokio::time::timeout(Duration::from_millis(300), &mut large).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(300), &mut many).await.is_err());
+    drop(slots);
+    assert_eq!(large.await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(many.await.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn requests_up_to_the_body_limit_still_pass() {
+    let s = large_body_server("eins");
+    let limit = 32 << 20;
+    let head = r#"{"max_tokens":4,"messages":[{"role":"user","content":"ok"}]"#;
+    let body = |len: usize| format!("{head}{}}}", " ".repeat(len - head.len() - 1));
+    let r = s.post_raw(body(limit)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(s.post_raw(body(limit + 1)).await.status, StatusCode::PAYLOAD_TOO_LARGE);
+    // The same in pieces, as it arrives from the network.
+    let all = s.app.large_bodies.available_permits();
+    let bytes = body(limit).into_bytes();
+    let pieces: Vec<_> = bytes.chunks(64 << 10).map(|c| Ok::<_, std::io::Error>(c.to_vec())).collect();
+    let r = s.post_raw(Body::from_stream(futures_util::stream::iter(pieces))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(s.app.large_bodies.available_permits(), all, "given back");
+    // A prompt of over a megabyte of text.
+    let r = s.chat(json!({ "messages": user(&"lang ".repeat(250_000)), "max_tokens": 4 })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
 #[tokio::test]
 async fn errors_are_openai_shaped() {
     let s = server_with(
@@ -743,9 +840,10 @@ async fn multimodal_chat_completion_and_vision_gating() {
         },
     );
     let srv = TestServer {
-        router: router(state),
+        router: router(Arc::clone(&state)),
         stats: Arc::clone(&stats),
         engine,
+        app: state,
     };
 
     let png_url = {

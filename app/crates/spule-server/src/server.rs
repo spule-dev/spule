@@ -19,7 +19,7 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -28,9 +28,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::Stream;
-use http_body_util::LengthLimitError;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use serde_json::{json, Map, Value};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::backend::SamplingParams;
 use crate::engine::{
@@ -47,11 +47,21 @@ const KEEP_ALIVE: Duration = Duration::from_secs(10);
 /// Prompt builds that may run at once. Rendering and tokenizing is CPU work that
 /// grows with the request, so a burst of large requests must not take every core
 /// and gigabytes of memory.
-const PROMPT_BUILDS: usize = 4;
+pub(crate) const PROMPT_BUILDS: usize = 4;
 /// How long a request may wait for a build slot.
 const BUILD_WAIT: Duration = Duration::from_secs(10);
 /// How long reading a request body may take.
 const BODY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bodies up to this size are read and parsed without waiting. Chats are far smaller; only
+/// images and very long prompts go beyond.
+pub(crate) const SMALL_BODY_BYTES: usize = 1 << 20;
+/// Bytes of larger bodies held in memory at a time, in bodies of the maximum size.
+const LARGE_BODIES: usize = 8;
+/// JSON values one request may hold. A value takes 72 bytes or more once parsed, but as
+/// little as two bytes in the body (`0,`).
+pub(crate) const MAX_JSON_VALUES: usize = 1_000_000;
+/// Requests with more JSON values than this count as large, whatever their size in bytes.
+const SMALL_BODY_VALUES: usize = 50_000;
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -97,17 +107,25 @@ pub struct AppState {
     prompts: Arc<PromptBuilder>,
     config: ServerConfig,
     started: u64,
-    builds: Arc<Semaphore>,
+    pub(crate) builds: Arc<Semaphore>,
+    /// Bytes that may still be read into large request bodies.
+    pub(crate) large_bodies: Arc<Semaphore>,
 }
 
 impl AppState {
     pub fn new(engine: EngineHandle, prompts: PromptBuilder, config: ServerConfig) -> Arc<Self> {
+        let large_bodies = config
+            .max_body_bytes
+            .saturating_mul(LARGE_BODIES)
+            .min(u32::MAX as usize)
+            .min(Semaphore::MAX_PERMITS);
         Arc::new(Self {
             engine,
             prompts: Arc::new(prompts),
             config,
             started: unix_now(),
             builds: Arc::new(Semaphore::new(PROMPT_BUILDS)),
+            large_bodies: Arc::new(Semaphore::new(large_bodies)),
         })
     }
 
@@ -395,36 +413,113 @@ fn header_priority(headers: &HeaderMap) -> Result<Option<Priority>, ApiError> {
     }
 }
 
+/// Reads a request body of at most `max_body_bytes`. What goes beyond the first
+/// [`SMALL_BODY_BYTES`] is taken from the budget all large bodies share, as it arrives (a client
+/// that announces much and sends nothing holds nothing). The permit gives it back.
+async fn read_body(app: &AppState, body: Body) -> Result<(Vec<u8>, Option<OwnedSemaphorePermit>), ApiError> {
+    let limit = app.config.max_body_bytes;
+    let mut body = Limited::new(body, limit);
+    let mut data = Vec::new();
+    let mut held: Option<OwnedSemaphorePermit> = None;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| {
+            if e.downcast_ref::<LengthLimitError>().is_some() {
+                ApiError::too_large(format!("request body exceeds {limit} bytes"))
+            } else {
+                ApiError::invalid(format!("could not read the request body: {e}"), None)
+            }
+        })?;
+        let Ok(chunk) = frame.into_data() else { continue };
+        data.extend_from_slice(&chunk);
+        let have = held.as_ref().map_or(0, OwnedSemaphorePermit::num_permits);
+        let more = data.len().saturating_sub(SMALL_BODY_BYTES).saturating_sub(have);
+        if more > 0 {
+            let permit = u32::try_from(more)
+                .ok()
+                .and_then(|n| Arc::clone(&app.large_bodies).try_acquire_many_owned(n).ok())
+                .ok_or_else(|| {
+                    ApiError::unavailable("too many large requests are being received", "server_busy", 1)
+                })?;
+            match held.as_mut() {
+                Some(h) => h.merge(permit),
+                None => held = Some(permit),
+            }
+        }
+    }
+    Ok((data, held))
+}
+
+/// An upper bound for the number of JSON values in `body`: every value but the first follows
+/// a `,`, `[`, `{` or, in an object, its key.
+pub(crate) fn json_values(body: &[u8]) -> usize {
+    let (mut n, mut in_string, mut escaped) = (1usize, false, false);
+    for &b in body {
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b',' | b'[' | b'{' => n += 1,
+                _ => {}
+            }
+        }
+    }
+    n
+}
+
+async fn build_permit(app: &AppState) -> Result<OwnedSemaphorePermit, ApiError> {
+    match tokio::time::timeout(BUILD_WAIT, Arc::clone(&app.builds).acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => Err(ApiError::unavailable("too many prompts are being prepared", "server_busy", 1)),
+    }
+}
+
 async fn chat_completions(State(app): State<Arc<AppState>>, req: Request) -> Response {
     let priority = match header_priority(req.headers()) {
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
-    let limit = app.config.max_body_bytes;
-    let read = tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(req.into_body(), limit)).await;
-    let body = match read {
-        Ok(Ok(body)) => body,
-        Ok(Err(e)) => {
-            let e = e.into_inner();
-            return if e.downcast_ref::<LengthLimitError>().is_some() {
-                ApiError::too_large(format!("request body exceeds {limit} bytes"))
-            } else {
-                ApiError::invalid(format!("could not read the request body: {e}"), None)
-            }
-            .into_response();
-        }
+    let read = tokio::time::timeout(BODY_TIMEOUT, read_body(&app, req.into_body())).await;
+    let (body, held) = match read {
+        Ok(Ok(read)) => read,
+        Ok(Err(e)) => return e.into_response(),
         Err(_) => return ApiError::timeout("reading the request body took too long").into_response(),
     };
-    match chat(app, body, priority).await {
+    match chat(app, body, held, priority).await {
         Ok(resp) => resp,
         Err(e) => e.into_response(),
     }
 }
 
-async fn chat(app: Arc<AppState>, body: Bytes, priority: Option<Priority>) -> Result<Response, ApiError> {
+async fn chat(
+    app: Arc<AppState>,
+    body: Vec<u8>,
+    held: Option<OwnedSemaphorePermit>,
+    priority: Option<Priority>,
+) -> Result<Response, ApiError> {
+    let values = json_values(&body);
+    if values > MAX_JSON_VALUES {
+        return Err(ApiError::invalid(
+            format!("the request holds more than {MAX_JSON_VALUES} JSON values"),
+            None,
+        ));
+    }
+    // A large request takes its build slot before it is parsed: the parsed copy lives until
+    // the prompt is built, so only a few of them exist at once.
+    let early_permit = if body.len() > SMALL_BODY_BYTES || values > SMALL_BODY_VALUES {
+        Some(build_permit(&app).await?)
+    } else {
+        None
+    };
     let mut req = openai::parse_chat_request(&body)?;
     let priority = priority.or(req.priority).unwrap_or_default();
     drop(body);
+    drop(held);
     for (key, value) in &app.config.default_kwargs {
         req.prompt
             .kwargs
@@ -460,9 +555,9 @@ async fn chat(app: Arc<AppState>, body: Bytes, priority: Option<Priority>) -> Re
 
     // Rendering and tokenizing takes CPU time and memory in proportion to the
     // text, so only a few builds run at once.
-    let permit = match tokio::time::timeout(BUILD_WAIT, Arc::clone(&app.builds).acquire_owned()).await {
-        Ok(Ok(permit)) => permit,
-        _ => return Err(ApiError::unavailable("too many prompts are being prepared", "server_busy", 1)),
+    let permit = match early_permit {
+        Some(permit) => permit,
+        None => build_permit(&app).await?,
     };
     let prompts = Arc::clone(&app.prompts);
     let messages = std::mem::take(&mut req.messages);
