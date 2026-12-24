@@ -503,7 +503,7 @@ int test_mtp_exl3_source() {
     for (const auto& l : inv.dense_linears) {
         SPULE_CHECK(l.prefix != "mtp.fc");
         if (l.prefix != "mtp.layers.0.mixer.indexer_wq_b") continue;
-        found = l.input_dim == 256u && l.output_dim == 128u && l.bits == 4u && l.codebook == STRIX_CODEBOOK_MUL1;
+        found = l.input_dim == 256u && l.output_dim == 128u && l.bits_x2 == 8u && l.codebook == STRIX_CODEBOOK_MUL1;
     }
     SPULE_CHECK(found);
 

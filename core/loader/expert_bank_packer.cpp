@@ -130,8 +130,8 @@ bool compute_expert_bank_layout(
     out.output_dim = local_out;
     out.shared_suh = true;
     out.uniform_bits = true;
-    out.min_bits = first.bits;
-    out.max_bits = first.bits;
+    out.min_bits_x2 = first.bits_x2;
+    out.max_bits_x2 = first.bits_x2;
     out.descriptors.reserve(group.experts.size());
 
     const uint64_t suh_slice_byte_off =
@@ -161,7 +161,8 @@ bool compute_expert_bank_layout(
             ex.input_dim > static_cast<uint32_t>(INT32_MAX) ||
             ex.output_dim > static_cast<uint32_t>(INT32_MAX) ||
             (ex.input_dim % 128u) != 0 || (ex.output_dim % 128u) != 0 ||
-            ex.bits < 1 || ex.bits > 8) {
+            ex.bits_x2 < 2 || ex.bits_x2 > 16 ||
+            ((ex.bits_x2 & 1u) != 0 && (ex.bits_x2 > 7 || ex.codebook != STRIX_CODEBOOK_MUL1))) {
             err = "invalid expert dimensions or bits in " + group.layer_prefix + "." +
                   group.proj_name;
             return false;
@@ -176,7 +177,7 @@ bool compute_expert_bank_layout(
         const uint64_t exp_trellis_bytes =
             static_cast<uint64_t>(ex.input_dim / 16u) *
             static_cast<uint64_t>(ex.output_dim / 16u) *
-            static_cast<uint64_t>(ex.bits * 16u) * sizeof(uint16_t);
+            static_cast<uint64_t>(ex.bits_x2 * 8u) * sizeof(uint16_t);
         if (ex.suh->nbytes != exp_suh_bytes || ex.svh->nbytes != exp_svh_bytes ||
             ex.trellis->nbytes != exp_trellis_bytes) {
             err = "expert tensor byte size mismatch in " + group.layer_prefix + "." +
@@ -186,7 +187,7 @@ bool compute_expert_bank_layout(
         const uint64_t local_trellis_bytes =
             static_cast<uint64_t>(local_in / 16u) *
             static_cast<uint64_t>(local_out / 16u) *
-            static_cast<uint64_t>(ex.bits * 16u) * sizeof(uint16_t);
+            static_cast<uint64_t>(ex.bits_x2 * 8u) * sizeof(uint16_t);
 
         if (e == 0) {
             first_suh_slice = ex.suh->data + suh_slice_byte_off;
@@ -194,11 +195,11 @@ bool compute_expert_bank_layout(
                                static_cast<size_t>(local_suh_bytes)) != 0) {
             out.shared_suh = false;
         }
-        if (ex.bits != first.bits) {
+        if (ex.bits_x2 != first.bits_x2) {
             out.uniform_bits = false;
         }
-        out.min_bits = std::min(out.min_bits, ex.bits);
-        out.max_bits = std::max(out.max_bits, ex.bits);
+        out.min_bits_x2 = std::min(out.min_bits_x2, ex.bits_x2);
+        out.max_bits_x2 = std::max(out.max_bits_x2, ex.bits_x2);
 
         if (!align_up_checked(trellis_cursor, kTrellisAlign, trellis_cursor)) {
             err = "trellis byte offset overflow in " + group.layer_prefix;
@@ -209,7 +210,7 @@ bool compute_expert_bank_layout(
         desc.trellis_byte_offset = trellis_cursor;
         desc.suh_elem_offset = suh_cursor;
         desc.svh_elem_offset = svh_cursor;
-        desc.bits = ex.bits;
+        desc.bits_x2 = ex.bits_x2;
         desc.codebook = static_cast<uint16_t>(ex.codebook);
         desc.reserved = 0;
         out.descriptors.push_back(desc);
@@ -306,10 +307,10 @@ bool pack_expert_bank_to_gpu(
             // ColumnParallel: slice columns [rank * local_N/16 .. (rank+1) * local_N/16) into the
             // contiguous GPU trellis buffer with a 2D copy.
             const size_t spitch =
-                static_cast<size_t>(ex.output_dim / 16u) * static_cast<size_t>(ex.bits * 16u) *
+                static_cast<size_t>(ex.output_dim / 16u) * static_cast<size_t>(ex.bits_x2 * 8u) *
                 sizeof(uint16_t);
             const size_t dpitch =
-                static_cast<size_t>(layout.output_dim / 16u) * static_cast<size_t>(ex.bits * 16u) *
+                static_cast<size_t>(layout.output_dim / 16u) * static_cast<size_t>(ex.bits_x2 * 8u) *
                 sizeof(uint16_t);
             const size_t height = static_cast<size_t>(ex.input_dim / 16u);
             if (!up.copy_2d(out.d_trellis + desc.trellis_byte_offset, dpitch,

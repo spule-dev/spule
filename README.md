@@ -15,7 +15,7 @@ It targets both **single-box setups (`TP=1`)** and **2-node clusters (`TP=2`)** 
 
 ## Highlights
 
-- **Native EXL3 (`K=1..8`):** Loads Hugging Face EXL3 safetensors directly via `mmap` with on-the-fly expert-bank packing and custom zero-spill `gfx1151` Wave32 HIP kernels (ROCm 10.1 & ROCm 7.2.4).
+- **Native EXL3 (`K=1..8`):** Loads Hugging Face EXL3 safetensors directly via `mmap` with on-the-fly expert-bank packing and custom zero-spill `gfx1151` Wave32 HIP kernels (ROCm 10.1 & ROCm 7.2.4). Routed experts may also use the half rates `K=1.5/2.5/3.5` (mul1), and experts of one layer may differ in rate; mixes up to `K=4` take the fast paths.
 - **NemoChonk-Nano-95B-A7B end-to-end:** Full hybrid trunk (32× Gated DeltaProduct + 8× Sparse MQA/DSA + 28× Latent MoE + 3-stream Hyper-Connections), **1M context**, **Pixtral Vision**, and **embedded MTP** speculative decoding.
 - **NemoChonk-Flash-422B-A24B on two nodes:** The 422B Flash model (40× Gated DeltaProduct + 12× Sparse MQA/DSA, 36× Latent MoE with 512 experts / top-10) runs on `TP=2` with **256k context**, **Vision**, and **3-draft MTP** (requantized to EXL3 by spule's own `spule_exl3_quant`).
 - **Native FP8 KV & on-demand growth:** FP8 KV + DSA indexer cache (`~5.8 KiB/tok` total across all 9 attention/MTP layers) grows dynamically in 8,192-token granules, keeping session forks around `~7 ms` even at `max_context=1048576`.

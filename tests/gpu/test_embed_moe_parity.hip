@@ -4,11 +4,13 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "host_reference.hpp"
@@ -86,14 +88,25 @@ void host_embed_row_ref(
     }
 }
 
+// Decoded weights in ring order, tile after tile, so that one decode serves many routes.
+std::vector<float> host_decode(const uint32_t* trellis, int I, int N, int bits_x2, int codebook) {
+    const size_t tiles = static_cast<size_t>(I / 16) * (N / 16);
+    std::vector<float> weights(tiles * 256);
+    for (size_t t = 0; t < tiles; ++t) {
+        const uint32_t* tile = trellis + t * bits_x2 * 4;
+        for (int pos = 0; pos < 256; ++pos) {
+            weights[t * 256 + pos] = host_half(host_codebook(host_state_x2(tile, bits_x2, pos), codebook));
+        }
+    }
+    return weights;
+}
+
 void host_exl3_matvec(
-    const uint32_t* trellis,
+    const float* weights,  // from host_decode()
     const uint16_t* suh,
     const uint16_t* svh,
     int I,
     int N,
-    int K,
-    int codebook,
     const float* x,
     float* y) {
     std::vector<float> x_rot(I);
@@ -107,18 +120,15 @@ void host_exl3_matvec(
     std::fill(y, y + N, 0.0f);
     const int i_tiles = I / 16;
     const int n_tiles = N / 16;
-    const size_t tile_words = static_cast<size_t>(K) * 8;
     for (int ti = 0; ti < i_tiles; ++ti) {
         for (int tn = 0; tn < n_tiles; ++tn) {
-            const uint32_t* tile = trellis + (static_cast<size_t>(ti) * n_tiles + tn) * tile_words;
+            const float* tile = weights + (static_cast<size_t>(ti) * n_tiles + tn) * 256;
             for (int pos = 0; pos < 256; ++pos) {
                 const int lane = pos >> 3;
                 const int pair = (pos >> 1) & 3;
                 const int r_in = 2 * (lane & 3) + 8 * (pair & 1) + (pos & 1);
                 const int c_out = (lane >> 2) + 8 * (pair >> 1);
-                const uint16_t state = host_state(tile, K, pos);
-                const float w = host_half(host_codebook(state, codebook));
-                y[tn * 16 + c_out] += x_rot[ti * 16 + r_in] * w;
+                y[tn * 16 + c_out] += x_rot[ti * 16 + r_in] * tile[pos];
             }
         }
     }
@@ -129,6 +139,19 @@ void host_exl3_matvec(
     for (int n = 0; n < N; ++n) {
         y[n] *= host_half(svh[n]);
     }
+}
+
+void host_exl3_matvec(
+    const uint32_t* trellis,
+    const uint16_t* suh,
+    const uint16_t* svh,
+    int I,
+    int N,
+    int bits_x2,
+    int codebook,
+    const float* x,
+    float* y) {
+    host_exl3_matvec(host_decode(trellis, I, N, bits_x2, codebook).data(), suh, svh, I, N, x, y);
 }
 
 struct ErrorMetrics {
@@ -269,14 +292,16 @@ bool test_synth_moe(
     int I,
     int H,
     int E,
-    const std::vector<int>& expert_bits,
+    const std::vector<double>& expert_bits,  // K per expert, w1 and w2 (w2 rotated by w2_shift)
     int top_k,
     int T,
     float clamp_scale,
     float routed_scale,
     hipStream_t stream,
     bool shared_suh = false,
-    bool skewed_routing = false) {
+    bool skewed_routing = false,
+    int w2_shift = 0,
+    int bench_iters = 0) {  // > 0: time that many launches instead of checking parity
     uint64_t rng = 0xBEEF0001ull ^ (static_cast<uint64_t>(I) << 20) ^
                    (static_cast<uint64_t>(E) << 8) ^ static_cast<uint64_t>(T);
 
@@ -289,9 +314,17 @@ bool test_synth_moe(
         spule::loader::TensorView tv_svh;
     };
 
-    auto make_linear = [&](int in_d, int out_d, int K, float scale_mag) {
+    // Rates in half bits. A shift gives w1 and w2 of one expert different rates.
+    std::vector<int> k1_x2(E);
+    std::vector<int> k2_x2(E);
+    for (int e = 0; e < E; ++e) {
+        k1_x2[e] = static_cast<int>(2.0 * expert_bits[e]);
+        k2_x2[e] = static_cast<int>(2.0 * expert_bits[(e + w2_shift) % E]);
+    }
+
+    auto make_linear = [&](int in_d, int out_d, int bits_x2, float scale_mag) {
         SynthLinearData d;
-        const size_t words = static_cast<size_t>(in_d / 16) * (out_d / 16) * (K * 8);
+        const size_t words = static_cast<size_t>(in_d / 16) * (out_d / 16) * (bits_x2 * 4);
         d.trellis.resize(words);
         for (size_t i = 0; i < words; ++i) {
             d.trellis[i] = static_cast<uint32_t>(splitmix64(rng));
@@ -314,8 +347,8 @@ bool test_synth_moe(
     std::vector<SynthLinearData> w1_data(E);
     std::vector<SynthLinearData> w2_data(E);
     for (int e = 0; e < E; ++e) {
-        w1_data[e] = make_linear(I, H, expert_bits[e], 0.14f);
-        w2_data[e] = make_linear(H, I, expert_bits[e], 0.14f);
+        w1_data[e] = make_linear(I, H, k1_x2[e], 0.14f);
+        w2_data[e] = make_linear(H, I, k2_x2[e], 0.14f);
         if (shared_suh && e > 0) {
             w1_data[e].suh = w1_data[0].suh;
         }
@@ -331,9 +364,9 @@ bool test_synth_moe(
     g2.num_experts = E;
 
     for (int e = 0; e < E; ++e) {
-        auto wire = [&](SynthLinearData& d, int in_d, int out_d, int K, spule::loader::Exl3ExpertGroupSpec& g) {
+        auto wire = [&](SynthLinearData& d, int in_d, int out_d, int bits_x2, spule::loader::Exl3ExpertGroupSpec& g) {
             d.tv_trellis.dtype = spule::loader::DType::I16;
-            d.tv_trellis.shape = {in_d / 16, out_d / 16, K * 16};
+            d.tv_trellis.shape = {in_d / 16, out_d / 16, bits_x2 * 8};
             d.tv_trellis.data = reinterpret_cast<const uint8_t*>(d.trellis.data());
             d.tv_trellis.nbytes = d.trellis.size() * sizeof(uint32_t);
             d.tv_suh.dtype = spule::loader::DType::F16;
@@ -348,7 +381,7 @@ bool test_synth_moe(
             spule::loader::Exl3LinearSpec s;
             s.input_dim = in_d;
             s.output_dim = out_d;
-            s.bits = static_cast<uint16_t>(K);
+            s.bits_x2 = static_cast<uint16_t>(bits_x2);
             s.codebook = STRIX_CODEBOOK_MUL1;
             s.marker = STRIX_EXL3_MARKER_MUL1;
             s.trellis = &d.tv_trellis;
@@ -356,8 +389,8 @@ bool test_synth_moe(
             s.svh = &d.tv_svh;
             g.experts.push_back(s);
         };
-        wire(w1_data[e], I, H, expert_bits[e], g1);
-        wire(w2_data[e], H, I, expert_bits[e], g2);
+        wire(w1_data[e], I, H, k1_x2[e], g1);
+        wire(w2_data[e], H, I, k2_x2[e], g2);
     }
 
     spule::loader::ExpertBankGpu bank1;
@@ -464,46 +497,77 @@ bool test_synth_moe(
         return false;
     }
 
+    double best_ms = 0.0;
+    if (bench_iters > 0) {
+        // Best of five batches; one batch stays far below a second of GPU time.
+        for (int rep = 0; rep < 5; ++rep) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < bench_iters; ++i) (void)spule::kernels::launch_exl3_moe(p, stream);
+            (void)hipStreamSynchronize(stream);
+            const double ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / bench_iters;
+            if (rep == 0 || ms < best_ms) best_ms = ms;
+        }
+    }
+
     (void)hipFree(d_x);
     (void)hipFree(d_ids);
     (void)hipFree(d_wts);
     (void)hipFree(d_y);
     (void)hipFree(d_ws);
 
-    // Host reference
+    if (bench_iters > 0) {
+        double bits = 0.0;
+        for (int e = 0; e < E; ++e) bits += 0.25 * (k1_x2[e] + k2_x2[e]) / E;
+        std::printf("BENCH %s I=%d H=%d E=%d K=%g..%g (mean %.2f) topk=%d T=%d: %.4f ms\n", label, I, H, E,
+                    0.5 * bank1.layout.min_bits_x2, 0.5 * bank1.layout.max_bits_x2, bits, top_k, T, best_ms);
+        return true;
+    }
+
+    // Host reference: decode each expert once, run its routes, then add up in route order.
     std::vector<float> h_ref(h_x.size(), 0.0f);
-    std::vector<float> mid(H);
-    std::vector<float> out_e(I);
-    for (int t = 0; t < T; ++t) {
-        for (int s = 0; s < top_k; ++s) {
-            const int e = h_ids[static_cast<size_t>(t) * top_k + s];
-            const float wt = h_wts[static_cast<size_t>(t) * top_k + s] * routed_scale;
-            host_exl3_matvec(
-                w1_data[e].trellis.data(), w1_data[e].suh.data(), w1_data[e].svh.data(),
-                I, H, expert_bits[e], STRIX_CODEBOOK_MUL1, h_x.data() + static_cast<size_t>(t) * I, mid.data());
-            for (int h = 0; h < H; ++h) {
-                mid[h] = host_clamped_relu2(mid[h], clamp_scale);
-            }
-            host_exl3_matvec(
-                w2_data[e].trellis.data(), w2_data[e].suh.data(), w2_data[e].svh.data(),
-                H, I, expert_bits[e], STRIX_CODEBOOK_MUL1, mid.data(), out_e.data());
-            for (int i = 0; i < I; ++i) {
-                h_ref[static_cast<size_t>(t) * I + i] += out_e[i] * wt;
+    const size_t num_routes = h_ids.size();
+    std::vector<float> h_routes(num_routes * I);
+    auto run_experts = [&](int first, int step) {
+        std::vector<float> mid(H);
+        for (int e = first; e < E; e += step) {
+            if (std::find(h_ids.begin(), h_ids.end(), e) == h_ids.end()) continue;
+            const std::vector<float> w1 =
+                host_decode(w1_data[e].trellis.data(), I, H, k1_x2[e], STRIX_CODEBOOK_MUL1);
+            const std::vector<float> w2 =
+                host_decode(w2_data[e].trellis.data(), H, I, k2_x2[e], STRIX_CODEBOOK_MUL1);
+            for (size_t r = 0; r < num_routes; ++r) {
+                if (h_ids[r] != e) continue;
+                host_exl3_matvec(w1.data(), w1_data[e].suh.data(), w1_data[e].svh.data(), I, H,
+                                 h_x.data() + r / top_k * I, mid.data());
+                for (int h = 0; h < H; ++h) {
+                    mid[h] = host_clamped_relu2(mid[h], clamp_scale);
+                }
+                host_exl3_matvec(w2.data(), w2_data[e].suh.data(), w2_data[e].svh.data(), H, I, mid.data(),
+                                 h_routes.data() + r * I);
             }
         }
+    };
+    constexpr int kHostThreads = 4;
+    std::vector<std::thread> workers;
+    for (int w = 0; w < kHostThreads; ++w) workers.emplace_back(run_experts, w, kHostThreads);
+    for (auto& w : workers) w.join();
+    for (size_t r = 0; r < num_routes; ++r) {
+        const float wt = h_wts[r] * routed_scale;
+        for (int i = 0; i < I; ++i) h_ref[r / top_k * I + i] += h_routes[r * I + i] * wt;
     }
 
     const ErrorMetrics m = compare_vecs(h_got.data(), h_ref.data(), h_ref.size());
     const bool ok = m.finite && (m.max_abs < 2e-2) && (m.cos > 0.9999);
     std::printf(
-        "%s %s I=%d H=%d E=%d K=%u..%u topk=%d T=%d shared_suh=%d max_abs=%.3e rel_l2=%.3e cos=%.8f\n",
+        "%s %s I=%d H=%d E=%d K=%g..%g topk=%d T=%d shared_suh=%d max_abs=%.3e rel_l2=%.3e cos=%.8f\n",
         ok ? "PASS" : "FAIL",
         label,
         I,
         H,
         E,
-        static_cast<unsigned>(bank1.layout.min_bits),
-        static_cast<unsigned>(bank1.layout.max_bits),
+        0.5 * bank1.layout.min_bits_x2,
+        0.5 * bank1.layout.max_bits_x2,
         top_k,
         T,
         static_cast<int>(bank1.layout.shared_suh),
@@ -669,14 +733,14 @@ bool test_real_model(const std::string& model_dir, hipStream_t stream) {
                 reinterpret_cast<const uint32_t*>(qspec->trellis->data),
                 reinterpret_cast<const uint16_t*>(qspec->suh->data),
                 reinterpret_cast<const uint16_t*>(qspec->svh->data),
-                I, N, qspec->bits, static_cast<int>(qspec->codebook), h_x.data(), h_ref.data());
+                I, N, qspec->bits_x2, static_cast<int>(qspec->codebook), h_x.data(), h_ref.data());
             const ErrorMetrics m = compare_vecs(h_got.data(), h_ref.data(), N);
             const bool ok = m.finite && (m.cos > 0.9999);
             std::printf(
-                "%s real_dense \"%s\" I=%d N=%d K=%u max_abs=%.3e rel_l2=%.3e cos=%.8f\n",
+                "%s real_dense \"%s\" I=%d N=%d K=%g max_abs=%.3e rel_l2=%.3e cos=%.8f\n",
                 ok ? "PASS" : "FAIL",
                 qspec->prefix.c_str(),
-                I, N, static_cast<unsigned>(qspec->bits),
+                I, N, 0.5 * qspec->bits_x2,
                 m.max_abs, m.rel_l2, m.cos);
             all_ok &= ok;
         }
@@ -772,7 +836,7 @@ bool test_real_model(const std::string& model_dir, hipStream_t stream) {
                     reinterpret_cast<const uint32_t*>(w1.trellis->data),
                     reinterpret_cast<const uint16_t*>(w1.suh->data),
                     reinterpret_cast<const uint16_t*>(w1.svh->data),
-                    I, H, w1.bits, static_cast<int>(w1.codebook), h_x.data(), mid.data());
+                    I, H, w1.bits_x2, static_cast<int>(w1.codebook), h_x.data(), mid.data());
                 for (int h = 0; h < H; ++h) {
                     mid[h] = host_clamped_relu2(mid[h], clamp_scale);
                 }
@@ -780,7 +844,7 @@ bool test_real_model(const std::string& model_dir, hipStream_t stream) {
                     reinterpret_cast<const uint32_t*>(w2.trellis->data),
                     reinterpret_cast<const uint16_t*>(w2.suh->data),
                     reinterpret_cast<const uint16_t*>(w2.svh->data),
-                    H, I, w2.bits, static_cast<int>(w2.codebook), mid.data(), out_e.data());
+                    H, I, w2.bits_x2, static_cast<int>(w2.codebook), mid.data(), out_e.data());
                 for (int i = 0; i < I; ++i) {
                     h_ref[i] += out_e[i] * wt;
                 }
@@ -807,15 +871,37 @@ bool test_real_model(const std::string& model_dir, hipStream_t stream) {
     return all_ok;
 }
 
+// MoE step times at the Flash shape: uniform banks against a bank with the four rates of a 1.75 bpw
+// quant. 64 experts keep the synthetic bank small; decode time depends on the routed ones only.
+bool bench_lowbit_moe(hipStream_t stream) {
+    const int E = 64;
+    std::vector<double> mixed(E);
+    for (int e = 0; e < E; ++e) mixed[e] = 1.0 + 0.5 * (e % 4);
+    bool ok = true;
+    for (const int tokens : {1, 2, 4, 8, 64, 512}) {
+        const int iters = tokens <= 8 ? 50 : 5;
+        for (const double k : {1.0, 1.5, 2.0, 2.5, 3.0}) {
+            ok &= test_synth_moe("uniform", 1536, 7168, E, std::vector<double>(E, k), 10, tokens, 16.0f, 3.16f,
+                                 stream, false, false, 0, iters);
+        }
+        ok &= test_synth_moe("mixed", 1536, 7168, E, mixed, 10, tokens, 16.0f, 3.16f, stream, false, false, 1,
+                             iters);
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::string real_model_dir;
+    bool bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--real-model") == 0 && i + 1 < argc) {
             real_model_dir = argv[++i];
+        } else if (std::strcmp(argv[i], "--bench-lowbit") == 0) {
+            bench = true;
         } else {
-            std::fprintf(stderr, "Usage: %s [--real-model <dir>]\n", argv[0]);
+            std::fprintf(stderr, "Usage: %s [--real-model <dir>] [--bench-lowbit]\n", argv[0]);
             return 2;
         }
     }
@@ -826,76 +912,137 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (bench) {
+        const bool ok = bench_lowbit_moe(stream);
+        (void)hipStreamDestroy(stream);
+        return ok ? 0 : 1;
+    }
+
     bool all_ok = true;
     all_ok &= test_synth_embed(6, stream);
     all_ok &= test_synth_embed(4, stream);
     all_ok &= test_synth_moe(
-        "synth_moe_uniform_k4_t1", 768, 4096, 16, std::vector<int>(16, 4), 10, 1, 16.0f, 3.16f, stream);
+        "synth_moe_uniform_k4_t1", 768, 4096, 16, std::vector<double>(16, 4), 10, 1, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
-        "synth_moe_uniform_k4_t4", 768, 4096, 16, std::vector<int>(16, 4), 10, 4, 16.0f, 3.16f, stream);
+        "synth_moe_uniform_k4_t4", 768, 4096, 16, std::vector<double>(16, 4), 10, 4, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
-        "synth_moe_uniform_k4_t48", 768, 4096, 16, std::vector<int>(16, 4), 10, 48, 16.0f, 3.16f, stream);
+        "synth_moe_uniform_k4_t48", 768, 4096, 16, std::vector<double>(16, 4), 10, 48, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
-        "synth_moe_shared_suh_k4_t24", 768, 4096, 16, std::vector<int>(16, 4), 10, 24, 16.0f, 3.16f, stream, true);
+        "synth_moe_shared_suh_k4_t24", 768, 4096, 16, std::vector<double>(16, 4), 10, 24, 16.0f, 3.16f, stream, true);
     all_ok &= test_synth_moe(
-        "synth_moe_uniform_k2_t16", 256, 512, 8, std::vector<int>(8, 2), 4, 16, 16.0f, 3.16f, stream);
+        "synth_moe_uniform_k2_t16", 256, 512, 8, std::vector<double>(8, 2), 4, 16, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
-        "synth_moe_uniform_k3_t16", 256, 512, 8, std::vector<int>(8, 3), 4, 16, 16.0f, 3.16f, stream);
+        "synth_moe_uniform_k3_t16", 256, 512, 8, std::vector<double>(8, 3), 4, 16, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
-        "synth_moe_uniform_k8_t16", 256, 512, 8, std::vector<int>(8, 8), 4, 16, 16.0f, 3.16f, stream);
+        "synth_moe_uniform_k8_t16", 256, 512, 8, std::vector<double>(8, 8), 4, 16, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
         "synth_moe_mixed_bits", 256, 512, 8, {3, 4, 5, 6, 3, 4, 5, 6}, 4, 2, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
-        "synth_moe_wmma_bm64_t80", 256, 512, 8, std::vector<int>(8, 4), 4, 80, 16.0f, 3.16f, stream);
+        "synth_moe_wmma_bm64_t80", 256, 512, 8, std::vector<double>(8, 4), 4, 80, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
-        "synth_moe_uniform_k4_t6", 256, 512, 8, std::vector<int>(8, 4), 4, 6, 16.0f, 3.16f, stream);
+        "synth_moe_uniform_k4_t6", 256, 512, 8, std::vector<double>(8, 4), 4, 6, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
         "synth_moe_mixed_bits_t70", 128, 256, 4, {3, 4, 5, 6}, 2, 70, 16.0f, 3.16f, stream);
     // M3.5 regression tests: Path A/B1 shared_suh + Split-K w2, low-avg B1, and BM=128 WMMA
     all_ok &= test_synth_moe(
-        "synth_moe_shared_suh_k4_t1", 768, 4096, 16, std::vector<int>(16, 4), 10, 1, 16.0f, 3.16f, stream, true);
+        "synth_moe_shared_suh_k4_t1", 768, 4096, 16, std::vector<double>(16, 4), 10, 1, 16.0f, 3.16f, stream, true);
     all_ok &= test_synth_moe(
-        "synth_moe_shared_suh_k4_t4", 768, 4096, 16, std::vector<int>(16, 4), 10, 4, 16.0f, 3.16f, stream, true);
+        "synth_moe_shared_suh_k4_t4", 768, 4096, 16, std::vector<double>(16, 4), 10, 4, 16.0f, 3.16f, stream, true);
     all_ok &= test_synth_moe(
-        "synth_moe_b1_low_avg_t20", 256, 512, 128, std::vector<int>(128, 4), 4, 20, 16.0f, 3.16f, stream);
+        "synth_moe_b1_low_avg_t20", 256, 512, 128, std::vector<double>(128, 4), 4, 20, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
-        "synth_moe_wmma_bm128_t160", 256, 512, 8, std::vector<int>(8, 4), 4, 160, 16.0f, 3.16f, stream);
+        "synth_moe_wmma_bm128_t160", 256, 512, 8, std::vector<double>(8, 4), 4, 160, 16.0f, 3.16f, stream);
     // Fix-pass regression tests: Path B1 split2/nosplit/count=8, Path A nosplit, Path B2 BM=128
     all_ok &= test_synth_moe(
-        "synth_moe_b1_w2split2_t2", 256, 512, 8, std::vector<int>(8, 4), 4, 2, 16.0f, 3.16f, stream);
+        "synth_moe_b1_w2split2_t2", 256, 512, 8, std::vector<double>(8, 4), 4, 2, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
-        "synth_moe_b1_w2nosplit_t3", 256, 512, 8, std::vector<int>(8, 4), 4, 3, 16.0f, 3.16f, stream);
+        "synth_moe_b1_w2nosplit_t3", 256, 512, 8, std::vector<double>(8, 4), 4, 3, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
-        "synth_moe_b1_count8_t8", 128, 256, 2, std::vector<int>(2, 4), 2, 8, 16.0f, 3.16f, stream);
+        "synth_moe_b1_count8_t8", 128, 256, 2, std::vector<double>(2, 4), 2, 8, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
-        "synth_moe_t1_nosplit", 256, 512, 70, std::vector<int>(70, 4), 65, 1, 16.0f, 3.16f, stream);
+        "synth_moe_t1_nosplit", 256, 512, 70, std::vector<double>(70, 4), 65, 1, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
-        "synth_moe_wmma_bm128_t210", 128, 256, 4, std::vector<int>(4, 4), 2, 210, 16.0f, 3.16f, stream);
+        "synth_moe_wmma_bm128_t210", 128, 256, 4, std::vector<double>(4, 4), 2, 210, 16.0f, 3.16f, stream);
     // M4.0.5 regression tests: Path B1 grid-stride (n_tasks > 24) and <Bits,4> no-split w2
     all_ok &= test_synth_moe(
-        "synth_moe_b1_gridstride_t4", 256, 512, 64, std::vector<int>(64, 4), 10, 4, 16.0f, 3.16f, stream);
+        "synth_moe_b1_gridstride_t4", 256, 512, 64, std::vector<double>(64, 4), 10, 4, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
-        "synth_moe_b1_w2nosplit_r4_t3", 256, 256, 8, std::vector<int>(8, 4), 4, 3, 16.0f, 3.16f, stream);
+        "synth_moe_b1_w2nosplit_r4_t3", 256, 256, 8, std::vector<double>(8, 4), 4, 3, 16.0f, 3.16f, stream);
     // M4.0.7 regression tests: multi-chunk s_act (>48 w1 tiles and >64 w2 split tiles) across
     // T=1, T=4 (count=1,2,4, shared_suh, grid-stride n_tasks>24), and T=6 (MaxRows=8, >24 w1 tiles)
     all_ok &= test_synth_moe(
-        "synth_moe_multichunk_w1_w2_t1", 1024, 4608, 2, std::vector<int>(2, 4), 2, 1, 16.0f, 3.16f, stream, true);
+        "synth_moe_multichunk_w1_w2_t1", 1024, 4608, 2, std::vector<double>(2, 4), 2, 1, 16.0f, 3.16f, stream, true);
     all_ok &= test_synth_moe(
-        "synth_moe_multichunk_w1_w2_t4", 1024, 4608, 2, std::vector<int>(2, 4), 2, 4, 16.0f, 3.16f, stream);
+        "synth_moe_multichunk_w1_w2_t4", 1024, 4608, 2, std::vector<double>(2, 4), 2, 4, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
-        "synth_moe_multichunk_gridstride_t4", 1024, 4608, 32, std::vector<int>(32, 4), 8, 4, 16.0f, 3.16f, stream, true);
+        "synth_moe_multichunk_gridstride_t4", 1024, 4608, 32, std::vector<double>(32, 4), 8, 4, 16.0f, 3.16f, stream, true);
     all_ok &= test_synth_moe(
-        "synth_moe_multichunk_r8_t6", 512, 256, 4, std::vector<int>(4, 4), 2, 6, 16.0f, 3.16f, stream);
+        "synth_moe_multichunk_r8_t6", 512, 256, 4, std::vector<double>(4, 4), 2, 6, 16.0f, 3.16f, stream);
     // M5.2/M5.5 regressions: skewed 3-bucket multi-sort (t256+t128+t64+empty, shared_suh=false/true)
     // and single-bucket BM=128 single-buf (avg_rows=70 in 56..79)
     all_ok &= test_synth_moe(
-        "synth_moe_3bucket_bk64_t400", 128, 256, 4, std::vector<int>(4, 4), 2, 400, 16.0f, 3.16f, stream);
+        "synth_moe_3bucket_bk64_t400", 128, 256, 4, std::vector<double>(4, 4), 2, 400, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
-        "synth_moe_3bucket_skewed_t500", 128, 256, 6, std::vector<int>(6, 4), 2, 500, 16.0f, 3.16f, stream, false, true);
+        "synth_moe_3bucket_skewed_t500", 128, 256, 6, std::vector<double>(6, 4), 2, 500, 16.0f, 3.16f, stream, false, true);
     all_ok &= test_synth_moe(
-        "synth_moe_3bucket_skewed_shared_t500", 128, 256, 6, std::vector<int>(6, 4), 2, 500, 16.0f, 3.16f, stream, true, true);
+        "synth_moe_3bucket_skewed_shared_t500", 128, 256, 6, std::vector<double>(6, 4), 2, 500, 16.0f, 3.16f, stream, true, true);
     all_ok &= test_synth_moe(
-        "synth_moe_bm128_single_t140", 128, 256, 4, std::vector<int>(4, 4), 2, 140, 16.0f, 3.16f, stream);
+        "synth_moe_bm128_single_t140", 128, 256, 4, std::vector<double>(4, 4), 2, 140, 16.0f, 3.16f, stream);
+
+    // Low-bit rates: K = 1 and half rates in uniform banks, and banks whose experts differ in rate
+    // (w1 and w2 of one expert too), on every path: T=1 split/no split, B1 with 4 and 8 rows,
+    // WMMA BM=32/64/128 and the three-bucket sort with BM=256.
+    for (const double k : {1.0, 1.5, 2.5, 3.5}) {
+        for (const int tokens : {1, 4, 6, 24, 80, 160, 400}) {
+            const int dim = tokens < 24 ? 256 : 128;  // keeps the host reference short
+            all_ok &= test_synth_moe("synth_moe_lowbit_uniform", dim, 2 * dim, 8, std::vector<double>(8, k), 4,
+                                     tokens, 16.0f, 3.16f, stream);
+        }
+    }
+    const std::vector<double> mixed_low = {1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 1.5};
+    for (const bool shared : {false, true}) {
+        for (const int tokens : {1, 2, 3, 4, 6, 8, 24, 80, 160, 400}) {
+            const int dim = tokens < 24 ? 256 : 128;
+            all_ok &= test_synth_moe("synth_moe_lowbit_mixed", dim, 2 * dim, 8, mixed_low, 4, tokens, 16.0f, 3.16f,
+                                     stream, shared, false, 3);
+        }
+    }
+    // Shapes that pick the other w2 variants: H = 4 * I splits the K walk (T=1 and T=4), H = I does not.
+    for (const double k : {1.0, 1.5, 2.5, 3.5}) {
+        for (const int tokens : {1, 4}) {
+            all_ok &= test_synth_moe("synth_moe_lowbit_wide", 256, 1024, 8, std::vector<double>(8, k), 4, tokens,
+                                     16.0f, 3.16f, stream);
+        }
+        all_ok &= test_synth_moe("synth_moe_lowbit_square", 256, 256, 8, std::vector<double>(8, k), 4, 3, 16.0f,
+                                 3.16f, stream);
+    }
+    for (const int tokens : {1, 4}) {
+        all_ok &= test_synth_moe("synth_moe_lowbit_mixed_wide", 256, 1024, 8, mixed_low, 4, tokens, 16.0f, 3.16f,
+                                 stream, false, false, 3);
+    }
+    all_ok &= test_synth_moe("synth_moe_lowbit_mixed_square", 256, 256, 8, mixed_low, 4, 3, 16.0f, 3.16f, stream,
+                             false, false, 3);
+    // 40 tasks for a grid of 24: one workgroup decodes experts of different rates one after another.
+    std::vector<double> mixed64(64);
+    for (int e = 0; e < 64; ++e) mixed64[e] = 1.0 + 0.5 * (e % 7);
+    for (const bool shared : {false, true}) {
+        for (const int hidden : {256, 512}) {
+            all_ok &= test_synth_moe("synth_moe_lowbit_mixed_gridstride", 256, hidden, 64, mixed64, 10, 4, 16.0f,
+                                     3.16f, stream, shared, false, 3);
+        }
+    }
+    all_ok &= test_synth_moe(
+        "synth_moe_lowbit_mixed_skewed_t500", 128, 256, 6, {1.0, 2.5, 1.5, 2.0, 1.0, 1.5}, 2, 500, 16.0f, 3.16f,
+        stream, true, true, 1);
+    // Flash shape: 1536 -> 7168 with the four rates of a 1.75 bpw quant.
+    for (const int tokens : {1, 2}) {
+        all_ok &= test_synth_moe("synth_moe_lowbit_flash_shape", 1536, 7168, 12,
+                                 {1.0, 1.5, 2.0, 2.5, 1.0, 1.5, 2.0, 2.5, 1.0, 1.5, 2.0, 2.5}, 10, tokens, 16.0f,
+                                 3.16f, stream, false, false, 1);
+    }
+    // Fallback with a half rate next to K > 4.
+    all_ok &= test_synth_moe(
+        "synth_moe_fallback_half_t2", 256, 512, 4, {1.5, 5.0, 2.5, 6.0}, 4, 2, 16.0f, 3.16f, stream);
 
     if (!real_model_dir.empty()) {
         all_ok &= test_real_model(real_model_dir, stream);

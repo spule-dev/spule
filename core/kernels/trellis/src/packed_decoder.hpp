@@ -1,12 +1,23 @@
 #pragma once
+// Modified by spule-dev (2026): SaddrLane generalized to half rates (SaddrLaneX2) and split into
+// issue/finish for prefetch.
 // Independently derived modulo-32 hash and packed decoder for the measured mul1 GEMV paths.
 // The input state is unsigned16; upper bits of its container are ignored.
 #include "trellis_optimized.hpp"
 namespace strix_trellis::packed_decode {
-template<int Bits,bool FastWrap=true> struct SaddrLane {
-    static_assert(Bits>=1 && Bits<=8 && FastWrap);
+// The rate is given in half bits (BitsX2 = 2 * K). Half rates K = KA + 0.5 alternate steps of KA
+// bits (into even ring positions) and KA + 1 bits (into odd ones); the format is the one of
+// turboderp-org/exllamav3 (MIT), quant/frac.cu.
+template<int BitsX2> struct SaddrLaneX2 {
+    static_assert(BitsX2>=2 && BitsX2<=16 && (BitsX2%2==0 || BitsX2<=7));
+    static constexpr int kWords=BitsX2*4; // uint32 words per 16x16 tile
+    // First bit of the 16-bit window of a lane's first ring position (every 8th), plus one full
+    // ring: ((lane*8+1)*2K)/2 + 256*K - 16. Never a multiple of 32, so the funnel shifts below stay
+    // within 1..31. A macro, because a helper function changes the code of the whole-rate kernels.
+#define STRIX_SADDR_WINDOW_START() \
+    (((threadIdx.x&31)*8+1)*(BitsX2/2)+256*(BitsX2/2)-16+(BitsX2%2)*((threadIdx.x&31)*4+128))
     uint32_t high=0,low=0,tail=0;
-    SaddrLane() = default;
+    SaddrLaneX2() = default;
     __device__ __forceinline__ static uint32_t load(const unsigned char* base,int index) {
         uint32_t offset=uint32_t(index)*4u;
         // Keep an unsigned32 VMEM offset opaque. The C++ load remains visible to
@@ -14,13 +25,13 @@ template<int Bits,bool FastWrap=true> struct SaddrLane {
         asm("" : "+v"(offset));
         return *reinterpret_cast<const uint32_t*>(base+offset);
     }
-    __device__ explicit SaddrLane(const uint32_t* data) {
-        constexpr int count=Bits*8;
+    __device__ explicit SaddrLaneX2(const uint32_t* data) {
+        constexpr int count=kWords;
         // This reader requires a pointer uniform within each participating wave.
         // The call site scalarizes tile_n. Preserve pointer provenance instead
         // of rebuilding a generic pointer from integer halves.
         auto* base=reinterpret_cast<const unsigned char*>(data);
-        int start=((threadIdx.x&31)*8+1)*Bits+256*Bits-16;
+        int start=STRIX_SADDR_WINDOW_START();
         int index=start/32-count,shift=start&31;
         int ia=index<0?index+count:index;
         int ib=index+1>=count?index+1-count:index+1;
@@ -34,28 +45,30 @@ template<int Bits,bool FastWrap=true> struct SaddrLane {
     // waits for its loads at once (in-order vmcnt), so only this form overlaps latency.
     struct Raw { uint32_t a=0,b=0,c=0; };
     __device__ __forceinline__ static Raw issue(const uint32_t* data) {
-        constexpr int count=Bits*8;
+        constexpr int count=kWords;
         auto* base=reinterpret_cast<const unsigned char*>(data);
-        int start=((threadIdx.x&31)*8+1)*Bits+256*Bits-16;
+        int start=STRIX_SADDR_WINDOW_START();
         int index=start/32-count;
         int ia=index<0?index+count:index;
         int ib=index+1>=count?index+1-count:index+1;
         int ic=index+2>=count?index+2-count:index+2;
         return Raw{load(base,ia),load(base,ib),load(base,ic)};
     }
-    __device__ explicit SaddrLane(const Raw& r) {
-        int shift=(((threadIdx.x&31)*8+1)*Bits+256*Bits-16)&31;
+    __device__ explicit SaddrLaneX2(const Raw& r) {
+        int shift=STRIX_SADDR_WINDOW_START()&31;
         high=(r.a<<shift)|(r.b>>(32-shift));
         low=(r.b<<shift)|(r.c>>(32-shift));tail=r.c<<shift;
     }
     template<int J> __device__ __forceinline__ uint32_t state() const {
-        constexpr int offset=J*Bits;
+        constexpr int offset=(J+1)*BitsX2/2-BitsX2/2; // J * Bits for whole rates
         if constexpr(offset<=16)return(high>>(16-offset))&65535u;
         else if constexpr(offset<32)return((high<<(offset-16))|(low>>(48-offset)))&65535u;
         else if constexpr(offset<=48)return(low>>(48-offset))&65535u;
         else return((low<<(offset-48))|(tail>>(80-offset)))&65535u;
     }
 };
+#undef STRIX_SADDR_WINDOW_START
+template<int Bits> using SaddrLane=SaddrLaneX2<2*Bits>;
 template<uint32_t Multiplier,uint32_t Offset=0>
 __device__ __forceinline__ uint32_t hash16_isa(uint32_t state) {
     uint32_t high, result;

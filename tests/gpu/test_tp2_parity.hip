@@ -60,12 +60,12 @@ struct SynthExl3Linear {
     spule::loader::TensorView tv_bias;
     spule::loader::Exl3LinearSpec spec;
 
-    void build(const std::string& prefix, uint32_t in_dim, uint32_t out_dim, uint16_t bits,
+    void build(const std::string& prefix, uint32_t in_dim, uint32_t out_dim, uint16_t bits_x2,
                bool with_bias, uint32_t& seed,
                spule::loader::DType bias_dtype = spule::loader::DType::F32) {
         const size_t n_ti = in_dim / 16u;
         const size_t n_tn = out_dim / 16u;
-        const size_t n_k = bits * 16u;
+        const size_t n_k = bits_x2 * 8u;
         trellis.resize(n_ti * n_tn * n_k);
         for (auto& v : trellis) v = static_cast<uint16_t>(lcg(seed) >> 16);
         suh.resize(in_dim);
@@ -100,7 +100,7 @@ struct SynthExl3Linear {
         spec.prefix = prefix;
         spec.input_dim = in_dim;
         spec.output_dim = out_dim;
-        spec.bits = bits;
+        spec.bits_x2 = bits_x2;
         spec.codebook = STRIX_CODEBOOK_MUL1;
         spec.marker = STRIX_EXL3_MARKER_MUL1;
         spec.trellis = &tv_trellis;
@@ -171,8 +171,8 @@ bool test_dense_exl3_sharding(strix_context ctx, hipStream_t stream) {
     const uint32_t H = 512;
     SynthExl3Linear w1, w2;
     // Exercise both BF16 ColumnParallel bias slicing (w1) and F16 RowParallel rank-0 bias (w2).
-    w1.build("test.w1", D, H, 4, true, seed, spule::loader::DType::BF16);
-    w2.build("test.w2", H, D, 4, true, seed, spule::loader::DType::F16);
+    w1.build("test.w1", D, H, 8, true, seed, spule::loader::DType::BF16);
+    w2.build("test.w2", H, D, 8, true, seed, spule::loader::DType::F16);
 
     std::string err;
     strix_weights w1_full = nullptr, w2_full = nullptr;
@@ -284,10 +284,11 @@ bool test_moe_bank_and_rmsnorm_slice(hipStream_t stream) {
     g2.proj_name = "w2";
     g2.num_experts = E;
     for (uint32_t e = 0; e < E; ++e) {
-        // Mix 4-bit and 3-bit experts to exercise heterogeneous hipMemcpy2DAsync pitches.
-        const uint16_t bits = (e % 2u == 0u) ? 4u : 3u;
-        w1_ex[e].build("e" + std::to_string(e) + ".w1", L, H, bits, false, seed);
-        w2_ex[e].build("e" + std::to_string(e) + ".w2", H, L, bits, false, seed);
+        // Mix K = 4, 3, 1.5 and 2.5 experts to exercise heterogeneous hipMemcpy2DAsync pitches.
+        const uint16_t rates_x2[4] = {8u, 6u, 3u, 5u};
+        const uint16_t bits_x2 = rates_x2[e % 4u];
+        w1_ex[e].build("e" + std::to_string(e) + ".w1", L, H, bits_x2, false, seed);
+        w2_ex[e].build("e" + std::to_string(e) + ".w2", H, L, bits_x2, false, seed);
         g1.experts.push_back(w1_ex[e].spec);
         g2.experts.push_back(w2_ex[e].spec);
     }
@@ -439,7 +440,7 @@ bool test_distributed_argmax_and_q1s(strix_context ctx, hipStream_t stream) {
     const uint32_t D = 256;
     const uint32_t V = 4096;  // 2048 per rank
     SynthExl3Linear lm;
-    lm.build("lm_head", D, V, 4, false, seed);
+    lm.build("lm_head", D, V, 8, false, seed);
 
     std::string err;
     strix_weights w_full = nullptr, w_r0 = nullptr, w_r1 = nullptr;

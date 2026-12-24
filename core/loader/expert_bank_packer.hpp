@@ -18,7 +18,7 @@ struct alignas(16) ExpertDescriptor {
     uint64_t trellis_byte_offset = 0;
     uint32_t suh_elem_offset = 0;
     uint32_t svh_elem_offset = 0;
-    uint16_t bits = 0;
+    uint16_t bits_x2 = 0;  // 2 * K; odd values are the half rates (mul1)
     uint16_t codebook = 0;
     uint32_t reserved = 0;
 };
@@ -32,8 +32,8 @@ struct ExpertBankLayout {
     uint64_t total_svh_bytes = 0;
     bool shared_suh = false;
     bool uniform_bits = true;
-    uint16_t min_bits = 0;
-    uint16_t max_bits = 0;
+    uint16_t min_bits_x2 = 0;
+    uint16_t max_bits_x2 = 0;
     std::vector<ExpertDescriptor> descriptors;
 };
 

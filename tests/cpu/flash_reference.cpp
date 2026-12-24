@@ -273,11 +273,11 @@ struct TileMap {
 };
 const TileMap kTile;
 
-// The 16 bits that end at bit (pos + 1) * K of the tile's circular bit stream (MSB first per
-// 32-bit word): host_state() with a 64-bit window instead of a bit loop.
-inline uint32_t tile_state(const uint32_t* w, int words, int K, int pos) {
-    int start = (pos + 1) * K - 16;
-    if (start < 0) start += 256 * K;
+// The 16 bits that end at bit (pos + 1) * K (rounded down for half rates) of the tile's circular bit
+// stream (MSB first per 32-bit word): host_state_x2() with a 64-bit window instead of a bit loop.
+inline uint32_t tile_state(const uint32_t* w, int words, int bits_x2, int pos) {
+    int start = (pos + 1) * bits_x2 / 2 - 16;
+    if (start < 0) start += 128 * bits_x2;
     const int wi = start >> 5;
     const int sh = start & 31;
     const uint64_t win = (static_cast<uint64_t>(w[wi]) << 32) | w[(wi + 1 == words) ? 0 : wi + 1];
@@ -291,7 +291,7 @@ struct Exl3 {
     const uint8_t* svh = nullptr;
     int I = 0;
     int N = 0;
-    int K = 0;
+    int bits_x2 = 0;  // 2 * K
     int cb = kCb3Inst;
 };
 
@@ -304,16 +304,16 @@ bool load_exl3(const SafetensorsArchive& a, const std::string& prefix, Exl3& w, 
         return false;
     }
     if ((t->dtype != DType::I16 && t->dtype != DType::U16) || t->shape.size() != 3 ||
-        t->shape[0] <= 0 || t->shape[1] <= 0 || t->shape[2] % 16 != 0) {
+        t->shape[0] <= 0 || t->shape[1] <= 0 || t->shape[2] <= 0 || t->shape[2] % 8 != 0) {
         err = "bad trellis " + t->name;
         return false;
     }
     w.name = prefix;
     w.I = static_cast<int>(t->shape[0] * 16);
     w.N = static_cast<int>(t->shape[1] * 16);
-    w.K = static_cast<int>(t->shape[2] / 16);
-    if (w.K < 1 || w.K > 8 || w.I % 128 != 0 || w.N % 128 != 0 ||
-        t->nbytes != static_cast<size_t>(w.I / 16) * (w.N / 16) * 32u * w.K) {
+    w.bits_x2 = static_cast<int>(t->shape[2] / 8);
+    if (w.bits_x2 < 2 || w.bits_x2 > 16 || (w.bits_x2 % 2 != 0 && w.bits_x2 > 7) || w.I % 128 != 0 || w.N % 128 != 0 ||
+        t->nbytes != static_cast<size_t>(w.I / 16) * (w.N / 16) * 16u * w.bits_x2) {
         err = "unsupported trellis shape " + t->name;
         return false;
     }
@@ -343,7 +343,7 @@ inline float half_at(const uint8_t* p, size_t i) {
 void exl3_forward(const Exl3& w, const float* X, int T, float* Y, Pool* pool) {
     const int I = w.I;
     const int N = w.N;
-    const int K = w.K;
+    const int bits_x2 = w.bits_x2;
     std::vector<float> xr(static_cast<size_t>(T) * I);
     for (int t = 0; t < T; ++t) {
         float* r = &xr[static_cast<size_t>(t) * I];
@@ -352,7 +352,7 @@ void exl3_forward(const Exl3& w, const float* X, int T, float* Y, Pool* pool) {
     }
     const int n_tiles = N / 16;
     const int i_tiles = I / 16;
-    const int words = 8 * K;
+    const int words = 4 * bits_x2;
     const size_t tile_bytes = static_cast<size_t>(words) * 4u;
     const float* lut = g_lut[w.cb].data();
     const int workers = pool ? pool->threads() : 1;
@@ -365,7 +365,7 @@ void exl3_forward(const Exl3& w, const float* X, int T, float* Y, Pool* pool) {
         for (int ti = 0; ti < i_tiles; ++ti) {
             std::memcpy(buf, w.trellis + (static_cast<size_t>(ti) * n_tiles + tn) * tile_bytes, tile_bytes);
             for (int pos = 0; pos < 256; ++pos) {
-                wt[kTile.r[pos]][kTile.c[pos]] = lut[tile_state(buf, words, K, pos)];
+                wt[kTile.r[pos]][kTile.c[pos]] = lut[tile_state(buf, words, bits_x2, pos)];
             }
             for (int t = 0; t < T; ++t) {
                 const float* xp = &xr[static_cast<size_t>(t) * I + static_cast<size_t>(ti) * 16u];
@@ -1907,14 +1907,14 @@ int self_test() {
     };
     uint64_t rng = 0x5EED5EED12345678ull;
 
-    // 1. tile_state == host_state for every K and position.
-    for (int K = 1; K <= 8; ++K) {
-        std::vector<uint32_t> w(static_cast<size_t>(8 * K));
+    // 1. tile_state == host_state_x2 for every rate (2K, half rates up to 3.5) and position.
+    for (int k2 : {2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16}) {
+        std::vector<uint32_t> w(static_cast<size_t>(4 * k2));
         for (int rep = 0; rep < 8; ++rep) {
             for (auto& x : w) x = static_cast<uint32_t>(splitmix64(rng));
             bool ok = true;
             for (int pos = 0; pos < 256; ++pos) {
-                ok = ok && tile_state(w.data(), 8 * K, K, pos) == host_state(w.data(), K, pos);
+                ok = ok && tile_state(w.data(), 4 * k2, k2, pos) == host_state_x2(w.data(), k2, pos);
             }
             check(ok, "tile_state matches host_state");
         }
@@ -1929,10 +1929,11 @@ int self_test() {
     }
     // 3. EXL3 linear (serial and pooled) against a direct dequantized matmul.
     Pool pool(3);
-    for (int K : {2, 3, 5, 6}) {
+    for (int k2 : {2, 3, 4, 5, 6, 7, 10, 12}) {
       for (int cbt : {kCb3Inst, kCbMcg, kCbMul1}) {
+        if (k2 % 2 != 0 && cbt != kCbMul1) continue;  // half rates exist for mul1 only
         const int I = 256, N = 384, T = 3;
-        const int it = I / 16, nt = N / 16, words = 8 * K;
+        const int it = I / 16, nt = N / 16, words = 4 * k2;
         std::vector<uint32_t> trellis(static_cast<size_t>(it) * nt * words);
         for (auto& x : trellis) x = static_cast<uint32_t>(splitmix64(rng));
         std::vector<uint16_t> suh(static_cast<size_t>(I)), svh(static_cast<size_t>(N));
@@ -1946,7 +1947,7 @@ int self_test() {
         w.svh = reinterpret_cast<const uint8_t*>(svh.data());
         w.I = I;
         w.N = N;
-        w.K = K;
+        w.bits_x2 = k2;
         w.cb = cbt;
         // Direct: W[i][n] from host_state/host_codebook, y = H(H(x*suh) W) * svh in double.
         std::vector<double> Wd(static_cast<size_t>(I) * N);
@@ -1959,7 +1960,7 @@ int self_test() {
                     const int r_in = 2 * (lane & 3) + 8 * (pair & 1) + (pos & 1);
                     const int c_out = (lane >> 2) + 8 * (pair >> 1);
                     Wd[static_cast<size_t>(ti * 16 + r_in) * N + tn * 16 + c_out] =
-                        host_half(host_codebook(host_state(tile, K, pos), cbt));
+                        host_half(host_codebook(host_state_x2(tile, k2, pos), cbt));
                 }
             }
         }
@@ -1986,7 +1987,7 @@ int self_test() {
                 den += ref[i] * ref[i];
             }
             const double rel = std::sqrt(num / den);
-            std::printf("  exl3 K=%d cb=%d %s: rel_l2 %.2e\n", K, cbt, p ? "pooled" : "serial", rel);
+            std::printf("  exl3 K=%g cb=%d %s: rel_l2 %.2e\n", 0.5 * k2, cbt, p ? "pooled" : "serial", rel);
             check(rel < 1e-5, "exl3_forward matches the direct matmul");
         }
       }

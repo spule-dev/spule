@@ -94,11 +94,11 @@ void add_exl3_linear(
     const std::string& prefix,
     int64_t in_dim,
     int64_t out_dim,
-    int64_t k_bits,
+    int64_t k_bits_x2,
     uint8_t suh_pattern) {
     const int64_t i_tiles = in_dim / 16;
     const int64_t n_tiles = out_dim / 16;
-    const int64_t k_dim = k_bits * 16;
+    const int64_t k_dim = k_bits_x2 * 8;
 
     shard.push_back({
         prefix + ".trellis",
@@ -155,8 +155,8 @@ int main() {
     std::vector<SynthTensor> shard2;
 
     // 2 dense EXL3 linears (K=6, K=8)
-    add_exl3_linear(shard1, "model.language_model.layers.0.mlp.w1", 128, 256, 6, 0x3C);
-    add_exl3_linear(shard1, "model.language_model.layers.0.self_attn.q_proj", 128, 128, 8, 0x3C);
+    add_exl3_linear(shard1, "model.language_model.layers.0.mlp.w1", 128, 256, 12, 0x3C);
+    add_exl3_linear(shard1, "model.language_model.layers.0.self_attn.q_proj", 128, 128, 16, 0x3C);
 
     // 1 quantized embedding ([16, 1164] I16 + [12, 256] F16)
     shard1.push_back({
@@ -190,8 +190,8 @@ int main() {
     for (int e = 0; e < 8; ++e) {
         const std::string p = "model.language_model.layers.1.mlp.experts." + std::to_string(e);
         auto& dst = (e < 4) ? shard1 : shard2;
-        add_exl3_linear(dst, p + ".w1", 768, 4096, 4, 0x3Cu);
-        add_exl3_linear(dst, p + ".w2", 4096, 768, 4, static_cast<uint8_t>(0x30u + e));
+        add_exl3_linear(dst, p + ".w1", 768, 4096, 8, 0x3Cu);
+        add_exl3_linear(dst, p + ".w2", 4096, 768, 8, static_cast<uint8_t>(0x30u + e));
     }
 
     SPULE_CHECK(write_safetensors_shard(tmp_dir / "model-00001-of-00002.safetensors", shard1));
@@ -312,8 +312,8 @@ int main() {
     for (const auto& d : inv.dense_linears) {
         SPULE_CHECK(d.codebook == STRIX_CODEBOOK_MUL1);
         SPULE_CHECK(d.marker == STRIX_EXL3_MARKER_MUL1);
-        if (d.bits == 6) saw_k6 = true;
-        if (d.bits == 8) saw_k8 = true;
+        if (d.bits_x2 == 12) saw_k6 = true;
+        if (d.bits_x2 == 16) saw_k8 = true;
     }
     SPULE_CHECK(saw_k6 && saw_k8);
 
@@ -324,7 +324,7 @@ int main() {
         SPULE_CHECK(spule::loader::compute_expert_bank_layout(g, layout, err));
         SPULE_CHECK(layout.num_experts == 8);
         SPULE_CHECK(layout.uniform_bits);
-        SPULE_CHECK(layout.min_bits == 4 && layout.max_bits == 4);
+        SPULE_CHECK(layout.min_bits_x2 == 8 && layout.max_bits_x2 == 8);
         for (const auto& desc : layout.descriptors) {
             SPULE_CHECK((desc.trellis_byte_offset % 256u) == 0u);
         }
@@ -460,8 +460,8 @@ int main() {
         t.push_back({"pad.byte", "U8", {1}, {0x00u}});
         t.push_back({"lin16.bias", "F16", {128}, std::vector<uint8_t>(128u * 2u, 0x3Cu)});
         t.push_back({"linbf16.bias", "BF16", {128}, std::vector<uint8_t>(128u * 2u, 0x3Fu)});
-        add_exl3_linear(t, "lin16", 128, 128, 4, 0x3Cu);
-        add_exl3_linear(t, "linbf16", 128, 128, 4, 0x3Cu);
+        add_exl3_linear(t, "lin16", 128, 128, 8, 0x3Cu);
+        add_exl3_linear(t, "linbf16", 128, 128, 8, 0x3Cu);
         SPULE_CHECK(write_safetensors_shard(bias_dir / "model.safetensors", t));
         spule::loader::SafetensorsArchive ba;
         spule::loader::Exl3ModelInventory bi;
@@ -477,6 +477,69 @@ int main() {
             if (d.prefix == "linbf16" && d.bias->dtype == spule::loader::DType::BF16) saw_bf16 = true;
         }
         SPULE_CHECK(saw_f16 && saw_bf16);
+    }
+
+    // (7b) Low-bit experts: half rates and rates that differ inside one bank, whole and sharded.
+    {
+        const fs::path mix_dir = tmp_dir / "mixed_rates";
+        fs::create_directories(mix_dir, ec);
+        const uint16_t rates_x2[4] = {2, 3, 4, 5};  // K = 1, 1.5, 2, 2.5
+        std::vector<SynthTensor> t;
+        for (int e = 0; e < 4; ++e) {
+            const std::string p = "model.layers.0.mlp.experts." + std::to_string(e);
+            add_exl3_linear(t, p + ".w1", 256, 512, rates_x2[e], 0x3Cu);
+            add_exl3_linear(t, p + ".w2", 512, 256, 3, 0x3Cu);
+        }
+        SPULE_CHECK(write_safetensors_shard(mix_dir / "model.safetensors", t));
+        spule::loader::SafetensorsArchive ma;
+        spule::loader::Exl3ModelInventory mi;
+        std::string merr;
+        SPULE_CHECK(ma.open(mix_dir.string(), merr));
+        SPULE_CHECK(spule::loader::build_exl3_inventory(ma, mi, merr));
+        SPULE_CHECK(mi.expert_groups.size() == 2);
+        for (const auto& g : mi.expert_groups) {
+            const bool is_w1 = (g.proj_name == "w1");
+            const spule::loader::ShardMode mode =
+                is_w1 ? spule::loader::ShardMode::ColumnParallel : spule::loader::ShardMode::RowParallel;
+            for (const uint32_t world : {1u, 2u}) {
+                spule::loader::ExpertBankLayout l;
+                SPULE_CHECK(spule::loader::compute_expert_bank_layout(g, l, merr, {mode, world - 1u, world}));
+                SPULE_CHECK(l.uniform_bits == !is_w1);
+                SPULE_CHECK(l.min_bits_x2 == (is_w1 ? 2 : 3) && l.max_bits_x2 == (is_w1 ? 5 : 3));
+                SPULE_CHECK(l.descriptors.size() == 4);
+                uint64_t want = 0;
+                for (int e = 0; e < 4; ++e) {
+                    const uint16_t r = is_w1 ? rates_x2[e] : uint16_t{3};
+                    SPULE_CHECK(l.descriptors[e].bits_x2 == r);
+                    SPULE_CHECK(l.descriptors[e].trellis_byte_offset == want);
+                    // 32 x 16 tiles of 16 * r bytes, each expert padded to 256 bytes.
+                    want += ((512ull / world) * 16u * r + 255u) / 256u * 256u;
+                }
+                SPULE_CHECK(l.total_trellis_bytes == want);
+            }
+        }
+
+        // Half rates need the mul1 codebook and are for routed experts only; there is no K = 4.5.
+        struct BadRate { const char* name; const char* prefix; uint16_t bits_x2; bool mul1; const char* why; };
+        const BadRate bad_rates[] = {
+            {"half_3inst", "model.layers.0.mlp.experts.0.w1", 3, false, "mul1"},
+            {"half_k45", "model.layers.0.mlp.experts.0.w1", 9, true, "out of supported range"},
+            {"half_dense", "model.layers.0.mlp.w1", 5, true, "routed experts only"},
+        };
+        for (const BadRate& bad : bad_rates) {
+            const fs::path bad_dir = tmp_dir / bad.name;
+            fs::create_directories(bad_dir, ec);
+            std::vector<SynthTensor> bt;
+            add_exl3_linear(bt, bad.prefix, 256, 512, bad.bits_x2, 0x3Cu);
+            if (!bad.mul1) bt.pop_back();
+            SPULE_CHECK(write_safetensors_shard(bad_dir / "model.safetensors", bt));
+            spule::loader::SafetensorsArchive ba;
+            spule::loader::Exl3ModelInventory bi;
+            std::string berr;
+            SPULE_CHECK(ba.open(bad_dir.string(), berr));
+            SPULE_CHECK(!spule::loader::build_exl3_inventory(ba, bi, berr));
+            SPULE_CHECK(berr.find(bad.why) != std::string::npos);
+        }
     }
 
     // (8) Vision config + preprocessor_config.json parsing, negative ID fallback, longest_edge override,

@@ -111,18 +111,19 @@ bool decode_linear_spec(
         return false;
     }
     if (trellis.shape.size() != 3 || trellis.shape[0] <= 0 || trellis.shape[1] <= 0 ||
-        trellis.shape[2] <= 0 || (trellis.shape[2] % 16) != 0) {
+        trellis.shape[2] <= 0 || (trellis.shape[2] % 8) != 0) {
         err = "EXL3 trellis has invalid shape: " + trellis.name;
         return false;
     }
 
     const uint64_t input_dim = static_cast<uint64_t>(trellis.shape[0]) * 16u;
     const uint64_t output_dim = static_cast<uint64_t>(trellis.shape[1]) * 16u;
-    const uint64_t bits = static_cast<uint64_t>(trellis.shape[2]) / 16u;
+    // A 16x16 tile holds 16 * K uint16 words. Half rates exist for K = 1.5, 2.5 and 3.5 only.
+    const uint64_t bits_x2 = static_cast<uint64_t>(trellis.shape[2]) / 8u;
 
-    if (bits < 1 || bits > 8) {
-        err = "EXL3 trellis bits out of supported range [1..8]: " + trellis.name +
-              " (K=" + std::to_string(bits) + ")";
+    if (bits_x2 < 2 || bits_x2 > 16 || ((bits_x2 & 1u) != 0 && bits_x2 > 7)) {
+        err = "EXL3 trellis bits out of supported range [1..8, 1.5, 2.5, 3.5]: " + trellis.name +
+              " (2K=" + std::to_string(bits_x2) + ")";
         return false;
     }
     if (input_dim > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
@@ -149,7 +150,7 @@ bool decode_linear_spec(
     spec.prefix = std::string(prefix);
     spec.input_dim = static_cast<uint32_t>(input_dim);
     spec.output_dim = static_cast<uint32_t>(output_dim);
-    spec.bits = static_cast<uint16_t>(bits);
+    spec.bits_x2 = static_cast<uint16_t>(bits_x2);
     spec.trellis = &trellis;
     spec.suh = &suh;
     spec.svh = &svh;
@@ -198,6 +199,10 @@ bool decode_linear_spec(
     } else {
         spec.codebook = STRIX_CODEBOOK_3INST;
         spec.marker = STRIX_EXL3_MARKER_3INST;
+    }
+    if ((spec.bits_x2 & 1u) != 0u && spec.codebook != STRIX_CODEBOOK_MUL1) {
+        err = "half-integer EXL3 bitrates need the mul1 codebook: " + std::string(prefix);
+        return false;
     }
 
     if (auto it = name_to_idx.find(bias_name); it != name_to_idx.end()) {
@@ -276,6 +281,10 @@ bool build_exl3_inventory(
                 grouped_experts[{std::move(layer_prefix), std::move(proj_name)}].emplace_back(
                     expert_id, std::move(spec));
             } else {
+                if ((spec.bits_x2 & 1u) != 0u) {
+                    err = "half-integer EXL3 bitrates are supported for routed experts only: " + spec.prefix;
+                    return false;
+                }
                 out.dense_linears.push_back(std::move(spec));
             }
         } else if (it_signs != name_to_idx.end()) {
@@ -421,8 +430,12 @@ bool prepare_dense_exl3_linear(
         spec.input_dim > static_cast<uint32_t>(INT32_MAX) ||
         spec.output_dim > static_cast<uint32_t>(INT32_MAX) ||
         (spec.input_dim % 128u) != 0u || (spec.output_dim % 128u) != 0u ||
-        spec.bits < 1u || spec.bits > 8u) {
+        spec.bits_x2 < 2u || spec.bits_x2 > 16u) {
         err = "invalid EXL3 dimensions or bits for " + spec.prefix;
+        return false;
+    }
+    if ((spec.bits_x2 & 1u) != 0u) {
+        err = "half-integer EXL3 bitrates are supported for routed experts only: " + spec.prefix;
         return false;
     }
     const uint64_t exp_suh_bytes = static_cast<uint64_t>(spec.input_dim) * sizeof(uint16_t);
@@ -430,7 +443,7 @@ bool prepare_dense_exl3_linear(
     const uint64_t exp_trellis_bytes =
         static_cast<uint64_t>(spec.input_dim / 16u) *
         static_cast<uint64_t>(spec.output_dim / 16u) *
-        static_cast<uint64_t>(spec.bits) * 16u * sizeof(uint16_t);
+        static_cast<uint64_t>(spec.bits_x2) * 8u * sizeof(uint16_t);
     if (spec.suh->nbytes != exp_suh_bytes || spec.svh->nbytes != exp_svh_bytes ||
         spec.trellis->nbytes != exp_trellis_bytes) {
         err = "EXL3 tensor byte size mismatch for " + spec.prefix;
@@ -501,10 +514,10 @@ bool prepare_dense_exl3_linear(
         }
         const size_t n_ti = static_cast<size_t>(spec.input_dim) / 16u;
         const size_t full_row_bytes =
-            static_cast<size_t>(spec.output_dim / 16u) * static_cast<size_t>(spec.bits * 16u) *
+            static_cast<size_t>(spec.output_dim / 16u) * static_cast<size_t>(spec.bits_x2 * 8u) *
             sizeof(uint16_t);
         const size_t local_row_bytes =
-            static_cast<size_t>(local_out / 16u) * static_cast<size_t>(spec.bits * 16u) *
+            static_cast<size_t>(local_out / 16u) * static_cast<size_t>(spec.bits_x2 * 8u) *
             sizeof(uint16_t);
         if (spec.trellis->nbytes != n_ti * full_row_bytes) {
             err = "ColumnParallel trellis byte size mismatch for " + spec.prefix;
@@ -584,7 +597,7 @@ bool prepare_dense_exl3_linear(
     desc.struct_size = sizeof(desc);
     desc.abi_version = STRIX_TRELLIS_ABI_VERSION;
     desc.transport_version = STRIX_TRELLIS_TRANSPORT_VERSION;
-    desc.bits_x2 = static_cast<uint32_t>(spec.bits) * 2u;
+    desc.bits_x2 = spec.bits_x2;
     desc.rows = local_out;
     desc.columns = local_in;
     desc.codebook = spec.codebook;

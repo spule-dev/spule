@@ -1,4 +1,5 @@
 // Independent minimal Q decoder substitution, copied from our gemm.hip.
+// Modified by spule-dev (2026): follows the one-parameter SaddrLane alias.
 #include "wmma_packed.hpp"
 #include "launch_policy.hpp"
 #include "v14_core_policy.hpp"
@@ -49,7 +50,7 @@ __global__ __launch_bounds__(128) void decoder_core(const uint32_t* packed,
                 int copytile_n = tile_n;
                 if constexpr (Mode == 2) copytile_n = __builtin_amdgcn_readfirstlane(copytile_n);
                 const uint32_t* base = packed + (size_t(tile_k) * tiles_n + copytile_n) * (Bits * 8);
-                using Reader = std::conditional_t<Mode == 1, optimized::AlignedLane<Bits,true>, packed_decode::SaddrLane<Bits,true>>;
+                using Reader = std::conditional_t<Mode == 1, optimized::AlignedLane<Bits,true>, packed_decode::SaddrLane<Bits>>;
                 Reader tile(base);
                 {
                     int r = 2 * (lane % 4) + 0, c = lane / 4 + 0;

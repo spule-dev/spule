@@ -31,7 +31,8 @@ struct Exl3LinearSpec {
     std::string prefix;
     uint32_t input_dim = 0;   // I (columns)
     uint32_t output_dim = 0;  // N (rows)
-    uint16_t bits = 0;        // K (1..8)
+    // 2 * K: K = 1..8, or a half rate K = 1.5 / 2.5 / 3.5 (mul1 codebook, routed experts only).
+    uint16_t bits_x2 = 0;
     strix_codebook codebook = STRIX_CODEBOOK_3INST;
     uint32_t marker = STRIX_EXL3_MARKER_3INST;
     const TensorView* trellis = nullptr;

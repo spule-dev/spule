@@ -244,11 +244,11 @@ int run_inspect_model(const std::string& model_dir, bool pack_one_moe, uint32_t 
 
     std::map<uint16_t, size_t> dense_by_k;
     for (const auto& lin : inv.dense_linears) {
-        dense_by_k[lin.bits]++;
+        dense_by_k[lin.bits_x2]++;
     }
     std::printf("dense_exl3_linears: %zu", inv.dense_linears.size());
     for (const auto& [k, cnt] : dense_by_k) {
-        std::printf(" [K=%u:%zu]", static_cast<unsigned>(k), cnt);
+        std::printf(" [K=%g:%zu]", 0.5 * k, cnt);
     }
     std::printf("\n");
 
@@ -280,15 +280,15 @@ int run_inspect_model(const std::string& model_dir, bool pack_one_moe, uint32_t 
         }
         if (gi < 4 || gi + 2 >= inv.expert_groups.size()) {
             std::printf(
-                "  group[%zu] \"%s.%s\": experts=%u shape=[%u->%u] bits=%u..%u shared_suh=%d trellis=%.2f MiB\n",
+                "  group[%zu] \"%s.%s\": experts=%u shape=[%u->%u] bits=%g..%g shared_suh=%d trellis=%.2f MiB\n",
                 gi,
                 grp.layer_prefix.c_str(),
                 grp.proj_name.c_str(),
                 layout.num_experts,
                 layout.input_dim,
                 layout.output_dim,
-                static_cast<unsigned>(layout.min_bits),
-                static_cast<unsigned>(layout.max_bits),
+                0.5 * layout.min_bits_x2,
+                0.5 * layout.max_bits_x2,
                 static_cast<int>(layout.shared_suh),
                 static_cast<double>(layout.total_trellis_bytes) / kBytesPerMiB);
         }

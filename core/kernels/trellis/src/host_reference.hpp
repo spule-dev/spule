@@ -1,16 +1,22 @@
 #pragma once
+// Modified by spule-dev (2026): added host_state_x2 for half rates.
 #include <cstdint>
 #include <cmath>
 #include <cstring>
-static uint16_t host_state(const uint32_t* data, int bits, int position) {
-    int width = bits * 256;
-    int end = (position + 1) * bits;
+// bits_x2 = 2 * K. A half rate K = KA + 0.5 advances the ring by KA bits into even positions and by
+// KA + 1 bits into odd ones, so position i ends at bit floor((i + 1) * 2K / 2) for every rate.
+static uint16_t host_state_x2(const uint32_t* data, int bits_x2, int position) {
+    int width = bits_x2 * 128;
+    int end = (position + 1) * bits_x2 / 2;
     unsigned state = 0;
     for (int j = 16; j > 0; --j) {
         int bit = (end - j + width) % width;
         state = (state << 1) | ((data[bit / 32] >> (31 - bit % 32)) & 1);
     }
     return uint16_t(state);
+}
+static inline uint16_t host_state(const uint32_t* data, int bits, int position) {
+    return host_state_x2(data, 2 * bits, position);
 }
 static float host_half(uint16_t bits) {
     bool negative = bits >> 15;

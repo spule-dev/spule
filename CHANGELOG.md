@@ -4,6 +4,11 @@ All notable changes to `spule` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Engine & Kernels (`core/`)
+- **Low-bit routed experts:** The loader, the expert banks and the MoE kernels accept the EXL3 half rates `K=1.5/2.5/3.5` (mul1 codebook), and `K=1` now takes the fast paths. Experts of one bank may differ in rate: mixes up to `K=4` run in one dispatch per step on the decode, grouped and WMMA paths, wider mixes use the generic fallback. Dense layers, the head and embeddings stay at whole rates.
+
 ## [0.1.0] - 2026-12-24
 
 First tagged release of `spule` — standalone EXL3 inference engine for AMD Strix Halo (`gfx1151`, Wave32 UMA) with single-node (`TP=1`) and 2-node USB4 RDMA (`TP=2`) support.

@@ -40,6 +40,12 @@ if(SPULE_CPU_ONLY)
     add_test(NAME fused_both_policy COMMAND spule_test_fused_both_policy)
     set_tests_properties(fused_both_policy PROPERTIES LABELS cpu)
 
+    add_executable(spule_test_trellis_rates tests/cpu/test_trellis_rates.cpp)
+    target_include_directories(spule_test_trellis_rates PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/src")
+    target_compile_options(spule_test_trellis_rates PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-function)
+    add_test(NAME trellis_rates COMMAND spule_test_trellis_rates)
+    set_tests_properties(trellis_rates PROPERTIES LABELS cpu)
+
     add_executable(spule_test_snapshot_store
       tests/cpu/test_snapshot_store.cpp
       core/engine/snapshot_store.cpp
@@ -356,6 +362,12 @@ if(SPULE_BUILD_TESTS)
   )
   add_test(NAME sampling_speculative COMMAND spule_test_sampling_speculative)
   set_tests_properties(sampling_speculative PROPERTIES LABELS cpu)
+
+  add_executable(spule_test_trellis_rates tests/cpu/test_trellis_rates.cpp)
+  target_include_directories(spule_test_trellis_rates PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/src")
+  target_compile_options(spule_test_trellis_rates PRIVATE -Wall -Wextra -Wpedantic -Wno-unused-function)
+  add_test(NAME trellis_rates COMMAND spule_test_trellis_rates)
+  set_tests_properties(trellis_rates PROPERTIES LABELS cpu)
 
   add_executable(spule_test_snapshot_store tests/cpu/test_snapshot_store.cpp)
   target_include_directories(spule_test_snapshot_store

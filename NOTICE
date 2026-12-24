@@ -21,7 +21,9 @@ Third-party notices and format references:
 - turboderp-org/exllamav3 (MIT License)
   https://github.com/turboderp-org/exllamav3
   EXL3 quantization format and trellis/QTIP specification; the EXL3 encoder in
-  tools/exl3_quant/ is an independent implementation of that scheme.
+  tools/exl3_quant/ is an independent implementation of that scheme. The half-rate
+  tile layout (K = 1.5/2.5/3.5) follows quant/frac.cu, and the hashes in
+  tests/cpu/test_trellis_rates.cpp were computed with tests/testlib/trellis.py.
 
 - nemochonk-gufo-extension (MIT License)
   Copyright (c) 2026 NemoChonk Gufo Extension Contributors
