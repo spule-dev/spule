@@ -167,11 +167,16 @@ pub fn generation_defaults(dir: &Path) -> SamplingParams {
 }
 
 /// Like [`generation_defaults`], plus a note for every value outside the range the
-/// engine accepts (such a value is ignored; it would fail every request).
+/// engine accepts (such a value is ignored; it would fail every request) and one if the
+/// file is missing.
 pub fn read_generation_defaults(dir: &Path) -> (SamplingParams, Vec<String>) {
     let mut p = SamplingParams::greedy();
     let mut problems = Vec::new();
     let Some(cfg) = read_json(&dir.join("generation_config.json")) else {
+        problems.push(
+            "no readable generation_config.json: requests without a temperature are answered greedily (temperature 0)"
+                .into(),
+        );
         return (p, problems);
     };
     let mut read = |key: &str, ok: fn(f64) -> bool, slot: &mut f32| {
@@ -277,6 +282,12 @@ mod tests {
         assert_eq!((p.temperature, p.top_p, p.repeat_penalty, p.min_p), (0.6, 1.0, 1.0, 0.0));
         assert_eq!(problems.len(), 3, "{problems:?}");
         assert!(p.validate().is_ok());
+
+        // Without the file the defaults are greedy, which must not go unnoticed.
+        fs::remove_file(dir.join("generation_config.json")).unwrap();
+        let (p, problems) = read_generation_defaults(&dir);
+        assert_eq!(p.temperature, 0.0);
+        assert!(problems.len() == 1 && problems[0].contains("generation_config.json"), "{problems:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
