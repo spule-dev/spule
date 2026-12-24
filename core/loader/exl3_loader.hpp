@@ -78,6 +78,14 @@ bool build_exl3_inventory(
     Exl3ModelInventory& out,
     std::string& err);
 
+// The EXL3 token embedding must have the vocabulary and width config.json names: the lookup
+// kernel writes `hidden_size` floats per token into buffers sized from the config.
+bool validate_exl3_embed(
+    const Exl3EmbedSpec& spec,
+    uint32_t vocab_size,
+    uint32_t hidden_size,
+    std::string& err);
+
 bool prepare_dense_exl3_linear(
     strix_context ctx,
     const Exl3LinearSpec& spec,

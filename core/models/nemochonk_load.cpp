@@ -1387,6 +1387,9 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         }
     }
     if (emb_spec) {
+        if (!loader::validate_exl3_embed(*emb_spec, cfg_.vocab_size, cfg_.hidden_size, err)) {
+            return SPULE_ERR_UNSUPPORTED_MODEL;
+        }
         if (!kernels::upload_exl3_embed(*emb_spec, stream_, embed_, err)) {
             return SPULE_ERR_HIP;
         }

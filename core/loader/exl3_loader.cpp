@@ -408,6 +408,20 @@ bool build_exl3_inventory(
     return true;
 }
 
+bool validate_exl3_embed(
+    const Exl3EmbedSpec& spec,
+    uint32_t vocab_size,
+    uint32_t hidden_size,
+    std::string& err) {
+    if (spec.vocab_size != vocab_size || spec.hidden_size != hidden_size) {
+        err = "quantized embedding " + spec.prefix + " is [" + std::to_string(spec.vocab_size) + ", " +
+              std::to_string(spec.hidden_size) + "], but config.json expects [" +
+              std::to_string(vocab_size) + ", " + std::to_string(hidden_size) + "]";
+        return false;
+    }
+    return true;
+}
+
 bool prepare_dense_exl3_linear(
     strix_context ctx,
     const Exl3LinearSpec& spec,

@@ -307,6 +307,20 @@ int main() {
     SPULE_CHECK(emb.stride_i16 == 97);
     SPULE_CHECK(emb.bits == 6);
 
+    // The embedding must match config.json: a wider table would write past the hidden-state buffer.
+    SPULE_CHECK(spule::loader::validate_exl3_embed(emb, cfg.vocab_size, cfg.hidden_size, err));
+    {
+        spule::loader::Exl3EmbedSpec other = emb;
+        other.groups = 13;
+        other.hidden_size = 13u * 256u;
+        std::string shape_err;
+        SPULE_CHECK(!spule::loader::validate_exl3_embed(other, cfg.vocab_size, cfg.hidden_size, shape_err));
+        SPULE_CHECK(shape_err.find("[16, 3328]") != std::string::npos);
+        other = emb;
+        other.vocab_size = 15;
+        SPULE_CHECK(!spule::loader::validate_exl3_embed(other, cfg.vocab_size, cfg.hidden_size, shape_err));
+    }
+
     // Check dense linears K values
     bool saw_k6 = false, saw_k8 = false;
     for (const auto& d : inv.dense_linears) {
