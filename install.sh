@@ -1251,6 +1251,8 @@ phase_model() {
     fi
   done <<<"$manifest"
 
+  # From here on the directory only counts as complete again after everything was checked.
+  run rm -f "$marker"
   run mkdir -p "$MODEL_DIR"
   local avail
   avail=$(( $(df -Pk "$MODEL_DIR" | awk 'NR == 2 { print $4 }') * 1024 ))

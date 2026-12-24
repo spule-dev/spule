@@ -581,6 +581,24 @@ if want model_corrupt_rerun; then
   end_case
 fi
 
+if want model_verify_interrupted; then
+  # A re-check that finds a broken file and cannot replace it must not leave "complete" behind.
+  new_case model_verify_interrupted
+  hf_fixture
+  run_inst --yes --role single --only model --model-dir "$T/model"
+  check "complete at first" test -f "$T/model/.spule-download-complete"
+  head -c 4096 /dev/urandom >"$T/model/model.safetensors"
+  touch "$S/fail_download"
+  run_inst --yes --role single --only model --model-dir "$T/model" --verify-model
+  check "download fails" rc_is 1
+  check "no longer marked complete" test ! -e "$T/model/.spule-download-complete"
+  rm "$S/fail_download"
+  run_inst --yes --role single --only model --model-dir "$T/model"
+  check "next run repairs it" cmp -s "$T/model/model.safetensors" "$S/files/model.safetensors"
+  check "complete again" test -f "$T/model/.spule-download-complete"
+  end_case
+fi
+
 if want model_dir_tilde; then
   new_case model_dir_tilde
   # shellcheck disable=SC2088  # the installer has to expand it (typed at a prompt)
