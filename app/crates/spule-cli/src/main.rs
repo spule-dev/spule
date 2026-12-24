@@ -42,7 +42,11 @@ fn format_version(v: u32) -> String {
 
 fn run_inspect(model: Option<String>, do_selftest: bool) -> Result<(), String> {
     let ver = api_version();
-    println!("spule: api_version={} (0x{ver:08x})", format_version(ver));
+    println!(
+        "spule: version={} api_version={} (0x{ver:08x})",
+        env!("CARGO_PKG_VERSION"),
+        format_version(ver)
+    );
 
     let dev = probe_device().map_err(|e| format!("probe_device failed: {e}"))?;
     println!(
@@ -119,6 +123,18 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_version_matches_workspace_package() {
+        let err = Cli::try_parse_from(["spule", "--version"])
+            .err()
+            .expect("--version should exit with DisplayVersion");
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert_eq!(
+            err.to_string(),
+            format!("spule {}\n", env!("CARGO_PKG_VERSION"))
+        );
+    }
 
     #[test]
     fn cli_parses_tp2_serve_bench_and_worker() {

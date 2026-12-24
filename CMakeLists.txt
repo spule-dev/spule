@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.24)
-project(spule VERSION 0.1.0 LANGUAGES C CXX)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" SPULE_VERSION_RAW)
+string(STRIP "${SPULE_VERSION_RAW}" SPULE_VERSION)
+project(spule VERSION ${SPULE_VERSION} LANGUAGES C CXX)
 
+option(SPULE_CPU_ONLY "Build only ROCm-free CPU unit tests (for CI without ROCm)" OFF)
 option(SPULE_BUILD_BENCH "Build standalone spule_core_bench binary" ON)
 option(SPULE_BUILD_TESTS "Build unit tests" ON)
 set(SPULE_ENABLE_RDMA "AUTO" CACHE STRING "Enable libibverbs RDMA support (AUTO, ON, OFF)")
@@ -17,6 +21,41 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+if(SPULE_CPU_ONLY)
+  message(STATUS "spule ${PROJECT_VERSION}: CPU-only test build (HIP disabled)")
+  if(SPULE_BUILD_TESTS)
+    enable_testing()
+    find_package(Threads REQUIRED)
+
+    add_executable(spule_test_fp8_scale tests/cpu/test_fp8_scale.cpp)
+    target_include_directories(spule_test_fp8_scale PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core")
+    target_compile_options(spule_test_fp8_scale PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME fp8_scale COMMAND spule_test_fp8_scale)
+    set_tests_properties(fp8_scale PROPERTIES LABELS cpu)
+
+    add_executable(spule_test_fused_both_policy tests/cpu/test_fused_both_policy.cpp)
+    target_include_directories(spule_test_fused_both_policy PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/src")
+    target_compile_options(spule_test_fused_both_policy PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME fused_both_policy COMMAND spule_test_fused_both_policy)
+    set_tests_properties(fused_both_policy PROPERTIES LABELS cpu)
+
+    add_executable(spule_test_snapshot_store
+      tests/cpu/test_snapshot_store.cpp
+      core/engine/snapshot_store.cpp
+    )
+    target_include_directories(spule_test_snapshot_store
+      PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/core"
+        "${CMAKE_CURRENT_SOURCE_DIR}/core/include"
+    )
+    target_link_libraries(spule_test_snapshot_store PRIVATE Threads::Threads)
+    target_compile_options(spule_test_snapshot_store PRIVATE -O2 -Wall -Wextra -Wpedantic)
+    add_test(NAME snapshot_store COMMAND spule_test_snapshot_store)
+    set_tests_properties(snapshot_store PROPERTIES LABELS cpu)
+  endif()
+  return()
+endif()
 
 enable_language(HIP)
 set(CMAKE_HIP_STANDARD 17)
@@ -152,7 +191,11 @@ add_library(spule_core STATIC
   core/loader/exl3_loader.cpp
   core/loader/expert_bank_packer.cpp
   core/loader/staged_upload.cpp
-  core/models/nemochonk_model.cpp
+  core/models/nemochonk_decode.cpp
+  core/models/nemochonk_load.cpp
+  core/models/nemochonk_mtp.cpp
+  core/models/nemochonk_prefill.cpp
+  core/models/nemochonk_state.cpp
   core/models/nemochonk_vision.cpp
 )
 add_library(spule::core ALIAS spule_core)

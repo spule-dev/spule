@@ -1,0 +1,107 @@
+# Copyright 2026 spule-dev
+# SPDX-License-Identifier: Apache-2.0
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust (spule-server test & clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+
+      - name: Run spule-server tests
+        run: cargo test --manifest-path app/Cargo.toml -p spule-server --locked
+
+      - name: Run spule-server clippy
+        run: cargo clippy --manifest-path app/Cargo.toml -p spule-server --all-targets --locked -- -D warnings
+
+  cpp-cpu:
+    name: C++20 CPU unit tests (ROCm-free)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
+
+      - name: Configure and build CPU-only tests
+        run: |
+          cmake -S . -B build/cpu -G Ninja -DCMAKE_BUILD_TYPE=Release -DSPULE_CPU_ONLY=ON
+          cmake --build build/cpu
+
+      - name: Run CPU-only tests
+        run: ctest --test-dir build/cpu --output-on-failure
+
+  installer:
+    name: Offline installer suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax check shell scripts
+        run: bash -n install.sh tests/installer/test_install.sh
+
+      - name: Run offline installer test matrix
+        run: ./tests/installer/test_install.sh
+
+  hygiene:
+    name: Version & repository hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify VERSION matches app/Cargo.toml and release tags
+        run: |
+          set -euo pipefail
+          if (( $(wc -l < VERSION) > 1 )); then
+            echo "VERSION must be a single line" >&2
+            exit 1
+          fi
+          ver=$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' VERSION)
+          if [[ ! $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid VERSION: '$ver'" >&2
+            exit 1
+          fi
+          cargo_ver=$(awk -F'"' '
+            /^\[workspace\.package\]/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^[[:space:]]*version[[:space:]]*=/ { print $2; exit }
+          ' app/Cargo.toml)
+          if [[ "$ver" != "$cargo_ver" ]]; then
+            echo "Version mismatch: VERSION='$ver' vs app/Cargo.toml='$cargo_ver'" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            tag_ver="${GITHUB_REF#refs/tags/v}"
+            if [[ "$tag_ver" != "$ver" ]]; then
+              echo "Tag mismatch: tag='v$tag_ver' vs VERSION='$ver'" >&2
+              exit 1
+            fi
+          fi
+          if grep -q "xml2shim" CMakePresets.json; then
+            echo "Machine-local xml2shim must not be committed to CMakePresets.json" >&2
+            exit 1
+          fi
+          echo "Version OK: $ver"

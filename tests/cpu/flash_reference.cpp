@@ -6,7 +6,7 @@
 // An FP32 CPU forward pass of the trunk, computed straight from the EXL3 checkpoint with the
 // semantics the engine implements (embedding, 3 wide-residual streams, GDP / sparse-MQA mixers,
 // dense / shortcut-MoE FFNs, readout, LM head). The engine writes the matching dump when
-// SPULE_DUMP_DIR is set (eager prefill, see dump_begin in core/models/nemochonk_model.cpp), and
+// SPULE_DUMP_DIR is set (eager prefill, see dump_begin in core/models/nemochonk_prefill.cpp), and
 // `compare` puts the two side by side block by block.
 //
 //   flash_reference run --model DIR (--tokens 1,2,3 | --tokens-file F) --out DIR
