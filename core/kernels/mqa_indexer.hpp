@@ -27,7 +27,7 @@ struct RadixScratch {
 struct MqaSplitScratch {
     static constexpr int kMaxTokens = 8;
     static constexpr int kMaxChunks = 32;
-    static constexpr int kHeads = 16;
+    static constexpr int kHeads = 32;  // widest row (NemoChonk-Flash at TP=1)
     static constexpr int kHeadDim = 256;
     float* buf{nullptr};
     static constexpr std::size_t Elems() noexcept {
@@ -120,7 +120,8 @@ bool launch_indexer_topk(const float* q_idx,
                          int max_kv_len,
                          hipStream_t stream);
 
-// Multi-Query Attention (n_heads=16, n_kv_heads=1, head_dim=256, NoPE).
+// Multi-Query Attention (n_kv_heads=1, head_dim=256, NoPE). Any n_heads; the WMMA and split-KV paths
+// (wmma_mqa) cover 8, 16 and 32.
 // topk_indices == nullptr: dense causal over [0 .. pos0 + t].
 // topk_indices != nullptr: sparse over topk_indices[t, 0..top_k-1] (ignoring < 0 or >= pos0+t+1).
 bool launch_mqa_attention(const float* q,

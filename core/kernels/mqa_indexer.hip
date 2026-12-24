@@ -656,7 +656,9 @@ __launch_bounds__(256, 2) __global__
     }
 }
 
-template <int kActiveHQ>
+// kRowHeads: heads per row of q / out. With kRowHeads > kActiveHQ the kernel serves kActiveHQ
+// neighbouring heads of a wider row; the launcher moves q and out to the first of them.
+template <int kActiveHQ, int kRowHeads = kActiveHQ>
 __launch_bounds__(128, 2) __global__
     void mqa_attention_wmma_f16_kernel(const float* __restrict__ q,
                                        const __half* __restrict__ k_cache,
@@ -668,6 +670,7 @@ __launch_bounds__(128, 2) __global__
                                        int top_k,
                                        float scale) {
     static_assert(kActiveHQ == 16 || kActiveHQ == 8, "WMMA MQA supports 8 or 16 heads");
+    static_assert(kRowHeads >= kActiveHQ && kRowHeads % kActiveHQ == 0);
     const int t = static_cast<int>(blockIdx.x);
     if (t >= n_tokens) return;
     constexpr int kHQ = 16;
@@ -700,7 +703,7 @@ __launch_bounds__(128, 2) __global__
     const int d16 = lane & 7;
 
     const auto* q4 =
-        reinterpret_cast<const float4*>(q + static_cast<std::size_t>(t) * kActiveHQ * kHD);
+        reinterpret_cast<const float4*>(q + static_cast<std::size_t>(t) * kRowHeads * kHD);
     for (int i = tid; i < kHQ * (kHD / 4); i += 128) {
         const int h = i >> 6;
         const int d4 = i & 63;
@@ -901,12 +904,14 @@ __launch_bounds__(128, 2) __global__
                              128 + wave * 32 + l16, 128 + wave * 32 + 16 + l16};
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
-            out[(static_cast<std::size_t>(t) * kActiveHQ + h) * kHD + cols[u]] = o_acc[u][r] * inv_l;
+            out[(static_cast<std::size_t>(t) * kRowHeads + h) * kHD + cols[u]] = o_acc[u][r] * inv_l;
         }
     }
 }
 
-template <int kHQ>
+// kRowHeads: heads per row of q and per scratch slot group. With kRowHeads > kHQ, grid z walks the
+// groups of kHQ heads.
+template <int kHQ, int kRowHeads = kHQ>
 __launch_bounds__(256) __global__
     void mqa_attention_split_kv_kernel(const float* __restrict__ q,
                                        const __half* __restrict__ k_cache,
@@ -919,6 +924,8 @@ __launch_bounds__(256) __global__
                                        float scale,
                                        float* __restrict__ scratch) {
     static_assert(kHQ == 16 || kHQ == 8, "split-KV MQA supports 8 or 16 heads");
+    static_assert(kRowHeads >= kHQ && kRowHeads % kHQ == 0 &&
+                  kRowHeads <= MqaSplitScratch::kHeads);
     constexpr int kHD = 256;
     constexpr int kSub = 256 / kHQ;
     constexpr int kVecs = (kHD / 4) / kSub;
@@ -931,7 +938,8 @@ __launch_bounds__(256) __global__
     const int t = static_cast<int>(blockIdx.y);
     if (t >= n_tokens) return;
     const int tid = static_cast<int>(threadIdx.x);
-    const int h = (kHQ == 16) ? (tid >> 4) : (tid >> 5);
+    int h = (kHQ == 16) ? (tid >> 4) : (tid >> 5);
+    if constexpr (kRowHeads != kHQ) h += static_cast<int>(blockIdx.z) * kHQ;
     const int sub = tid & (kSub - 1);
     const int lb = tid >> 6;
     const int ld4 = tid & 63;
@@ -942,7 +950,7 @@ __launch_bounds__(256) __global__
     const int k0 = c * chunk_size;
     const int k1 = min(k0 + chunk_size, n_keys);
 
-    const std::size_t slot_stride = static_cast<std::size_t>(kHQ) * (kHD + 2);
+    const std::size_t slot_stride = static_cast<std::size_t>(kRowHeads) * (kHD + 2);
     float* out_slot =
         scratch +
         (static_cast<std::size_t>(t) * MqaSplitScratch::kMaxChunks + c) * slot_stride +
@@ -956,7 +964,7 @@ __launch_bounds__(256) __global__
     }
 
     const auto* qh4 =
-        reinterpret_cast<const float4*>(q + (static_cast<std::size_t>(t) * kHQ + h) * kHD);
+        reinterpret_cast<const float4*>(q + (static_cast<std::size_t>(t) * kRowHeads + h) * kHD);
     float4 qreg[kVecs];
     float4 oreg[kVecs];
 #pragma unroll
@@ -1051,7 +1059,7 @@ __launch_bounds__(256) __global__
     void mqa_attention_split_merge_kernel(const float* __restrict__ scratch,
                                           int n_chunks,
                                           float* __restrict__ out) {
-    static_assert(kHQ == 16 || kHQ == 8, "split-merge MQA supports 8 or 16 heads");
+    static_assert(kHQ == 32 || kHQ == 16 || kHQ == 8, "split-merge MQA supports 8, 16 or 32 heads");
     constexpr int kHD = 256;
     const int h = static_cast<int>(blockIdx.x);
     const int t = static_cast<int>(blockIdx.y);
@@ -1617,7 +1625,8 @@ __launch_bounds__(128, 3) __global__
     }
 }
 
-template <int kActiveHQ>
+// kRowHeads: see mqa_attention_wmma_f16_kernel.
+template <int kActiveHQ, int kRowHeads = kActiveHQ>
 __launch_bounds__(256, 2) __global__
     void mqa_attention_wmma_fp8_kernel(const float* __restrict__ q,
                                        const std::uint8_t* __restrict__ kv_cache,
@@ -1628,6 +1637,7 @@ __launch_bounds__(256, 2) __global__
                                        int top_k,
                                        float scale) {
     static_assert(kActiveHQ == 16 || kActiveHQ == 8, "WMMA FP8 MQA supports 8 or 16 heads");
+    static_assert(kRowHeads >= kActiveHQ && kRowHeads % kActiveHQ == 0);
     const int t = static_cast<int>(blockIdx.x);
     if (t >= n_tokens) return;
     constexpr int kHQ = 16;
@@ -1665,7 +1675,7 @@ __launch_bounds__(256, 2) __global__
     const int k_odd = k_loc & 1;
 
     const auto* q4 =
-        reinterpret_cast<const float4*>(q + static_cast<std::size_t>(t) * kActiveHQ * kHD);
+        reinterpret_cast<const float4*>(q + static_cast<std::size_t>(t) * kRowHeads * kHD);
     for (int i = tid; i < kHQ * (kHD / 4); i += 256) {
         const int h = i >> 6;
         const int d4 = i & 63;
@@ -1921,13 +1931,14 @@ __launch_bounds__(256, 2) __global__
         const int h = 2 * r + half;
         const float lv = sh_l[h];
         const float inv_l = (lv > 0.0f) ? (1.0f / lv) : 0.0f;
-        const std::size_t out_row = (static_cast<std::size_t>(t) * kActiveHQ + h) * kHD;
+        const std::size_t out_row = (static_cast<std::size_t>(t) * kRowHeads + h) * kHD;
         out[out_row + (wave * 16 + l16)] = o_acc0[r] * inv_l;
         out[out_row + (128 + wave * 16 + l16)] = o_acc1[r] * inv_l;
     }
 }
 
-template <int kHQ>
+// kRowHeads: see mqa_attention_split_kv_kernel.
+template <int kHQ, int kRowHeads = kHQ>
 __launch_bounds__(256) __global__
     void mqa_attention_split_kv_fp8_kernel(const float* __restrict__ q,
                                            const std::uint8_t* __restrict__ kv_cache,
@@ -1939,6 +1950,8 @@ __launch_bounds__(256) __global__
                                            float scale,
                                            float* __restrict__ scratch) {
     static_assert(kHQ == 16 || kHQ == 8, "split-KV FP8 MQA supports 8 or 16 heads");
+    static_assert(kRowHeads >= kHQ && kRowHeads % kHQ == 0 &&
+                  kRowHeads <= MqaSplitScratch::kHeads);
     constexpr int kHD = 256;
     constexpr int kSub = 256 / kHQ;
     constexpr int kVecs = (kHD / 4) / kSub;
@@ -1951,7 +1964,8 @@ __launch_bounds__(256) __global__
     const int t = static_cast<int>(blockIdx.y);
     if (t >= n_tokens) return;
     const int tid = static_cast<int>(threadIdx.x);
-    const int h = (kHQ == 16) ? (tid >> 4) : (tid >> 5);
+    int h = (kHQ == 16) ? (tid >> 4) : (tid >> 5);
+    if constexpr (kRowHeads != kHQ) h += static_cast<int>(blockIdx.z) * kHQ;
     const int sub = tid & (kSub - 1);
     const int lb = tid >> 6;
     const int ld4 = tid & 63;
@@ -1962,7 +1976,7 @@ __launch_bounds__(256) __global__
     const int k0 = c * chunk_size;
     const int k1 = min(k0 + chunk_size, n_keys);
 
-    const std::size_t slot_stride = static_cast<std::size_t>(kHQ) * (kHD + 2);
+    const std::size_t slot_stride = static_cast<std::size_t>(kRowHeads) * (kHD + 2);
     float* out_slot =
         scratch +
         (static_cast<std::size_t>(t) * MqaSplitScratch::kMaxChunks + c) * slot_stride +
@@ -1976,7 +1990,7 @@ __launch_bounds__(256) __global__
     }
 
     const auto* qh4 =
-        reinterpret_cast<const float4*>(q + (static_cast<std::size_t>(t) * kHQ + h) * kHD);
+        reinterpret_cast<const float4*>(q + (static_cast<std::size_t>(t) * kRowHeads + h) * kHD);
     float4 qreg[kVecs];
     float4 oreg[kVecs];
 #pragma unroll
@@ -2183,6 +2197,24 @@ __launch_bounds__(256, 2) __global__
         o_final = fmaf(s_o[w][d_idx], w_scale[w], o_final);
     }
     out[(static_cast<std::size_t>(t) * n_heads + h) * kMqaDim + d_idx] = o_final * inv_l;
+}
+
+// Head counts with WMMA / split-KV kernels: 8 and 16 directly, 32 (NemoChonk-Flash at TP=1) as two
+// groups of 16.
+constexpr bool mqa_fast_heads(int n_heads) {
+    return n_heads == 32 || n_heads == 16 || n_heads == 8;
+}
+
+// Calls launch(<heads per workgroup>, <heads per row>, args...) for a count mqa_fast_heads accepts.
+template <typename Launch, typename... Args>
+bool with_mqa_heads(int n_heads, const Launch& launch, Args... args) {
+    using std::integral_constant;
+    switch (n_heads) {
+        case 32: return launch(integral_constant<int, 16>{}, integral_constant<int, 32>{}, args...);
+        case 16: return launch(integral_constant<int, 16>{}, integral_constant<int, 16>{}, args...);
+        case 8: return launch(integral_constant<int, 8>{}, integral_constant<int, 8>{}, args...);
+        default: return false;
+    }
 }
 
 }  // namespace
@@ -2573,32 +2605,38 @@ bool launch_mqa_attention(const float* q,
                           bool wmma_mqa) {
     if (n_tokens <= 0) return true;
     if (head_dim != kMqaDim || (topk_indices != nullptr && top_k <= 0)) return false;
-    if (wmma_mqa && (n_heads == 16 || n_heads == 8) && head_dim == 256 &&
+    if (wmma_mqa && mqa_fast_heads(n_heads) && head_dim == 256 &&
         (reinterpret_cast<std::uintptr_t>(q) & 15u) == 0u &&
         (reinterpret_cast<std::uintptr_t>(k_cache) & 15u) == 0u &&
         (reinterpret_cast<std::uintptr_t>(v_cache) & 15u) == 0u) {
-        auto launch_wmma = [&](auto hq_tag) {
+        auto launch_wmma = [&](auto hq_tag, auto row_tag) {
             constexpr int kHQ = decltype(hq_tag)::value;
-            hipLaunchKernelGGL(mqa_attention_wmma_f16_kernel<kHQ>,
-                               dim3(n_tokens),
-                               dim3(128),
-                               0,
-                               stream,
-                               q,
-                               reinterpret_cast<const __half*>(k_cache),
-                               reinterpret_cast<const __half*>(v_cache),
-                               topk_indices,
-                               out,
-                               pos0,
-                               n_tokens,
-                               top_k,
-                               scale);
-            return hipGetLastError() == hipSuccess;
+            constexpr int kRow = decltype(row_tag)::value;
+            // One dispatch per group of kHQ heads, so that each stays as short as the kHQ-head case.
+            for (int h0 = 0; h0 < kRow; h0 += kHQ) {
+                hipLaunchKernelGGL((mqa_attention_wmma_f16_kernel<kHQ, kRow>),
+                                   dim3(n_tokens),
+                                   dim3(128),
+                                   0,
+                                   stream,
+                                   q + static_cast<std::size_t>(h0) * kMqaDim,
+                                   reinterpret_cast<const __half*>(k_cache),
+                                   reinterpret_cast<const __half*>(v_cache),
+                                   topk_indices,
+                                   out + static_cast<std::size_t>(h0) * kMqaDim,
+                                   pos0,
+                                   n_tokens,
+                                   top_k,
+                                   scale);
+                if (hipGetLastError() != hipSuccess) return false;
+            }
+            return true;
         };
-        auto launch_split = [&](auto hq_tag, int n_chunks, int chunk_size) {
+        auto launch_split = [&](auto hq_tag, auto row_tag, int n_chunks, int chunk_size) {
             constexpr int kHQ = decltype(hq_tag)::value;
-            hipLaunchKernelGGL(mqa_attention_split_kv_kernel<kHQ>,
-                               dim3(n_chunks, n_tokens),
+            constexpr int kRow = decltype(row_tag)::value;
+            hipLaunchKernelGGL((mqa_attention_split_kv_kernel<kHQ, kRow>),
+                               dim3(n_chunks, n_tokens, kRow / kHQ),
                                dim3(256),
                                0,
                                stream,
@@ -2613,8 +2651,8 @@ bool launch_mqa_attention(const float* q,
                                scale,
                                split_scratch->buf);
             if (hipGetLastError() != hipSuccess) return false;
-            hipLaunchKernelGGL(mqa_attention_split_merge_kernel<kHQ>,
-                               dim3(kHQ, n_tokens),
+            hipLaunchKernelGGL(mqa_attention_split_merge_kernel<kRow>,
+                               dim3(kRow, n_tokens),
                                dim3(256),
                                0,
                                stream,
@@ -2624,21 +2662,17 @@ bool launch_mqa_attention(const float* q,
             return hipGetLastError() == hipSuccess;
         };
         if (n_tokens > 8 && is_rdna3_idx_device()) {
-            return (n_heads == 16) ? launch_wmma(std::integral_constant<int, 16>{})
-                                   : launch_wmma(std::integral_constant<int, 8>{});
+            return with_mqa_heads(n_heads, launch_wmma);
         }
         if (n_tokens <= 8 && split_scratch != nullptr && split_scratch->buf != nullptr) {
             const int n_keys_max = (topk_indices != nullptr) ? top_k : (pos0 + n_tokens);
             if (n_keys_max >= 256 && n_keys_max <= MqaSplitScratch::kMaxChunks * 64) {
                 const int chunk_size = (n_tokens <= 2) ? 64 : 128;
                 const int n_chunks = (n_keys_max + chunk_size - 1) / chunk_size;
-                return (n_heads == 16)
-                           ? launch_split(std::integral_constant<int, 16>{}, n_chunks, chunk_size)
-                           : launch_split(std::integral_constant<int, 8>{}, n_chunks, chunk_size);
+                return with_mqa_heads(n_heads, launch_split, n_chunks, chunk_size);
             }
             if (n_keys_max > 2048 && is_rdna3_idx_device()) {
-                return (n_heads == 16) ? launch_wmma(std::integral_constant<int, 16>{})
-                                       : launch_wmma(std::integral_constant<int, 8>{});
+                return with_mqa_heads(n_heads, launch_wmma);
             }
         }
     }
@@ -2697,29 +2731,35 @@ bool launch_mqa_attention_fp8(const float* q,
         (reinterpret_cast<std::uintptr_t>(kv_cache) & 15u) != 0u) {
         return false;
     }
-    if (wmma_mqa && (n_heads == 16 || n_heads == 8) &&
+    if (wmma_mqa && mqa_fast_heads(n_heads) &&
         (reinterpret_cast<std::uintptr_t>(q) & 15u) == 0u) {
-        auto launch_wmma = [&](auto hq_tag) {
+        auto launch_wmma = [&](auto hq_tag, auto row_tag) {
             constexpr int kHQ = decltype(hq_tag)::value;
-            hipLaunchKernelGGL(mqa_attention_wmma_fp8_kernel<kHQ>,
-                               dim3(n_tokens),
-                               dim3(256),
-                               0,
-                               stream,
-                               q,
-                               kv_cache,
-                               topk_indices,
-                               out,
-                               pos0,
-                               n_tokens,
-                               top_k,
-                               scale);
-            return hipGetLastError() == hipSuccess;
+            constexpr int kRow = decltype(row_tag)::value;
+            // One dispatch per group of kHQ heads, so that each stays as short as the kHQ-head case.
+            for (int h0 = 0; h0 < kRow; h0 += kHQ) {
+                hipLaunchKernelGGL((mqa_attention_wmma_fp8_kernel<kHQ, kRow>),
+                                   dim3(n_tokens),
+                                   dim3(256),
+                                   0,
+                                   stream,
+                                   q + static_cast<std::size_t>(h0) * kMqaDim,
+                                   kv_cache,
+                                   topk_indices,
+                                   out + static_cast<std::size_t>(h0) * kMqaDim,
+                                   pos0,
+                                   n_tokens,
+                                   top_k,
+                                   scale);
+                if (hipGetLastError() != hipSuccess) return false;
+            }
+            return true;
         };
-        auto launch_split = [&](auto hq_tag, int n_chunks, int chunk_size) {
+        auto launch_split = [&](auto hq_tag, auto row_tag, int n_chunks, int chunk_size) {
             constexpr int kHQ = decltype(hq_tag)::value;
-            hipLaunchKernelGGL(mqa_attention_split_kv_fp8_kernel<kHQ>,
-                               dim3(n_chunks, n_tokens),
+            constexpr int kRow = decltype(row_tag)::value;
+            hipLaunchKernelGGL((mqa_attention_split_kv_fp8_kernel<kHQ, kRow>),
+                               dim3(n_chunks, n_tokens, kRow / kHQ),
                                dim3(256),
                                0,
                                stream,
@@ -2733,8 +2773,8 @@ bool launch_mqa_attention_fp8(const float* q,
                                scale,
                                split_scratch->buf);
             if (hipGetLastError() != hipSuccess) return false;
-            hipLaunchKernelGGL(mqa_attention_split_merge_kernel<kHQ>,
-                               dim3(kHQ, n_tokens),
+            hipLaunchKernelGGL(mqa_attention_split_merge_kernel<kRow>,
+                               dim3(kRow, n_tokens),
                                dim3(256),
                                0,
                                stream,
@@ -2744,21 +2784,17 @@ bool launch_mqa_attention_fp8(const float* q,
             return hipGetLastError() == hipSuccess;
         };
         if (n_tokens > 8 && is_rdna3_idx_device()) {
-            return (n_heads == 16) ? launch_wmma(std::integral_constant<int, 16>{})
-                                   : launch_wmma(std::integral_constant<int, 8>{});
+            return with_mqa_heads(n_heads, launch_wmma);
         }
         if (n_tokens <= 8 && split_scratch != nullptr && split_scratch->buf != nullptr) {
             const int n_keys_max = (topk_indices != nullptr) ? top_k : (pos0 + n_tokens);
             if (n_keys_max >= 256 && n_keys_max <= MqaSplitScratch::kMaxChunks * 64) {
                 const int chunk_size = (n_tokens <= 2) ? 64 : 128;
                 const int n_chunks = (n_keys_max + chunk_size - 1) / chunk_size;
-                return (n_heads == 16)
-                           ? launch_split(std::integral_constant<int, 16>{}, n_chunks, chunk_size)
-                           : launch_split(std::integral_constant<int, 8>{}, n_chunks, chunk_size);
+                return with_mqa_heads(n_heads, launch_split, n_chunks, chunk_size);
             }
             if (n_keys_max > 2048 && is_rdna3_idx_device()) {
-                return (n_heads == 16) ? launch_wmma(std::integral_constant<int, 16>{})
-                                       : launch_wmma(std::integral_constant<int, 8>{});
+                return with_mqa_heads(n_heads, launch_wmma);
             }
         }
     }

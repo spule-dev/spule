@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -818,6 +819,184 @@ std::vector<float> cpu_dequant_idx_fp8(const std::vector<uint8_t>& raw, int kv_l
     return out;
 }
 
+// NemoChonk-Flash at TP=1: 32 heads, served as two groups of 16. Checks every head on its own (a swapped
+// or repeated group must not pass), that neither the output nor the split scratch is overrun, and that the
+// expected path ran: the generic kernel is right for 32 heads too, so parity alone would hide a fallback.
+bool test_mqa_32_heads(uint64_t& rng) {
+    const int heads = 32, head_dim = 256, kv_len = 2500, top_k = 2048;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    constexpr size_t kGuard = 4096;
+    constexpr float kCanary = 12345.0f;
+
+    std::vector<float> h_k(static_cast<size_t>(kv_len) * head_dim), h_v(h_k.size());
+    for (auto& x : h_k) x = rand_f32(rng, -0.5f, 0.5f);
+    for (auto& x : h_v) x = rand_f32(rng, -0.5f, 0.5f);
+    DevBuf<float> d_k, d_v, d_split;
+    DevBuf<uint16_t> d_kc16, d_vc16;
+    DevBuf<uint8_t> d_kvc8;
+    CHECK(d_k.upload(h_k) && d_v.upload(h_v));
+    CHECK(d_kc16.alloc(h_k.size()) && d_vc16.alloc(h_v.size()) &&
+          d_kvc8.alloc(static_cast<size_t>(kv_len) * kFp8KvRowBytes));
+    CHECK(launch_kv_cache_append_fp16(d_k.ptr, d_v.ptr, d_kc16.ptr, d_vc16.ptr, 0, kv_len, head_dim, nullptr));
+    CHECK(launch_kv_cache_append_fp8(d_k.ptr, d_v.ptr, d_kvc8.ptr, 0, kv_len, head_dim, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    std::vector<uint8_t> raw_kv8;
+    CHECK(d_kvc8.download(raw_kv8));
+    const auto k8_deq = cpu_dequant_kv_fp8(raw_kv8, kv_len, false);
+    const auto v8_deq = cpu_dequant_kv_fp8(raw_kv8, kv_len, true);
+
+    const size_t split_elems = MqaSplitScratch::Elems();
+    const std::vector<float> h_split(split_elems + kGuard, kCanary);
+    CHECK(d_split.upload(h_split));
+    MqaSplitScratch split_sc{d_split.ptr};
+
+    enum class Path { Generic, Split, Wmma };
+    static constexpr const char* kPathName[] = {"generic", "split", "wmma"};
+    struct Case {
+        Path path;
+        int pos0;
+        int nt;
+        bool sparse;
+    };
+    const Case cases[] = {
+        {Path::Split, kv_len - 1, 1, true},
+        {Path::Split, kv_len - 2, 2, true},
+        {Path::Split, kv_len - 4, 4, true},
+        {Path::Split, kv_len - 8, 8, true},
+        {Path::Wmma, kv_len - 9, 9, true},
+        {Path::Wmma, kv_len - 40, 40, true},
+        {Path::Split, 700, 1, false},
+        {Path::Split, 1500, 8, false},
+        {Path::Wmma, 0, 24, false},
+        {Path::Wmma, 300, 16, false},
+        {Path::Wmma, 2100, 4, false},
+        {Path::Generic, 60, 3, false},
+    };
+    for (const Case& c : cases) {
+        const size_t row = static_cast<size_t>(heads) * head_dim;
+        std::vector<float> h_q(static_cast<size_t>(c.nt) * row);
+        // Wide queries: the scores spread, so that the heads differ clearly from each other.
+        for (auto& x : h_q) x = rand_f32(rng, -8.0f, 8.0f);
+        std::vector<int32_t> h_idx(static_cast<size_t>(c.nt) * top_k);
+        for (int t = 0; t < c.nt; ++t) {
+            for (int k = 0; k < top_k; ++k) {
+                h_idx[static_cast<size_t>(t) * top_k + k] = (k * 7 + t * 13) % (c.pos0 + t + 1);
+            }
+            // A whole empty chunk, single holes and a position that is not causal yet.
+            for (int k = 128; k < 256; ++k) h_idx[static_cast<size_t>(t) * top_k + k] = -1;
+            h_idx[static_cast<size_t>(t) * top_k + 5] = -1;
+            h_idx[static_cast<size_t>(t) * top_k + 6] = c.pos0 + t + 1;
+        }
+        DevBuf<float> d_q;
+        DevBuf<int32_t> d_idx;
+        CHECK(d_q.upload(h_q) && d_idx.upload(h_idx));
+        const std::vector<int32_t>* idx = c.sparse ? &h_idx : nullptr;
+        const int32_t* idx_ptr = c.sparse ? d_idx.ptr : nullptr;
+
+        for (bool fp8 : {false, true}) {
+            const auto ref = cpu_mqa_f32(h_q, fp8 ? k8_deq : h_k, fp8 ? v8_deq : h_v, idx, c.pos0, c.nt,
+                                         heads, head_dim, top_k, scale);
+            std::vector<float> got_generic;
+            for (bool fast : {false, true}) {
+                const Path path = fast ? c.path : Path::Generic;
+                HIP_OK(hipMemcpy(d_split.ptr, h_split.data(), h_split.size() * sizeof(float),
+                                 hipMemcpyHostToDevice));
+                DevBuf<float> d_out;
+                CHECK(d_out.upload(std::vector<float>(h_q.size() + kGuard, kCanary)));
+                CHECK(fp8 ? launch_mqa_attention_fp8(d_q.ptr, d_kvc8.ptr, idx_ptr, d_out.ptr, c.pos0, c.nt,
+                                                     heads, head_dim, top_k, scale, nullptr, &split_sc, fast)
+                          : launch_mqa_attention(d_q.ptr, d_kc16.ptr, d_vc16.ptr, idx_ptr, d_out.ptr, c.pos0,
+                                                 c.nt, heads, head_dim, top_k, scale, nullptr, false,
+                                                 &split_sc, fast));
+                HIP_OK(hipDeviceSynchronize());
+                std::vector<float> got;
+                CHECK(d_out.download(got));
+                for (size_t i = h_q.size(); i < got.size(); ++i) CHECK(got[i] == kCanary);
+                double worst = 0.0;  // largest relative L2 error of a head
+                for (size_t r = 0; r < static_cast<size_t>(c.nt) * heads; ++r) {
+                    double err2 = 0.0, ref2 = 0.0;
+                    for (size_t i = r * head_dim; i < (r + 1) * head_dim; ++i) {
+                        CHECK(std::isfinite(got[i]));
+                        const double d = static_cast<double>(got[i]) - ref[i];
+                        err2 += d * d;
+                        ref2 += static_cast<double>(ref[i]) * ref[i];
+                    }
+                    CHECK(ref2 > 0.0);
+                    worst = std::max(worst, std::sqrt(err2 / ref2));
+                }
+                std::printf("  mqa_h32_%s (%s, pos0=%d, N=%d, %s): worst head rel_err=%.3e\n",
+                            fp8 ? "fp8" : "fp16", kPathName[static_cast<int>(path)], c.pos0, c.nt,
+                            c.sparse ? "sparse" : "dense", worst);
+                CHECK(worst < 1e-2);
+
+                // Only the split path writes the scratch; WMMA rounds differently from the generic kernel.
+                std::vector<float> scratch;
+                CHECK(d_split.download(scratch));
+                for (size_t i = split_elems; i < scratch.size(); ++i) CHECK(scratch[i] == kCanary);
+                CHECK((scratch != h_split) == (path == Path::Split));
+                if (!fast) got_generic = got;
+                else CHECK((got != got_generic) == (path != Path::Generic));
+            }
+        }
+    }
+    return true;
+}
+
+// --bench-mqa: time per dispatch of the sparse prefill attention and per call of the decode attention,
+// 16 against 32 heads (top-k 2048, FP8 cache). N doubles; the run stops before a dispatch above about 250 ms.
+bool bench_mqa_heads() {
+    uint64_t rng = 0x5EED5EED12345678ull;
+    const int head_dim = 256, kv_len = 16384, top_k = 2048, max_n = 8192;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    std::vector<float> h_k(static_cast<size_t>(kv_len) * head_dim), h_q(static_cast<size_t>(max_n) * 32 * head_dim);
+    for (auto& x : h_k) x = rand_f32(rng, -0.5f, 0.5f);
+    for (auto& x : h_q) x = rand_f32(rng, -8.0f, 8.0f);
+    std::vector<int32_t> h_idx(static_cast<size_t>(max_n) * top_k);
+    for (int t = 0; t < max_n; ++t) {
+        for (int k = 0; k < top_k; ++k) h_idx[static_cast<size_t>(t) * top_k + k] = (k * 3 + t * 13) % (kv_len - max_n);
+    }
+    DevBuf<float> d_k, d_q, d_out, d_split;
+    DevBuf<uint8_t> d_kv;
+    DevBuf<int32_t> d_idx;
+    CHECK(d_k.upload(h_k) && d_q.upload(h_q) && d_idx.upload(h_idx) && d_out.alloc(h_q.size()) &&
+          d_split.alloc(MqaSplitScratch::Elems()) && d_kv.alloc(static_cast<size_t>(kv_len) * kFp8KvRowBytes));
+    CHECK(launch_kv_cache_append_fp8(d_k.ptr, d_k.ptr, d_kv.ptr, 0, kv_len, head_dim, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    MqaSplitScratch split_sc{d_split.ptr};
+    auto run_ms = [&](int heads, int n, bool fast, int reps, double& ms) {
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < reps; ++r) {
+            CHECK(launch_mqa_attention_fp8(d_q.ptr, d_kv.ptr, d_idx.ptr, d_out.ptr, kv_len - max_n, n, heads,
+                                           head_dim, top_k, scale, nullptr, &split_sc, fast));
+        }
+        HIP_OK(hipDeviceSynchronize());
+        ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
+        return true;
+    };
+    double ms = 0.0;
+    for (int n : {1, 2, 4, 8}) {
+        for (int heads : {16, 32}) {
+            CHECK(run_ms(heads, n, true, 20, ms) && run_ms(heads, n, true, 200, ms));
+            std::printf("  decode  heads=%d N=%d: split %.3f ms", heads, n, ms);
+            CHECK(run_ms(heads, n, false, 20, ms) && run_ms(heads, n, false, 200, ms));
+            std::printf(", generic %.3f ms\n", ms);
+        }
+    }
+    for (int heads : {16, 32}) {
+        for (int n = 16; n <= max_n; n *= 2) {
+            CHECK(run_ms(heads, n, true, 1, ms) && run_ms(heads, n, true, 3, ms));
+            const double per_dispatch = ms / (heads / 16);
+            std::printf("  prefill heads=%d N=%d: %.2f ms, %.2f ms per dispatch\n", heads, n, ms, per_dispatch);
+            std::fflush(stdout);
+            if (n < max_n && per_dispatch * 2.0 > 250.0) {
+                std::printf("  prefill heads=%d: stopped, N=%d could exceed 250 ms per dispatch\n", heads, n * 2);
+                break;
+            }
+        }
+    }
+    return true;
+}
+
 bool test_mqa_and_indexer() {
     uint64_t rng = 0xCAFEBABE01234567ull;
     const int n_heads = 16;
@@ -1111,7 +1290,7 @@ bool test_mqa_and_indexer() {
         }
     }
 
-    return true;
+    return test_mqa_32_heads(rng);
 }
 
 // ---------------- 6. Review Regression Stress Tests ----------------
@@ -2934,8 +3113,9 @@ bool test_flash_shapes() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::printf("spule_test_nemochonk_ops:\n");
+    if (argc > 1 && std::strcmp(argv[1], "--bench-mqa") == 0) return bench_mqa_heads() ? 0 : 1;
     if (!test_f16_linear()) return 1;
     if (!test_hc_and_common_ops()) return 1;
     if (!test_moe_route_topk()) return 1;
