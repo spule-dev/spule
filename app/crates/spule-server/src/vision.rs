@@ -161,12 +161,16 @@ pub fn decode_data_url_image_with_budget(
     total_pixels: &mut u64,
 ) -> Result<DecodedImage, VisionError> {
     let trimmed = url.trim();
-    if trimmed.len() < 5 || !trimmed[..5].eq_ignore_ascii_case("data:") {
+    // `get`: byte 5 may lie inside a multi-byte character.
+    let Some(rest) = trimmed
+        .get(..5)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("data:"))
+        .map(|_| &trimmed[5..])
+    else {
         return Err(VisionError::Unsupported(
             "only base64 data:image/... URLs are supported (remote and file URLs are disabled)".into(),
         ));
-    }
-    let rest = &trimmed[5..];
+    };
     let Some((meta, payload)) = rest.split_once(',') else {
         return Err(VisionError::Invalid("malformed data: URL (missing comma)".into()));
     };
@@ -642,6 +646,10 @@ mod tests {
             decode_data_url_image("file:///etc/passwd", &cfg),
             Err(VisionError::Unsupported(_))
         ));
+        // Byte 5 lies inside a character.
+        for url in ["äöü.png", "data\u{e9},xx", "dat"] {
+            assert!(matches!(decode_data_url_image(url, &cfg), Err(VisionError::Unsupported(_))), "{url}");
+        }
         assert!(matches!(
             decode_data_url_image("data:text/plain;base64,AAAA", &cfg),
             Err(VisionError::Unsupported(_))
