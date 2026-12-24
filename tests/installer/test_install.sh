@@ -173,6 +173,8 @@ SP
   ibv_devinfo) echo "state: PORT_ACTIVE (4)" ;;
   git)
     if [[ ${1:-} == clone ]]; then mkdir -p "${!#}"; cp -r "$STATE/donnerkeule/." "${!#}/"; fi
+    if [[ ${3:-} == status && -f $STATE/git_dirty ]]; then echo " M install.sh"; fi
+    if [[ ${3:-} == pull && -f $STATE/git_pull_fails ]]; then echo "fatal: Not possible to fast-forward" >&2; exit 128; fi
     if [[ ${3:-} == rev-parse ]]; then
       cat "$STATE/git_head" 2>/dev/null || echo "0d38536259aba36563df7e8e831da7d35e6cb5b9"
     fi
@@ -1067,6 +1069,39 @@ if want regression_unrelated_src_no_pull; then
   check "exit 1" rc_is 1
   check "no git pull on unrelated repo" not_called '^git -C .* pull'
   check "refuses non-spule dir" out_has "exists but is not a spule checkout"
+  end_case
+fi
+
+if want regression_second_run_through_curl; then
+  # The README's "curl ... | bash" command, run again after it cloned spule the first time.
+  new_case regression_second_run_through_curl
+  clone="$H/.local/src/spule"
+  mkdir -p "$clone/.git"
+  cp -r "$SRC/." "$clone/"
+  # shellcheck disable=SC2016  # expanded by the generated script
+  printf '#!/usr/bin/env bash\necho "installer from clone: $*"\n' >"$clone/install.sh"
+  piped_run() {
+    OUT=$(cd "$T" && env -i PATH="$STUBS" HOME="$H" TMPDIR="$T" LANG=C.UTF-8 TERM=dumb NO_COLOR=1 \
+      SPULE_INSTALL_TEST_ROOT="$R" SPULE_INSTALL_NO_TTY=1 CALLS="$S/calls" STATE="$S" \
+      FAKE_KVER="$KVER_CASE" FAKE_PCI="$PCI_CASE" bash -s -- "$@" 2>&1 <"$INSTALL")
+    RC=$?
+  }
+  piped_run --yes --role single
+  check "exit 0" rc_is 0
+  check "clone is updated" called "^git -C $clone pull --ff-only"
+  check "continues with the clone's installer" out_has "installer from clone: --src $clone --yes --role single"
+  : >"$S/calls"; touch "$S/git_pull_fails"
+  piped_run --yes --role single
+  check "failed update: warns" out_has "the update of $clone failed"
+  check "failed update: still continues" out_has "installer from clone: --src $clone"
+  rm "$S/git_pull_fails"; : >"$S/calls"; touch "$S/git_dirty"
+  piped_run --yes --role single
+  check "local changes: no pull" not_called '^git -C .* pull'
+  check "local changes: still continues" out_has "installer from clone: --src $clone"
+  rm "$S/git_dirty"; : >"$S/calls"
+  piped_run --dry-run --role single
+  check "dry run: no pull" not_called '^git -C .* pull'
+  check "dry run: continues" out_has "installer from clone: --src $clone --dry-run"
   end_case
 fi
 

@@ -619,7 +619,16 @@ ensure_source() {
   if [[ -n $SRC_DIR ]] && is_spule_tree "$SRC_DIR"; then return 0; fi
 
   # Run through curl (or --src points to an empty place): clone, then continue with that copy.
-  SRC_DIR=${SRC_DIR:-$HOME/.local/src/spule}
+  if [[ -z $SRC_DIR ]]; then
+    SRC_DIR="$HOME/.local/src/spule"
+    # The clone of an earlier run: bring it up to date and continue with it.
+    if is_spule_tree "$SRC_DIR"; then
+      step "Getting the spule source"
+      update_source
+      reexec_from_source
+      return 0
+    fi
+  fi
   step "Getting the spule source"
   info "No spule checkout next to this script; using $SRC_DIR"
   if [[ -e $SRC_DIR ]]; then
@@ -635,8 +644,26 @@ ensure_source() {
     exit 0
   fi
   is_spule_tree "$SRC_DIR" || die "$SRC_DIR does not look like a spule checkout."
+  reexec_from_source
+}
+
+update_source() {
+  # Fast-forwards the existing clone. Local changes or another branch are left as they are.
+  info "Using the existing checkout in $SRC_DIR"
+  if ! command -v git >/dev/null 2>&1 || [[ ! -e $SRC_DIR/.git ]]; then
+    warn "$SRC_DIR is not a git clone (or git is missing): building it as it is, without an update"
+  elif [[ -n "$(git -C "$SRC_DIR" status --porcelain --untracked-files=no 2>/dev/null || true)" ]]; then
+    warn "$SRC_DIR has local changes: building it as it is, without an update"
+  elif confirm "Update it to the latest version (git pull --ff-only)?"; then
+    try_run git -C "$SRC_DIR" pull --ff-only ||
+      warn "the update of $SRC_DIR failed (see above): building it as it is"
+  fi
+}
+
+reexec_from_source() {
+  # The installer and the source it builds must be the same version.
   if [[ -z ${SPULE_INSTALL_REEXEC:-} ]]; then
-    info "Continuing with the installer from the fresh checkout."
+    info "Continuing with the installer from $SRC_DIR."
     rm -rf "$TMP"
     SPULE_INSTALL_REEXEC=1 exec bash "$SRC_DIR/install.sh" --src "$SRC_DIR" "${ORIG_ARGS[@]}"
   fi
