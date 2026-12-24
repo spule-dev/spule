@@ -95,6 +95,8 @@ public:
                              std::string& err);
 
 private:
+    friend struct VisionScratchTest;  // tests/cpu/test_vision_scratch.cpp
+
     struct ScratchView {
         uint8_t* d_rgb = nullptr;
         float* d_hidden = nullptr;

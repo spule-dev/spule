@@ -396,6 +396,20 @@ if(SPULE_BUILD_TESTS)
   add_test(NAME tcp_bootstrap COMMAND spule_test_tcp_bootstrap)
   set_tests_properties(tcp_bootstrap PROPERTIES LABELS cpu)
 
+  add_executable(spule_test_vision_scratch tests/cpu/test_vision_scratch.cpp)
+  target_include_directories(spule_test_vision_scratch
+    PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/core"
+      "${CMAKE_CURRENT_SOURCE_DIR}/core/kernels/trellis/include"
+  )
+  target_link_libraries(spule_test_vision_scratch PRIVATE spule_core)
+  target_compile_options(spule_test_vision_scratch PRIVATE -Wall -Wextra -Wpedantic)
+  set_target_properties(spule_test_vision_scratch PROPERTIES
+    BUILD_RPATH "${_spule_rpath}"
+  )
+  add_test(NAME vision_scratch COMMAND spule_test_vision_scratch)
+  set_tests_properties(vision_scratch PROPERTIES LABELS cpu)
+
   add_executable(spule_test_trellis_parity tests/gpu/test_trellis_parity.hip)
   target_include_directories(spule_test_trellis_parity
     PRIVATE

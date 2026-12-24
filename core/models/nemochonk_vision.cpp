@@ -620,6 +620,7 @@ SpuleStatus NemoChonkVisionTower::acquire_scratch(size_t rgb_bytes,
             void* p = nullptr;
             const hipError_t rc = hipMalloc(&p, rgb_bytes);
             if (rc != hipSuccess) {
+                (void)hipGetLastError();  // keep the launch checks from seeing this error
                 err = std::string("hipMalloc failed for vision RGB buffer: ") +
                       hipGetErrorString(rc);
                 return SPULE_ERR_OUT_OF_MEMORY;
@@ -640,6 +641,7 @@ SpuleStatus NemoChonkVisionTower::acquire_scratch(size_t rgb_bytes,
             void* p = nullptr;
             const hipError_t rc = hipMalloc(&p, act_bytes);
             if (rc != hipSuccess) {
+                (void)hipGetLastError();  // keep the launch checks from seeing this error
                 err = std::string("hipMalloc failed for vision activation buffer: ") +
                       hipGetErrorString(rc);
                 return SPULE_ERR_OUT_OF_MEMORY;
@@ -660,6 +662,7 @@ SpuleStatus NemoChonkVisionTower::acquire_scratch(size_t rgb_bytes,
     void* raw_act = nullptr;
     hipError_t rc = hipMalloc(&raw_rgb, rgb_bytes);
     if (rc != hipSuccess) {
+        (void)hipGetLastError();  // keep the launch checks from seeing this error
         err = std::string("hipMalloc failed for large vision RGB buffer: ") +
               hipGetErrorString(rc);
         return SPULE_ERR_OUT_OF_MEMORY;
@@ -667,6 +670,7 @@ SpuleStatus NemoChonkVisionTower::acquire_scratch(size_t rgb_bytes,
     rc = hipMalloc(&raw_act, act_bytes);
     if (rc != hipSuccess) {
         (void)hipFree(raw_rgb);
+        (void)hipGetLastError();  // keep the launch checks from seeing this error
         err = std::string("hipMalloc failed for large vision activation buffer: ") +
               hipGetErrorString(rc);
         return SPULE_ERR_OUT_OF_MEMORY;
