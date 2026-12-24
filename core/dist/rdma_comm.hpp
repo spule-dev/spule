@@ -17,7 +17,7 @@ struct RdmaCommConfig {
     uint32_t world_size = 2;      // must be 2
     std::string peer;             // rank 0: "host:port", rank 1: ":port" or "bind_ip:port"
     uint32_t rails = 0;           // 0 = auto
-    uint64_t model_fingerprint = 0;  // optional handshake match check (0 = skip)
+    uint64_t model_fingerprint = 0;  // must be equal on both ranks
     bool force_host_sync = false;    // override: disable GPU-doorbell proxy
     bool wire_bf16 = true;           // default BF16 wire compression for decode AllReduce
     uint32_t timeout_ms = 10000;     // CQ wait timeout before aborting GPU doorbell

@@ -27,6 +27,8 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#include "dist/tcp_bootstrap.hpp"
 #endif
 
 #include "kernels/comm_ops.hpp"
@@ -177,54 +179,6 @@ void set_socket_timeouts_ms(int fd, uint32_t timeout_ms) {
     tv.tv_usec = static_cast<suseconds_t>((timeout_ms % 1000u) * 1000u);
     (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-}
-
-int tcp_listen_and_accept(const std::string& bind_host, int port, uint32_t timeout_ms, std::string& err) {
-    const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (lfd < 0) {
-        err = std::string("socket() failed: ") + std::strerror(errno);
-        return -1;
-    }
-    int one = 1;
-    (void)::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(port));
-    if (bind_host.empty() || bind_host == "0.0.0.0" || bind_host == "*") {
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    } else if (::inet_pton(AF_INET, bind_host.c_str(), &addr.sin_addr) != 1) {
-        ::close(lfd);
-        err = "invalid bind IPv4 address: " + bind_host;
-        return -1;
-    }
-
-    if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        err = std::string("bind(") + bind_host + ":" + std::to_string(port) +
-              ") failed: " + std::strerror(errno);
-        ::close(lfd);
-        return -1;
-    }
-    if (::listen(lfd, 1) != 0) {
-        err = std::string("listen() failed: ") + std::strerror(errno);
-        ::close(lfd);
-        return -1;
-    }
-
-    timeval tv{};
-    tv.tv_sec = static_cast<time_t>(timeout_ms / 1000u);
-    tv.tv_usec = static_cast<suseconds_t>((timeout_ms % 1000u) * 1000u);
-    (void)::setsockopt(lfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-    const int cfd = ::accept(lfd, nullptr, nullptr);
-    const int saved = errno;
-    ::close(lfd);
-    if (cfd < 0) {
-        err = std::string("accept() failed: ") + std::strerror(saved);
-        return -1;
-    }
-    set_tcp_nodelay(cfd);
-    return cfd;
 }
 
 int tcp_connect_retry(const std::string& host, int port, uint32_t timeout_ms, std::string& err) {
@@ -681,8 +635,16 @@ public:
             shutdown();
             return SPULE_ERR_INVALID_ARG;
         }
+        // The worker keeps listening until a leader's handshake arrives, so a stray connection
+        // neither ends the wait nor learns anything about this node.
+        RdmaHandshake remote{};
         if (rank_ == 1u) {
-            tcp_fd_ = tcp_listen_and_accept(host, port, 30000u, err);
+            const int lfd = tcp_listen(host, port, err);
+            if (lfd >= 0) {
+                tcp_fd_ = accept_handshake(lfd, kHandshakeMagic, &remote, sizeof(remote), 30000u, err);
+                ::close(lfd);
+            }
+            if (tcp_fd_ >= 0) set_tcp_nodelay(tcp_fd_);
         } else {
             tcp_fd_ = tcp_connect_retry(host, port, 30000u, err);
         }
@@ -715,14 +677,12 @@ public:
         local.remote_base_addr = reinterpret_cast<uintptr_t>(uma_host_);
         local.model_fingerprint = cfg.model_fingerprint;
 
-        RdmaHandshake remote{};
         bool xchg_ok = false;
         if (rank_ == 0u) {
             xchg_ok = send_all_tcp(tcp_fd_, &local, sizeof(local)) &&
                       recv_all_tcp(tcp_fd_, &remote, sizeof(remote));
         } else {
-            xchg_ok = recv_all_tcp(tcp_fd_, &remote, sizeof(remote)) &&
-                      send_all_tcp(tcp_fd_, &local, sizeof(local));
+            xchg_ok = send_all_tcp(tcp_fd_, &local, sizeof(local));
         }
         if (!xchg_ok) {
             err = "TCP RDMA handshake exchange failed";
@@ -753,8 +713,7 @@ public:
             shutdown();
             return SPULE_ERR_RDMA;
         }
-        if (cfg.model_fingerprint != 0 && remote.model_fingerprint != 0 &&
-            remote.model_fingerprint != cfg.model_fingerprint) {
+        if (remote.model_fingerprint != cfg.model_fingerprint) {
             err = "RDMA handshake model/runtime fingerprint mismatch between rank 0 and rank 1 "
                   "(different spule builds, model, quant, engine flags or SPULE_* settings)";
             shutdown();

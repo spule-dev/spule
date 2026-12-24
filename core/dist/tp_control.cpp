@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include "dist/tcp_bootstrap.hpp"
+
 namespace spule::dist {
 
 namespace {
@@ -677,6 +679,8 @@ SpuleStatus tp_worker_exchange_load_ready(
         err = "invalid TP worker control_fd";
         return SPULE_ERR_INVALID_ARG;
     }
+    // A leader that still loads answers the probes; one that is gone does not.
+    (void)enable_dead_peer_detection(control_fd);
     set_ctrl_timeout_sec(control_fd, kLoadReadyTimeoutSec);
     uint8_t rx = 0u;
     const uint8_t tx = local_ok ? kLoadStatusOk : kLoadStatusFail;
@@ -705,8 +709,8 @@ SpuleStatus run_tp_worker_loop(
         return SPULE_ERR_INVALID_ARG;
     }
 
-    int one = 1;
-    (void)::setsockopt(control_fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    // The loop below waits for commands without a time limit.
+    (void)enable_dead_peer_detection(control_fd);
 
     std::unordered_map<uint64_t, std::unique_ptr<models::NemoChonkSession>> sessions;
     std::vector<uint32_t> token_buf;
