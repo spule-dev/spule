@@ -1123,6 +1123,112 @@ if want regression_second_run_through_curl; then
   end_case
 fi
 
+if want regression_service_keeps_api_key; then
+  new_case regression_service_keeps_api_key
+  mkdir -p "$H/.local/bin" "$T/model" "$H/.config/systemd/user"
+  printf '#!/bin/sh\n' >"$H/.local/bin/spule"; chmod +x "$H/.local/bin/spule"
+  echo '{}' >"$T/model/config.json"; echo '{}' >"$T/model/tokenizer.json"; : >"$T/model/m.safetensors"
+  touch "$S/healthy"
+  u="$H/.config/systemd/user/spule.service" e="$H/.config/spule/env"
+  service_run() { run_inst --yes --role single --only service --model-dir "$T/model" "$@"; }
+  # with_unit LINE...: a unit written by the installer whose [Service] part was edited by hand
+  with_unit() {
+    rm -rf "$H/.config/spule" "$u" "$u.bak-spule"
+    { printf '# Installed by spule install.sh (role: single).\n[Service]\n'; printf '%s\n' "$@"; } >"$u"
+    chmod 644 "$u"
+  }
+  key_is() { [[ "$(grep -c SPULE_API_KEY "$e")" == 1 ]] && grep -qxF "SPULE_API_KEY=\"$1\"" "$e"; }
+  mode_is() { [[ "$(stat -c %a "$2")" == "$1" ]]; }
+  unit_clean() { ! grep -qE -- 'sk-geheim|--api-key|SPULE_API_KEY' "$u"; }
+
+  with_unit "ExecStart=$H/.local/bin/spule serve --api-key sk-geheim1 --port 8102"
+  service_run
+  check "exit 0" rc_is 0
+  check "key moved" key_is 'sk-geheim1'
+  check "key file 0600" mode_is 600 "$e"
+  check "unit reads the key file" file_has "$u" "EnvironmentFile=-$e"
+  check "no key in the unit" unit_clean
+  check "backup 0600" mode_is 600 "$u.bak-spule"
+  check "key not printed" out_lacks "sk-geheim1"
+  check "key not in a command" not_called 'sk-geheim1'
+  chmod 644 "$e"
+  service_run --port 9000
+  check "second run keeps the key" key_is 'sk-geheim1'
+  check "second run restores 0600" mode_is 600 "$e"
+  check "second run changed the port" file_has "$u" "--port 9000"
+  check "one EnvironmentFile line" test "$(grep -c '^EnvironmentFile=' "$u")" == 1
+  check "second run does not print it" out_lacks "sk-geheim1"
+
+  # shellcheck disable=SC2016  # literal systemd text
+  with_unit 'ExecStart=/x/spule serve \' '  --port 8102 \' '  "--api-key=sk-a\"b\\c%%d$$e f"'
+  service_run
+  # shellcheck disable=SC2016
+  check "quoted key on a continued line" key_is 'sk-a\"b\\c%d\$e f'
+  check "quoted key not printed" out_lacks "sk-a"
+
+  with_unit 'Environment="SPULE_API_KEY=sk-env" FOO=bar' "EnvironmentFile=$T/own.env" "ExecStart=/x/spule serve"
+  service_run
+  check "key from Environment=" key_is 'sk-env'
+  check "own EnvironmentFile kept" file_has "$u" "EnvironmentFile=$T/own.env"
+  check "Environment= key not printed" out_lacks "sk-env"
+
+  with_unit "ExecStart=/x/spule serve --api-key sk-neu"
+  mkdir -p "$H/.config/spule"; printf 'OTHER=1\nSPULE_API_KEY=sk-alt\n' >"$e"
+  service_run
+  check "command line wins" key_is 'sk-neu'
+  check "other lines stay" file_has "$e" "OTHER=1"
+
+  with_unit "EnvironmentFile=-$e" 'Environment=SPULE_API_KEY=sk-unit' "ExecStart=/x/spule serve"
+  mkdir -p "$H/.config/spule"; printf 'SPULE_API_KEY="sk-datei"\n' >"$e"
+  service_run
+  check "key file in use wins over Environment=" key_is 'sk-datei'
+
+  with_unit "ExecStart=/x/spule serve --api-key sk-geheim3" "ExecStart=" "ExecStart=/x/spule serve"
+  service_run
+  check "a key that was reset does not come back" test ! -e "$e"
+  check "old backup made private" mode_is 600 "$u.bak-spule"
+
+  # shellcheck disable=SC2016
+  with_unit 'ExecStart=/x/spule serve --api-key ${MY_KEY}'
+  before=$(sha256sum "$u")
+  service_run
+  check "unreadable key: stops" rc_is 1
+  check "unreadable key: explains" out_has "in a way this installer cannot read"
+  check "unreadable key: unit untouched" test "$before" == "$(sha256sum "$u")"
+
+  with_unit "ExecStart=/x/spule serve --api-key sk-geheim2"
+  before=$(snapshot "$T")
+  run_inst --dry-run --role single --only service --model-dir "$T/model"
+  check "dry run: files unchanged" test "$before" == "$(snapshot "$T")"
+  check "dry run: key not printed" out_lacks "sk-geheim2"
+
+  rm -rf "$H/.config/spule" "$u"
+  service_run --host 0.0.0.0
+  check "open host without a key: warns" out_has "without an API key"
+  check "no key: no key file" test ! -e "$e"
+  mkdir -p "$H/.config/spule"; printf 'SPULE_API_KEY=x\n' >"$e"
+  service_run --host 0.0.0.0
+  check "open host with a key: quiet" out_lacks "without an API key"
+  end_case
+fi
+
+if want regression_worker_restarts_after_clean_exit; then
+  new_case regression_worker_restarts_after_clean_exit
+  mkdir -p "$H/.local/bin" "$T/model"
+  printf '#!/bin/sh\n' >"$H/.local/bin/spule"; chmod +x "$H/.local/bin/spule"
+  echo '{}' >"$T/model/config.json"; echo '{}' >"$T/model/tokenizer.json"; : >"$T/model/m.safetensors"
+  touch "$S/healthy"
+  for role in single leader worker; do
+    run_inst --yes --role "$role" --peer node2 --only service --model-dir "$T/model"
+    u="$H/.config/systemd/user/spule.service" policy=on-failure
+    [[ $role == worker ]] && u="$H/.config/systemd/user/spule-worker.service" policy=always
+    check "$role: Restart=$policy" grep -qx "Restart=$policy" "$u"
+    check "$role: waits between restarts" grep -qx "RestartSec=15" "$u"
+  done
+  check "worker unit has no key file" test "$(grep -c EnvironmentFile "$u")" == 0
+  end_case
+fi
+
 if want regression_rdma_systemd_and_role_switch; then
   new_case regression_rdma_systemd_and_role_switch
   mkdir -p "$R/lib/modules/$KV_NEW/build"

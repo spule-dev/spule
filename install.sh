@@ -158,6 +158,37 @@ systemd_quote_cmd() {
   printf '%s' "${out% }"
 }
 
+systemd_split() {
+  # Splits a systemd command line or Environment= value into the array SPLIT: undoes quotes and
+  # backslash escapes (systemd.syntax(7)). Returns 1 for anything it does not understand.
+  local s=$1 q="" w="" in=0 i c
+  SPLIT=()
+  for (( i = 0; i < ${#s}; i++ )); do
+    c=${s:i:1}
+    if [[ $c == "\\" ]]; then
+      i=$(( i + 1 ))
+      c=${s:i:1}
+      case $c in
+        "\\" | '"' | "'") w+=$c ;;
+        s) w+=" " ;;
+        *) return 1 ;;
+      esac
+      in=1
+    elif [[ -n $q ]]; then
+      if [[ $c == "$q" ]]; then q=""; else w+=$c; fi
+    elif [[ $c == '"' || $c == "'" ]]; then
+      q=$c in=1
+    elif [[ $c == [[:space:]] ]]; then
+      if (( in )); then SPLIT+=("$w"); fi
+      w="" in=0
+    else
+      w+=$c in=1
+    fi
+  done
+  [[ -z $q ]] || return 1
+  if (( in )); then SPLIT+=("$w"); fi
+}
+
 host_port() {
   # Formats HOST:PORT, bracketing bare IPv6 literals.
   local h=$1 p=$2
@@ -342,6 +373,7 @@ run_logged() {
 }
 
 LAST_CHANGED=0
+KEY_PATTERN='--api-key|SPULE_API_KEY'
 
 put_file() {
   # put_file root|user PATH MODE  (content on stdin); sets LAST_CHANGED
@@ -357,6 +389,15 @@ put_file() {
   fi
   LAST_CHANGED=1
   if [[ -f $dst ]]; then
+    if [[ $who == user ]] && grep -qE -- "$KEY_PATTERN" "$dst"; then
+      info "$path changes (the old file contains an API key, so the difference is not shown)"
+      info "It is written anew: changes you made by hand, other than the key, are only in the backup."
+      run install -m 600 "$dst" "$dst.bak-spule"
+      info "backup: $path.bak-spule (contains the key, readable only by you)"
+      run install -D -m "$mode" "$new" "$dst"
+      (( DRY_RUN )) || note_done "wrote $path"
+      return 0
+    fi
     info "$path changes:"
     diff -u "$dst" "$new" | tail -n +3 | sed 's/^/     /' || true
     if ! grep -q "spule install.sh" "$dst" 2>/dev/null; then
@@ -1931,6 +1972,97 @@ EOF
 # Step: systemd user service
 # ----------------------------------------------------------------------------------------
 
+read_unit_key() {
+  # read_unit_key UNIT: sets UNIT_KEY to the API key written in an existing unit ("" if none),
+  # KEY_FROM_EXEC, and UNIT_ENV_FILES to its EnvironmentFile= lines. Returns 1 if the unit
+  # mentions a key that cannot be read. Never prints the key.
+  local line lines="" part val exec_line="" i mentions=0
+  UNIT_KEY="" KEY_FROM_EXEC=0 UNIT_ENV_FILES=()
+  [[ -f $1 ]] || return 0
+  # Drop comments and join continued lines, as systemd does.
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^[[:space:]]*[#\;] ]] && continue
+    if [[ $line == *"\\" ]]; then lines+="${line%?} "; else lines+="$line"$'\n'; fi
+  done <"$1"
+  while IFS= read -r line; do
+    # An empty assignment resets what came before.
+    if [[ $line =~ ^[[:space:]]*(EnvironmentFile|Environment|ExecStart)[[:space:]]*=[[:space:]]*$ ]]; then
+      case ${BASH_REMATCH[1]} in
+        EnvironmentFile) UNIT_ENV_FILES=() ;;
+        Environment) UNIT_KEY="" ;;
+        ExecStart) exec_line="" ;;
+      esac
+      continue
+    fi
+    if [[ $line =~ ^[[:space:]]*EnvironmentFile[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+      UNIT_ENV_FILES+=("EnvironmentFile=${BASH_REMATCH[1]}")
+      continue
+    fi
+    [[ $line =~ $KEY_PATTERN ]] || continue
+    mentions=1
+    if [[ $line =~ ^[[:space:]]*ExecStart[[:space:]]*=(.*)$ ]]; then
+      exec_line=${BASH_REMATCH[1]}
+    elif [[ $line =~ ^[[:space:]]*Environment[[:space:]]*=(.*)$ ]]; then
+      systemd_split "${BASH_REMATCH[1]}" || return 1
+      for part in "${SPLIT[@]}"; do
+        [[ $part == SPULE_API_KEY=* ]] || continue
+        val=${part#*=}
+        [[ ${val//%%/} != *%* ]] || return 1
+        UNIT_KEY=${val//%%/%} mentions=0
+      done
+    fi
+    (( mentions == 0 )) || [[ -n $exec_line ]] || return 1
+  done <<<"$lines"
+  [[ -n $exec_line ]] || return 0
+  # The command line wins over the environment (as in spule serve).
+  systemd_split "$exec_line" || return 1
+  val="" part=""
+  for (( i = 0; i < ${#SPLIT[@]}; i++ )); do
+    case ${SPLIT[i]} in
+      --api-key) val=${SPLIT[i + 1]:-} part=1 ;;
+      --api-key=*) val=${SPLIT[i]#*=} part=1 ;;
+    esac
+  done
+  [[ -n $part && ${val//%%/} != *%* && ${val//\$\$/} != *\$* ]] || return 1
+  # After the prefix ":" systemd leaves $$ as it is.
+  [[ $val == *\$* && $exec_line =~ ^[[:space:]]*[-@+!|]*: ]] && return 1
+  val=${val//%%/%}
+  UNIT_KEY=${val//\$\$/\$} KEY_FROM_EXEC=1
+}
+
+has_env_key() { grep -qsE '^[[:space:]]*SPULE_API_KEY[[:space:]]*=[[:space:]]*[^[:space:]]' "$1"; }
+
+keep_api_key() {
+  # Moves an API key from the unit $1 to the private file $2, which later runs never replace.
+  local unit=$1 file=$2 key new
+  read_unit_key "$unit" ||
+    die "$unit sets an API key in a way this installer cannot read; the service was not changed." \
+        "put the line SPULE_API_KEY=... into $file (chmod 600), remove the key from the unit, then re-run."
+  # systemd prefers a key in the file to one in Environment=.
+  if (( ! KEY_FROM_EXEC )) && [[ " ${UNIT_ENV_FILES[*]} " == *"=-${file//%/%%} "* ]] && has_env_key "$file"; then
+    UNIT_KEY=""
+  fi
+  if [[ -n $UNIT_KEY ]]; then
+    key=$UNIT_KEY
+    [[ $key != *[[:cntrl:]]* ]] || die "the API key in $unit contains a control character; the service was not changed."
+    key=${key//\\/\\\\}
+    key=${key//\"/\\\"}
+    key=${key//\`/\\\`}
+    key=${key//\$/\\\$}
+    info "keeping the API key of the existing service: it moves to $file (readable only by you)"
+    if (( ! DRY_RUN )); then
+      mkdir -p "$(dirname "$file")"
+      new=$(mktemp "$file.XXXXXX") # mktemp creates it with mode 0600
+      { grep -v '^[[:space:]]*SPULE_API_KEY[[:space:]]*=' "$file" 2>/dev/null || true
+        printf 'SPULE_API_KEY="%s"\n' "$key"; } >"$new"
+      mv -f "$new" "$file"
+      note_done "moved the API key to $file"
+    fi
+  fi
+  if [[ -f $file && "$(stat -c %a "$file")" != 600 ]]; then run chmod 600 "$file"; fi
+  if grep -qsE -- "$KEY_PATTERN" "$unit.bak-spule"; then run chmod 600 "$unit.bak-spule"; fi
+}
+
 phase_service() {
   step "systemd service"
   BIN="$PREFIX/bin/spule"
@@ -2002,16 +2134,35 @@ phase_service() {
       ;;
   esac
   unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$name"
+  local restart=on-failure env_lines=""
+  if [[ $ROLE == worker ]]; then
+    # The worker also ends without an error, e.g. when the leader stops; it must come back then.
+    restart=always
+  else
+    local env_file="${XDG_CONFIG_HOME:-$HOME/.config}/spule/env" own
+    keep_api_key "$unit" "$env_file"
+    own="EnvironmentFile=-${env_file//%/%%}"
+    if [[ " ${UNIT_ENV_FILES[*]} " == *" $own "* ]]; then :
+    elif (( KEY_FROM_EXEC )); then UNIT_ENV_FILES+=("$own") # the last file wins
+    else UNIT_ENV_FILES=("$own" "${UNIT_ENV_FILES[@]}")
+    fi
+    env_lines=$(printf '%s\n' "${UNIT_ENV_FILES[@]}")$'\n'
+    if [[ ! $HTTP_HOST =~ ^(127\..*|localhost|::1|\[::1\])$ ]] && (( ${#UNIT_ENV_FILES[@]} == 1 )) &&
+       [[ -z $UNIT_KEY ]] && ! has_env_key "$env_file" && ! grep -rqsE -- "$KEY_PATTERN" "$unit.d"; then
+      warn "spule will listen on $HTTP_HOST without an API key: anyone who can reach port $HTTP_PORT can use it"
+      info "To set one, write SPULE_API_KEY=... into $env_file (chmod 600) and restart $name."
+    fi
+  fi
   put_file user "$unit" 644 <<EOF
 # Installed by spule install.sh (role: $ROLE). Re-run the installer to regenerate it.
-# Note: user units have no network-online.target; Restart=on-failure handles boot races.
+# Note: user units have no network-online.target; Restart=$restart handles boot races.
 [Unit]
 Description=spule ($ROLE) NemoChonk-Nano EXL3
 
 [Service]
 Type=simple
-ExecStart=$exec
-Restart=on-failure
+${env_lines}ExecStart=$exec
+Restart=$restart
 RestartSec=15
 TimeoutStopSec=90
 
@@ -2067,7 +2218,7 @@ EOF
       local i
       for (( i = 0; i < 120; i++ )); do
         if curl -fsS --noproxy '*' --max-time 3 "$health_url" >/dev/null 2>&1; then ok "spule answers on $display_url"; return 0; fi
-        # Restart=on-failure hides a crash as "activating (auto-restart)", so look at the
+        # Automatic restarts hide a crash as "activating (auto-restart)", so look at the
         # restart counter as well (it starts at 0 with the restart above).
         local st nrestarts=0
         st=$(systemctl --user show -p ActiveState -p SubState -p NRestarts "$name" 2>/dev/null || true)
