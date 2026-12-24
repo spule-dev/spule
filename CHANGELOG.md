@@ -10,6 +10,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Low-bit routed experts:** The loader, the expert banks and the MoE kernels accept the EXL3 half rates `K=1.5/2.5/3.5` (mul1 codebook), and `K=1` now takes the fast paths. Experts of one bank may differ in rate: mixes up to `K=4` run in one dispatch per step on the decode, grouped and WMMA paths, wider mixes use the generic fallback. Dense layers, the head and embeddings stay at whole rates.
 - **32-head Sparse MQA (`TP=1` on NemoChonk-Flash):** the WMMA prefill and split-KV decode attention kernels (FP16 and FP8 KV) now also serve 32 query heads, as two groups of 16, instead of falling back to the generic kernel. The 8- and 16-head kernels are unchanged.
 
+### Documentation
+- **NemoChonk-Flash on one machine:** The README describes the 1.75bpw quant on a single 128 GB node (`TP=1`), with settings and measured numbers.
+
 ## [0.1.0] - 2026-12-24
 
 First tagged release of `spule` — standalone EXL3 inference engine for AMD Strix Halo (`gfx1151`, Wave32 UMA) with single-node (`TP=1`) and 2-node USB4 RDMA (`TP=2`) support.

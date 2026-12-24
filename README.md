@@ -17,7 +17,7 @@ It targets both **single-box setups (`TP=1`)** and **2-node clusters (`TP=2`)** 
 
 - **Native EXL3 (`K=1..8`):** Loads Hugging Face EXL3 safetensors directly via `mmap` with on-the-fly expert-bank packing and custom zero-spill `gfx1151` Wave32 HIP kernels (ROCm 10.1 & ROCm 7.2.4). Routed experts may also use the half rates `K=1.5/2.5/3.5` (mul1), and experts of one layer may differ in rate; mixes up to `K=4` take the fast paths.
 - **NemoChonk-Nano-95B-A7B end-to-end:** Full hybrid trunk (32× Gated DeltaProduct + 8× Sparse MQA/DSA + 28× Latent MoE + 3-stream Hyper-Connections), **1M context**, **Pixtral Vision**, and **embedded MTP** speculative decoding.
-- **NemoChonk-Flash-422B-A24B on two nodes:** The 422B Flash model (40× Gated DeltaProduct + 12× Sparse MQA/DSA, 36× Latent MoE with 512 experts / top-10) runs on `TP=2` with **256k context**, **Vision**, and **3-draft MTP** (requantized to EXL3 by spule's own `spule_exl3_quant`).
+- **NemoChonk-Flash-422B-A24B on two nodes:** The 422B Flash model (40× Gated DeltaProduct + 12× Sparse MQA/DSA, 36× Latent MoE with 512 experts / top-10) runs on `TP=2` with **256k context**, **Vision**, and **3-draft MTP** (requantized to EXL3 by spule's own `spule_exl3_quant`). A smaller 1.75bpw quant also runs on [one 128 GB machine](#flash-on-one-machine).
 - **Native FP8 KV & on-demand growth:** FP8 KV + DSA indexer cache (`~5.8 KiB/tok` total across all 9 attention/MTP layers) grows dynamically in 8,192-token granules, keeping session forks around `~7 ms` even at `max_context=1048576`.
 - **Fast sampled & greedy MTP:** Device-side `min_p` filtering and exact speculative sampling for `temperature > 0` (matching official model-card defaults without dropping MTP).
 - **Adaptive MTP depth:** Each decode step picks its draft count from the draft confidence and a per-row verify cost table calibrated for `TP=1` and `TP=2`. On `TP=2` both ranks reach the same decision locally, without a per-draft broadcast.
@@ -30,7 +30,7 @@ It targets both **single-box setups (`TP=1`)** and **2-node clusters (`TP=2`)** 
 | Model | Quant | Size / memory | Included | Model cards |
 |---|---|---|---|---|
 | **NemoChonk-Nano-95B-A7B-Preview** (95.2B total / 6.7B active) | EXL3 `sc_4.12bpw` (5-bit head, 6-bit vision) | ~49 GiB download. `TP=1`: 49.1 GiB weights + 4.1 GiB pool. `TP=2`: 25.5 GiB weights + 4.1 GiB pool per node | MTP, Pixtral Vision, 1M context | [mistralai (original)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [turboderp (EXL3)](https://huggingface.co/turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3/tree/sc_4.12bpw) |
-| **NemoChonk-Flash-422B-A24B-Preview** (422B total / 24B active) | EXL3 3.0bpw (Mia-AiLab preview quant) + spule EXL3 K4 MTP | ~160 GiB download + 17 GiB vision shard from the original. `TP=2` only: 84.7 GiB weights + 7.3 GiB pool per node | MTP (requantized, see [Running NemoChonk-Flash](#running-nemochonk-flash-tp2)), Vision, 256k context | [mistralai (original)](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) · [Mia-AiLab (EXL3)](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw) |
+| **NemoChonk-Flash-422B-A24B-Preview** (422B total / 24B active) | EXL3 3.0bpw (Mia-AiLab preview quant) + spule EXL3 K4 MTP | ~160 GiB download + 17 GiB vision shard from the original. `TP=2` only: 84.7 GiB weights + 7.3 GiB pool per node. For `TP=1` see [Flash on one machine](#flash-on-one-machine) (1.75bpw) | MTP (requantized, see [Running NemoChonk-Flash](#running-nemochonk-flash-tp2)), Vision, 256k context | [mistralai (original)](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) · [Mia-AiLab (EXL3)](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw) |
 
 Key numbers for NemoChonk-Nano (`main` @ `461d7d7`, official sampling defaults `temperature=1.0`, `min_p=0.005`, `mtp_drafts=3`; greedy = `temperature=0.0`):
 
@@ -229,7 +229,7 @@ Check that `ibv_devices` lists the `usb4_rdma*` devices on both nodes before sta
 
 ### Running NemoChonk-Flash (`TP=2`)
 
-Flash needs both nodes (84.7 GiB weights + 7.3 GiB pool per node; 128 GB machines). The model directory combines three sources, identical on both nodes:
+The 3.0bpw quant needs both nodes (84.7 GiB weights + 7.3 GiB pool per node; 128 GB machines). With only one machine, use the 1.75bpw quant, see [below](#flash-on-one-machine). The model directory combines three sources, identical on both nodes:
 
 1. All files of [Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw) (~160 GiB, includes `params.json`, `tekken.json` and the original-format MTP layer `model-mtp.safetensors` with MXFP4 experts and BF16 linears).
 2. The vision shard `consolidated-00013-of-00013.safetensors` (~17 GiB) from [mistralai/NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview).
@@ -273,6 +273,32 @@ spule serve --model /path/to/nemochonk-flash --host 127.0.0.1 --port 8102 \
 ```
 
 Loading takes about 3 minutes from a warm page cache. To switch between Nano and Flash, stop the leader first, then the worker, and start the other model the same way (worker first). Use a separate `--disk-cache-dir` per model. `--model-alias <id>` adds a second model ID, so clients can keep one fixed name across a switch.
+
+<a id="flash-on-one-machine"></a>
+
+#### Flash on one 128 GB machine (`TP=1`, 1.75bpw)
+
+[Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw) (~101 GiB) stores the experts at 1 to 2.5 bits and fits on a single node. It needs a build newer than `v0.1.0`. Set up the model directory as above, with the 1.75bpw files in place of the 3.0bpw ones. The MTP layer has the same weights in both quants, so an existing `model-mtp-exl3.safetensors` can be reused.
+
+```bash
+SPULE_PREFILL_CHUNK=2048 spule serve --model /path/to/nemochonk-flash-1.75 \
+  --host 127.0.0.1 --port 8102 --served-model-name nemochonk-flash \
+  --max-context 131072 --mtp-drafts 3 --prefix-cache-slots 4 \
+  --max-active 4 --prefill-slice 2048
+```
+
+Measured on one node over HTTP (`main` @ `c930ded`, ROCm 10.1, greedy, Vision and MTP on, single runs, `--max-context 262144`):
+
+| Workload | Prefill | Decode |
+|---|---:|---:|
+| Short coding question (453 tokens out) | `0.37 s` | `24.6 tok/s` |
+| Image question (298 tokens in) | `1.8 s` | `23.2 tok/s` |
+| 95k-token prompt (needle found) | `289 s` (`329 tok/s`) | `20.0 tok/s` |
+| 4 requests at once, 6k to 8k tokens each | `342–353 tok/s`, first token after `82–85 s` | `19–22 tok/s` each |
+
+- **Memory is tight:** 107 GiB in use after loading and 111 GiB at the peak of these runs, which left 8 GiB for everything else. Close other large programs first. Each context token takes about 8.6 KB per conversation. A full 256k context was not tested, so the command above stops at 128k.
+- **Two nodes:** 1.75bpw is not faster than 3.0bpw on `TP=2`, it only saves memory. Stay with 3.0bpw there.
+- **Quality:** we did not compare the two quants. Expect more errors from 1.75bpw; in our samples, German text contained more stray English words.
 
 <a id="benchmarks"></a>
 
