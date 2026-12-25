@@ -533,7 +533,7 @@ std::vector<uint32_t> parse_csv_tokens(const std::string& csv) {
 }
 
 // SPULE_SAMPLING_FLAG_RESEED: two forks that share the cache state but carry different
-// random streams must sample the same tokens once both reseed with the same seed (the
+// random states must sample the same tokens once both reseed with the same seed (the
 // server relies on this when a request continues the end state of a sampled request).
 // Also times a fork into fresh buffers against one into buffers a destroyed session left.
 int run_reseed_check(SpuleEngine* engine, const SpuleSession* base, uint32_t n_tokens) {
@@ -577,7 +577,7 @@ int run_reseed_check(SpuleEngine* engine, const SpuleSession* base, uint32_t n_t
         return true;
     };
 
-    // top_k = 1 samples the argmax, but every step still draws from the random stream.
+    // top_k = 1 samples the argmax, whatever the seed.
     SpuleSamplingParams warm{};
     spule_sampling_params_init(&warm);
     warm.temperature = 1.0f;
@@ -600,7 +600,7 @@ int run_reseed_check(SpuleEngine* engine, const SpuleSession* base, uint32_t n_t
         std::fprintf(stderr, "reseed-check: argmax branches differ (%u vs %u)\n", gx[0], gy[0]);
         ok = false;
     }
-    // Same state and pending token now, different random streams. Copies that never
+    // Same state and pending token now, different random states. Copies that never
     // reseed serve as the control.
     SpuleSession* x2 = ok ? fork_timed(x, &ms) : nullptr;
     SpuleSession* y2 = x2 ? fork_timed(y, &ms) : nullptr;
@@ -1227,8 +1227,11 @@ int run_model(const RunModelOptions& opt) {
         std::fprintf(stderr, "--test-snapshot needs --disk-cache-dir and a text prompt without --prefix-cache-len\n");
         return 2;
     }
-    if (opt.verify_mtp && opt.mtp_drafts > 0 && opt.temperature > 0.0f) {
-        std::fprintf(stderr, "--verify-mtp compares greedy outputs; drop --temperature\n");
+    const char* coupled_env = std::getenv("SPULE_COUPLED_SAMPLING");
+    if (opt.verify_mtp && opt.mtp_drafts > 0 && opt.temperature > 0.0f && coupled_env &&
+        std::strcmp(coupled_env, "0") == 0) {
+        std::fprintf(stderr, "--verify-mtp with --temperature needs coupled sampling; "
+                             "drop SPULE_COUPLED_SAMPLING=0\n");
         return 2;
     }
 
@@ -1378,6 +1381,8 @@ int run_model(const RunModelOptions& opt) {
         return rc;
     };
 
+    // With --temperature both runs sample from the same seed, and coupled sampling gives them the
+    // same tokens, as in greedy decoding.
     if (opt.verify_mtp && opt.mtp_drafts > 0) {
         std::vector<uint32_t> base_toks, mtp_toks;
         SpuleDecodeStats base_st{}, mtp_st{};

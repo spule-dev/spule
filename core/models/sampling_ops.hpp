@@ -28,6 +28,41 @@ inline double rand_uniform01(uint64_t& s) noexcept {
     return static_cast<double>(xorshift64star(s) >> 11) * (1.0 / 9007199254740992.0);
 }
 
+// Finalizer of SplitMix64: every input bit affects every output bit.
+inline uint64_t mix64(uint64_t z) noexcept {
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+// Coupled sampling: the noise of one token position.
+//
+// Every token id has one exponential variate E = -log(u) per position, a pure function of
+// (key, position, id). The token at a position is the one with the smallest E / p. That is an
+// exact draw from p: of independent exponential clocks with rates p_i, clock i rings first with
+// probability p_i / sum(p). (-log(E / p) = log(p) + Gumbel noise: the Gumbel-max trick.)
+//
+// The token depends on the key, the position and the distribution only, not on earlier draws or
+// on what was drafted, so a speculative step emits the tokens that decoding one at a time would.
+// Drafts are drawn with the same noise. The draft head then finds the target's token about as
+// often as greedy drafting finds the target's arg-max; an arg-max draft under sampling would be
+// accepted with probability p(draft) only.
+class PositionNoise {
+public:
+    PositionNoise(uint64_t key, uint32_t pos) noexcept
+        : row_(mix64(key + kStep * (static_cast<uint64_t>(pos) + 1u))) {}
+
+    // u, uniform in (0, 1): 52 random bits plus half a step, so never 0 or 1.
+    double uniform(uint32_t id) const noexcept {
+        const uint64_t h = mix64(row_ + kStep * (static_cast<uint64_t>(id) + 1u));
+        return (static_cast<double>(h >> 12) + 0.5) * 0x1p-52;
+    }
+
+private:
+    static constexpr uint64_t kStep = 0x9E3779B97F4A7C15ull;
+    uint64_t row_;
+};
+
 struct LogitCand {
     uint32_t id = 0u;
     float logit = 0.0f;
@@ -58,6 +93,29 @@ struct FilteredDist {
             if (acc >= r) return ids[i];
         }
         return ids.back();
+    }
+
+    // Index into ids of the token drawn with a position's noise: the smallest E / p.
+    size_t draw(const PositionNoise& noise) const noexcept {
+        size_t best = 0u;
+        double best_t = std::numeric_limits<double>::infinity();
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const double p = probs[i];
+            if (!(p > 0.0)) continue;
+            const double u = noise.uniform(ids[i]);
+            // -log(u) >= 1 - u: settles most of a long list without the logarithm.
+            if (1.0 - u >= best_t * p) continue;
+            const double t = -std::log(u) / p;
+            if (t < best_t) {
+                best_t = t;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    uint32_t draw_token(const PositionNoise& noise) const noexcept {
+        return ids.empty() ? 0u : ids[draw(noise)];
     }
 
     double prob_of(uint32_t tok) const noexcept {
@@ -206,6 +264,102 @@ inline void build_min_p_dist_from_cands(std::vector<LogitCand>& cands,
     std::sort(cands.begin(), cands.end(), cand_better);
     finalize_sorted_cands(cands, cands.size(), 1.0, inv_t, max_l, true,
                           static_cast<double>(params.min_p), false, 0.0, best_id, out);
+}
+
+struct DraftPick {
+    uint32_t id = 0u;
+    float conf = 0.0f;  // estimated probability that the target draws the same token
+};
+
+// Draws a draft token from the draft head's best candidates (sorted in place) through the
+// target's filters and with the noise of the draft's position. dist is scratch.
+//
+// Sampling at temperature T is greedy decoding on the logits l + T * G, G being the Gumbel noise,
+// so conf is what it is for a greedy draft: the softmax probability of the winner, here among the
+// noisy logits. The adaptive depth's calibration then holds for every temperature. Tokens the
+// filters drop count with their plain logit, and so does a token that is left alone (no draw).
+inline DraftPick pick_draft(std::vector<LogitCand>& cands,
+                            const SpuleSamplingParams& params,
+                            const PositionNoise& noise,
+                            FilteredDist& dist) {
+    DraftPick out;
+    if (cands.empty()) return out;
+    std::sort(cands.begin(), cands.end(), cand_better);
+    out.id = cands[0].id;
+    if (!min_p_max_usable(cands[0].logit, params)) return out;
+
+    const double temp = static_cast<double>(params.temperature);
+    const double inv_t = 1.0 / temp;
+    const double max_l = static_cast<double>(cands[0].logit) * inv_t;
+    const size_t count =
+        params.top_k > 0u ? std::min<size_t>(params.top_k, cands.size()) : cands.size();
+    const bool has_top_p = params.top_p > 0.0f && params.top_p < 1.0f;
+    double z = 0.0;  // top_p's total: the candidates stand for the whole vocabulary
+    for (size_t i = 0; has_top_p && i < count; ++i) {
+        const double w = std::exp(static_cast<double>(cands[i].logit) * inv_t - max_l);
+        if (!std::isnan(w)) z += w;
+    }
+    finalize_sorted_cands(cands, count, z, inv_t, max_l, params.min_p > 0.0f,
+                          static_cast<double>(params.min_p), has_top_p,
+                          static_cast<double>(params.top_p), cands[0].id, dist);
+
+    // dist holds a prefix of cands.
+    const size_t kept = dist.ids.size();
+    const size_t win = kept > 1u ? dist.draw(noise) : 0u;
+    auto noisy_logit = [&](size_t i) {
+        double l = static_cast<double>(cands[i].logit);
+        if (kept > 1u && i < kept) l -= temp * std::log(-std::log(noise.uniform(cands[i].id)));
+        return l;
+    };
+    const double l_win = noisy_logit(win);
+    double sum = 1.0;
+    for (size_t i = 0; i < cands.size(); ++i) {
+        if (i == win || std::isnan(cands[i].logit)) continue;
+        sum += std::exp(noisy_logit(i) - l_win);
+    }
+    out.id = dist.ids[win];
+    out.conf = static_cast<float>(1.0 / sum);
+    return out;
+}
+
+// Verifies k drafts for the positions first_pos, first_pos + 1, ... by drawing the target's own
+// tokens. row(i) returns the target distribution after the first i drafts; it is called for
+// i = 0, 1, ... with out[0 .. i-1] already written. Returns n, the number of accepted drafts;
+// out[0 .. n-1] are those and out[n] is the token that ends the step: the target's token where it
+// is not the draft, a stop token (even if drafted), or the token after the last draft.
+template <typename Row, typename IsStop>
+uint32_t verify_coupled(const uint32_t* drafts,
+                        uint32_t k,
+                        uint64_t key,
+                        uint32_t first_pos,
+                        Row&& row,
+                        IsStop&& is_stop,
+                        uint32_t* out) {
+    for (uint32_t i = 0u;; ++i) {
+        const FilteredDist& target = row(i);
+        const uint32_t tok = target.draw_token(PositionNoise(key, first_pos + i));
+        out[i] = tok;
+        if (i == k || tok != drafts[i] || is_stop(tok)) return i;
+    }
+}
+
+// The same step with rejection sampling and one random stream: a draft is accepted with its target
+// probability, otherwise a draw from the other tokens replaces it. Advances rng_state.
+template <typename Row, typename IsStop>
+uint32_t verify_rejection(const uint32_t* drafts,
+                          uint32_t k,
+                          uint64_t& rng_state,
+                          Row&& row,
+                          IsStop&& is_stop,
+                          uint32_t* out) {
+    for (uint32_t i = 0u; i < k; ++i) {
+        const FilteredDist& target = row(i);
+        if (!target.accept_or_resample_draft(drafts[i], rng_state, out[i]) || is_stop(out[i])) {
+            return i;
+        }
+    }
+    out[k] = row(k).sample(rng_state);
+    return k;
 }
 
 // Applies repeat_penalty in-place across two contiguous vocabulary shards:

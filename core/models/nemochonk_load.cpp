@@ -657,6 +657,12 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
     if (const char* env_ma = std::getenv("SPULE_MTP_ADAPTIVE"); env_ma && env_ma[0] != '\0') {
         mtp_adaptive_ = env_flag_true("SPULE_MTP_ADAPTIVE");
     }
+    // Default on. SPULE_COUPLED_SAMPLING=0 goes back to arg-max drafts with rejection sampling and
+    // one random stream per session, for A/B runs.
+    coupled_sampling_ = true;
+    if (const char* env_cs = std::getenv("SPULE_COUPLED_SAMPLING"); env_cs && env_cs[0] != '\0') {
+        coupled_sampling_ = env_flag_true("SPULE_COUPLED_SAMPLING");
+    }
     auto parse_env_float = [](const char* name, bool allow_zero, float& dst) -> bool {
         const char* env = std::getenv(name);
         if (!env || env[0] == '\0') return false;
@@ -1628,6 +1634,8 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
             use_q1s_draft_ = false;
         }
     }
+    // With two ranks the first MTP step adds the other rank's head to this.
+    coupled_drafts_ready_ = coupled_sampling_ && q1s_head_.ready();
     if (!ensure_decode_plans(1, false, err)) {
         return SPULE_ERR_HIP;
     }

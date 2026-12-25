@@ -3,10 +3,12 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <vector>
 
 #include "fused_both_policy.hpp"
@@ -549,6 +551,54 @@ bool run_plan_case(strix_context ctx, int I, int N, int K, int B,
     return ok;
 }
 
+// The draft head's candidate list after a draft pass against the exact logits: sorted, the right
+// logit for each row, and none of the rescored groups holds a better row that is missing.
+bool check_q1s_top_cands(const spule::kernels::Exl3Q1sHead& head,
+                         const std::vector<float>& ref,
+                         hipStream_t s,
+                         float tol) {
+    constexpr int kC = spule::kernels::Exl3Q1sHead::kTopCands;
+    std::vector<spule::kernels::Q1sCand> got(kC);
+    std::vector<int32_t> groups(static_cast<size_t>(head.n_groups));
+    if (!spule::kernels::launch_exl3_q1s_top_cands(head, s) ||
+        hipMemcpyAsync(got.data(), head.d_top_cands, got.size() * sizeof(got[0]),
+                       hipMemcpyDeviceToHost, s) != hipSuccess ||
+        hipMemcpyAsync(groups.data(), head.d_top_groups, groups.size() * sizeof(groups[0]),
+                       hipMemcpyDeviceToHost, s) != hipSuccess ||
+        hipStreamSynchronize(s) != hipSuccess) {
+        std::fprintf(stderr, "FAIL q1s_top_cands launch or readback\n");
+        return false;
+    }
+    std::vector<float> best;
+    for (int32_t g : groups) {
+        if (g < 0) continue;
+        for (int r = 0; r < 128; ++r) best.push_back(ref[static_cast<size_t>(g) * 128 + r]);
+    }
+    std::sort(best.begin(), best.end(), std::greater<float>());
+    const size_t want = std::min(best.size(), static_cast<size_t>(kC));
+    std::vector<int32_t> seen;
+    for (size_t i = 0; i < got.size(); ++i) {
+        const auto& c = got[i];
+        bool ok = false;
+        if (i >= want) {
+            ok = c.id == -1;
+        } else if (c.id >= 0 && c.id < static_cast<int32_t>(ref.size())) {
+            const bool sorted = i == 0 || c.logit < got[i - 1].logit ||
+                                (c.logit == got[i - 1].logit && c.id > got[i - 1].id);
+            const bool fresh = std::find(seen.begin(), seen.end(), c.id) == seen.end();
+            ok = sorted && fresh && std::fabs(c.logit - ref[static_cast<size_t>(c.id)]) <= tol &&
+                 std::fabs(c.logit - best[i]) <= tol;
+            seen.push_back(c.id);
+        }
+        if (!ok) {
+            std::fprintf(stderr, "FAIL q1s_top_cands #%zu: id=%d logit=%.5f (expected about %.5f)\n",
+                         i, c.id, c.logit, i < want ? best[i] : 0.0f);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool run_q1s_head_case(strix_context ctx, int I, int N, int K) {
     uint64_t rng = 0x51A50001ull ^ (static_cast<uint64_t>(I) << 20) ^
                    (static_cast<uint64_t>(N) << 6) ^ static_cast<uint64_t>(K);
@@ -746,6 +796,10 @@ bool run_q1s_head_case(strix_context ctx, int I, int N, int K) {
             ok = false;
             break;
         }
+        if (!check_q1s_top_cands(head, h_ref, s, 1e-3f * std::max(1.0f, std::fabs(ref_max)))) {
+            ok = false;
+            break;
+        }
     }
     float mod_got_prob = 0.0f;
     float mod_ref_prob = 0.0f;
@@ -815,6 +869,8 @@ bool run_q1s_head_case(strix_context ctx, int I, int N, int K) {
                                  mod_scale, ref_id, got_id, got_prob, ref_prob);
                     ok = false;
                 }
+                ok = ok && check_q1s_top_cands(head, h_ref, s,
+                                               1e-3f * std::max(1.0f, std::fabs(ref_max)));
             }
         }
     }
@@ -916,16 +972,26 @@ bool run_q1s_edge_cases(strix_context ctx) {
                 std::vector<float> h_in(I, mode == 0 ? 0.0f : std::numeric_limits<float>::quiet_NaN());
                 int32_t got_id = -1;
                 float got_prob = -1.0f;
+                std::vector<spule::kernels::Q1sCand> cands(spule::kernels::Exl3Q1sHead::kTopCands);
                 if (hipMemcpyAsync(d_h, h_in.data(), h_in.size() * sizeof(float),
                                    hipMemcpyHostToDevice, s) != hipSuccess ||
                     !spule::kernels::launch_exl3_q1s_draft_head(head, d_h, d_id, d_prob, s) ||
+                    !spule::kernels::launch_exl3_q1s_top_cands(head, s) ||
+                    hipMemcpyAsync(cands.data(), head.d_top_cands, cands.size() * sizeof(cands[0]),
+                                   hipMemcpyDeviceToHost, s) != hipSuccess ||
                     hipMemcpyAsync(&got_id, d_id, sizeof(int32_t), hipMemcpyDeviceToHost, s) != hipSuccess ||
                     hipMemcpyAsync(&got_prob, d_prob, sizeof(float), hipMemcpyDeviceToHost, s) != hipSuccess ||
                     hipStreamSynchronize(s) != hipSuccess) {
                     ok = false;
                     break;
                 }
-                const bool mode_ok = got_id >= 0 && got_id < N &&
+                // Equal logits come in row order; NaN rows are no candidates.
+                bool cands_ok = true;
+                for (int i = 0; i < static_cast<int>(cands.size()); ++i) {
+                    cands_ok &= mode == 0 ? cands[i].id == i && cands[i].logit == 0.0f
+                                          : cands[i].id == -1;
+                }
+                const bool mode_ok = got_id >= 0 && got_id < N && cands_ok &&
                                      std::isfinite(got_prob) && got_prob >= 0.0f && got_prob <= 1.0f;
                 if (!mode_ok) {
                     std::fprintf(stderr, "FAIL q1s_degen mode=%d id=%d prob=%.6f\n", mode, got_id, got_prob);

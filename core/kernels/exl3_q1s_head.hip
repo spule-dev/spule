@@ -447,7 +447,8 @@ __global__ __launch_bounds__(256) void q1s_select_top_groups_kernel(
     }
 }
 
-// Exact EXL3 dot product + H128 + svh + online max/argmax/expsum per 128-row group.
+// Exact EXL3 dot product + H128 + svh + online max/argmax/expsum per 128-row group. Also stores
+// the group's 128 logits for q1s_top_cands_kernel.
 template <int Bits>
 __global__ __launch_bounds__(256) void q1s_rescore_exl3_groups_kernel(
     const uint32_t* __restrict__ packed,
@@ -457,6 +458,7 @@ __global__ __launch_bounds__(256) void q1s_rescore_exl3_groups_kernel(
     float* __restrict__ d_blk_max,
     int32_t* __restrict__ d_blk_idx,
     float* __restrict__ d_blk_sum,
+    float* __restrict__ d_grp_logits,
     int input,
     int output) {
     extern __shared__ __attribute__((aligned(16))) _Float16 s_x[];
@@ -551,6 +553,7 @@ __global__ __launch_bounds__(256) void q1s_rescore_exl3_groups_kernel(
             const int idx = lane + 32 * j;
             const float val = v[j] * __half2float(__ushort_as_half(svh[col_base + idx]));
             const int32_t id = col_base + idx;
+            d_grp_logits[b * 128 + idx] = val;
             if (!isnan(val)) {
                 if (sm == 0.0f || val > mx || (val == mx && id < mi)) {
                     const float sc = (sm == 0.0f) ? 0.0f : ((mx == val) ? 1.0f : __expf(mx - val));
@@ -686,6 +689,126 @@ __global__ __launch_bounds__(128) void q1s_reduce_final_kernel(
     }
 }
 
+// Order of the draft candidates: descending logit, equal logits by ascending row. Row INT_MAX
+// marks an empty slot and loses against everything.
+__device__ __forceinline__ bool q1s_cand_better(float va, int32_t ia, float vb, int32_t ib) {
+    return ia != INT_MAX && (ib == INT_MAX || va > vb || (va == vb && ia < ib));
+}
+
+// The kTopCands best rows of the rescored groups. All of them lie in the kTopCands groups with
+// the largest maxima: a row of any other group is beaten by the maximum of each of those.
+__global__ __launch_bounds__(256) void q1s_top_cands_kernel(
+    const float* __restrict__ d_blk_max,
+    const float* __restrict__ d_blk_sum,
+    const int32_t* __restrict__ d_top_groups,
+    const float* __restrict__ d_grp_logits,
+    int n_groups,
+    Q1sCand* __restrict__ d_out) {
+    constexpr int kC = Exl3Q1sHead::kTopCands;
+    constexpr int kRowsPerThread = kC * 128 / 256;
+    static_assert(Exl3Q1sHead::kRescoreGroups <= 128 && kC % 2 == 0);
+    __shared__ float s_max[128];
+    __shared__ int32_t s_grp[128];  // row group of a block, INT_MAX if it has no logits
+    __shared__ int32_t s_pick[kC];  // blocks by descending maximum, -1 if there are fewer
+    __shared__ float s_v[kC][8];    // best remaining row of each wave, per round
+    __shared__ int32_t s_i[kC][8];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid < 128) {
+        const bool valid = tid < n_groups && d_blk_sum[tid] > 0.0f;
+        s_max[tid] = valid ? d_blk_max[tid] : -INFINITY;
+        s_grp[tid] = valid ? d_top_groups[tid] : INT_MAX;
+    }
+    if (tid < kC) s_pick[tid] = -1;
+    __syncthreads();
+
+    // The groups are distinct, so every valid block has its own rank.
+    if (tid < 128 && s_grp[tid] != INT_MAX) {
+        const float m = s_max[tid];
+        const int32_t g = s_grp[tid];
+        int rank = 0;
+        for (int j = 0; j < 128; ++j) {
+            rank += q1s_cand_better(s_max[j], s_grp[j], m, g) ? 1 : 0;
+        }
+        if (rank < kC) s_pick[rank] = tid;
+    }
+    __syncthreads();
+
+    // Each thread holds one row of every second picked group.
+    const int row = tid & 127;
+    float v[kRowsPerThread];
+    int32_t id[kRowsPerThread];
+    #pragma unroll
+    for (int i = 0; i < kRowsPerThread; ++i) {
+        const int blk = s_pick[2 * i + (tid >> 7)];
+        v[i] = -INFINITY;
+        id[i] = INT_MAX;
+        if (blk >= 0) {
+            const float x = d_grp_logits[blk * 128 + row];
+            if (!isnan(x)) {
+                v[i] = x;
+                id[i] = s_grp[blk] * 128 + row;
+            }
+        }
+    }
+    float best_v = -INFINITY;
+    int32_t best_i = INT_MAX;
+    auto find_best = [&]() {
+        best_v = -INFINITY;
+        best_i = INT_MAX;
+        #pragma unroll
+        for (int i = 0; i < kRowsPerThread; ++i) {
+            if (q1s_cand_better(v[i], id[i], best_v, best_i)) {
+                best_v = v[i];
+                best_i = id[i];
+            }
+        }
+    };
+    find_best();
+
+    for (int r = 0; r < kC; ++r) {
+        float wv = best_v;
+        int32_t wi = best_i;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float v2 = __shfl_down(wv, off, 32);
+            const int32_t i2 = __shfl_down(wi, off, 32);
+            if (lane < off && q1s_cand_better(v2, i2, wv, wi)) {
+                wv = v2;
+                wi = i2;
+            }
+        }
+        if (lane == 0) {
+            s_v[r][wave] = wv;
+            s_i[r][wave] = wi;
+        }
+        __syncthreads();
+        wv = s_v[r][0];
+        wi = s_i[r][0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float v2 = s_v[r][w];
+            const int32_t i2 = s_i[r][w];
+            if (q1s_cand_better(v2, i2, wv, wi)) {
+                wv = v2;
+                wi = i2;
+            }
+        }
+        if (tid == 0) d_out[r] = Q1sCand{wi == INT_MAX ? -1 : wi, wv};
+        if (wi != INT_MAX && wi == best_i) {
+            // This thread's row won the round: drop it.
+            #pragma unroll
+            for (int i = 0; i < kRowsPerThread; ++i) {
+                if (id[i] == wi) id[i] = INT_MAX;
+            }
+            find_best();
+        }
+    }
+}
+
 template <typename T>
 bool alloc_q1s_dev(T*& ptr, size_t count, uint64_t& counter, std::string& err, bool* out_oom) {
     ptr = nullptr;
@@ -714,6 +837,8 @@ void Exl3Q1sHead::release() noexcept {
     if (d_blk_max) (void)hipFree(d_blk_max);
     if (d_blk_idx) (void)hipFree(d_blk_idx);
     if (d_blk_sum) (void)hipFree(d_blk_sum);
+    if (d_grp_logits) (void)hipFree(d_grp_logits);
+    if (d_top_cands) (void)hipFree(d_top_cands);
     d_q1s_bits = nullptr;
     d_q1s_scales = nullptr;
     d_h_rot_f16 = nullptr;
@@ -723,6 +848,8 @@ void Exl3Q1sHead::release() noexcept {
     d_blk_max = nullptr;
     d_blk_idx = nullptr;
     d_blk_sum = nullptr;
+    d_grp_logits = nullptr;
+    d_top_cands = nullptr;
     trellis = nullptr;
     suh = nullptr;
     svh = nullptr;
@@ -772,7 +899,10 @@ bool build_exl3_q1s_head(strix_weights lm_head,
         !alloc_q1s_dev(out.d_top_groups, Exl3Q1sHead::kRescoreGroups, out.scratch_bytes, err, out_oom) ||
         !alloc_q1s_dev(out.d_blk_max, Exl3Q1sHead::kRescoreGroups, out.scratch_bytes, err, out_oom) ||
         !alloc_q1s_dev(out.d_blk_idx, Exl3Q1sHead::kRescoreGroups, out.scratch_bytes, err, out_oom) ||
-        !alloc_q1s_dev(out.d_blk_sum, Exl3Q1sHead::kRescoreGroups, out.scratch_bytes, err, out_oom)) {
+        !alloc_q1s_dev(out.d_blk_sum, Exl3Q1sHead::kRescoreGroups, out.scratch_bytes, err, out_oom) ||
+        !alloc_q1s_dev(out.d_grp_logits, static_cast<size_t>(Exl3Q1sHead::kRescoreGroups) * 128u,
+                       out.scratch_bytes, err, out_oom) ||
+        !alloc_q1s_dev(out.d_top_cands, Exl3Q1sHead::kTopCands, out.scratch_bytes, err, out_oom)) {
         out.release();
         return false;
     }
@@ -877,7 +1007,8 @@ bool launch_exl3_q1s_draft_head(const Exl3Q1sHead& head,
     #define LAUNCH_Q1S_RESCORE(B) \
         case B: q1s_rescore_exl3_groups_kernel<B><<<rgrid, rblock, sx_bytes, stream>>>( \
             head.trellis, head.svh, head.d_h_rot_f16, head.d_top_groups, \
-            head.d_blk_max, head.d_blk_idx, head.d_blk_sum, head.input, head.output); break
+            head.d_blk_max, head.d_blk_idx, head.d_blk_sum, head.d_grp_logits, \
+            head.input, head.output); break
     switch (head.bits) {
         LAUNCH_Q1S_RESCORE(2);
         LAUNCH_Q1S_RESCORE(3);
@@ -895,6 +1026,14 @@ bool launch_exl3_q1s_draft_head(const Exl3Q1sHead& head,
     q1s_reduce_final_kernel<<<dim3(1), dim3(128), 0, stream>>>(
         head.d_blk_max, head.d_blk_idx, head.d_blk_sum,
         head.n_top, head.n_bg, head.total_groups, d_out_id, d_out_prob, d_out_max, d_out_sum);
+    return hipGetLastError() == hipSuccess;
+}
+
+bool launch_exl3_q1s_top_cands(const Exl3Q1sHead& head, hipStream_t stream) {
+    if (!head.ready()) return false;
+    q1s_top_cands_kernel<<<dim3(1), dim3(256), 0, stream>>>(
+        head.d_blk_max, head.d_blk_sum, head.d_top_groups, head.d_grp_logits, head.n_groups,
+        head.d_top_cands);
     return hipGetLastError() == hipSuccess;
 }
 

@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Engine & Kernels (`core/`)
 - **Low-bit routed experts:** The loader, the expert banks and the MoE kernels accept the EXL3 half rates `K=1.5/2.5/3.5` (mul1 codebook), and `K=1` now takes the fast paths. Experts of one bank may differ in rate: mixes up to `K=4` run in one dispatch per step on the decode, grouped and WMMA paths, wider mixes use the generic fallback. Dense layers, the head and embeddings stay at whole rates.
 - **32-head Sparse MQA (`TP=1` on NemoChonk-Flash):** the WMMA prefill and split-KV decode attention kernels (FP16 and FP8 KV) now also serve 32 query heads, as two groups of 16, instead of falling back to the generic kernel. The 8- and 16-head kernels are unchanged.
+- **Coupled sampling:** With `temperature > 0`, a token is drawn with noise that belongs to its position in the sequence, and its MTP draft is drawn from the draft head with the same noise instead of being the draft head's most likely token. A seed now gives the same tokens with and without MTP drafts (unless rounding decides between two tokens, which happens in long texts with two nodes), but other tokens than in earlier versions. More drafts are accepted, but each one costs time: thinking gets about 2 % faster on two nodes, code stays the same. `SPULE_COUPLED_SAMPLING=0` (on both nodes) goes back to the old method.
 
 ### Fixed
 - **Vision:** An image that found no memory no longer makes later GPU work fail with a stale out-of-memory error.

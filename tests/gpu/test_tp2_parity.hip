@@ -529,6 +529,22 @@ bool test_distributed_argmax_and_q1s(strix_context ctx, hipStream_t stream) {
     }
 
     // Q1S sharded merge check (all groups rescored since total_groups <= 112 -> exact!).
+    using Cands = std::vector<spule::kernels::Q1sCand>;
+    auto read_cands = [&](const spule::kernels::Exl3Q1sHead& head, int32_t id_base, Cands& out) {
+        Cands c(spule::kernels::Exl3Q1sHead::kTopCands);
+        if (!spule::kernels::launch_exl3_q1s_top_cands(head, stream) ||
+            hipStreamSynchronize(stream) != hipSuccess ||
+            hipMemcpy(c.data(), head.d_top_cands, c.size() * sizeof(c[0]),
+                      hipMemcpyDeviceToHost) != hipSuccess) {
+            return false;
+        }
+        for (const auto& e : c) {
+            if (e.id < 0) break;
+            out.push_back({id_base + e.id, e.logit});
+        }
+        return true;
+    };
+    Cands cands_full, cands_merged;
     int32_t qid_f = -1, qid_0 = -1, qid_1 = -1;
     float qp_f = 0, qm_f = 0, qs_f = 0;
     float qp_0 = 0, qm_0 = 0, qs_0 = 0;
@@ -538,16 +554,19 @@ bool test_distributed_argmax_and_q1s(strix_context ctx, hipStream_t stream) {
                                                     sc.out_max, sc.out_sum) &&
          hipStreamSynchronize(stream) == hipSuccess;
     read_sc(qid_f, qp_f, qm_f, qs_f);
+    ok = ok && read_cands(q_full, 0, cands_full);
     ok = ok &&
          spule::kernels::launch_exl3_q1s_draft_head(q_r0, d_h, sc.out_id, sc.out_prob, stream,
                                                     sc.out_max, sc.out_sum) &&
          hipStreamSynchronize(stream) == hipSuccess;
     read_sc(qid_0, qp_0, qm_0, qs_0);
+    ok = ok && read_cands(q_r0, 0, cands_merged);
     ok = ok &&
          spule::kernels::launch_exl3_q1s_draft_head(q_r1, d_h, sc.out_id, sc.out_prob, stream,
                                                     sc.out_max, sc.out_sum) &&
          hipStreamSynchronize(stream) == hipSuccess;
     read_sc(qid_1, qp_1, qm_1, qs_1);
+    ok = ok && read_cands(q_r1, static_cast<int32_t>(V / 2), cands_merged);
 
     const bool qr1_wins = (qm_1 > qm_0);
     const int32_t qmerged_id = qr1_wins ? (static_cast<int32_t>(V / 2) + qid_1) : qid_0;
@@ -562,6 +581,20 @@ bool test_distributed_argmax_and_q1s(strix_context ctx, hipStream_t stream) {
         std::printf("PASS distributed Q1S draft-head merge (id=%d prob=%.6f err=%.2e)\n",
                     qmerged_id, qmerged_p, std::fabs(qmerged_p - qp_f));
     }
+
+    // The best candidates of both shards together are the full head's candidates.
+    std::sort(cands_merged.begin(), cands_merged.end(), [](const auto& a, const auto& b) {
+        return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+    });
+    const size_t n_cands = spule::kernels::Exl3Q1sHead::kTopCands;
+    bool cands_ok = ok && cands_full.size() == n_cands && cands_merged.size() == 2u * n_cands &&
+                    cands_full[0].id == id_f;
+    for (size_t i = 0; cands_ok && i < n_cands; ++i) {
+        cands_ok = cands_merged[i].id == cands_full[i].id &&
+                   std::fabs(cands_merged[i].logit - cands_full[i].logit) < 1e-4f;
+    }
+    std::printf("%s distributed Q1S draft candidates\n", cands_ok ? "PASS" : "FAIL");
+    ok = ok && cands_ok;
 
     (void)hipFree(d_h);
     (void)hipFree(d_lf);
@@ -724,16 +757,29 @@ bool run_sampled(spule::models::NemoChonkEngine& eng,
     return true;
 }
 
-// The filter must sample what the full logits sample, and the flat runs must have exercised
-// the overflow fallback.
+// The filter must sample what the full logits sample, the flat runs must have exercised the
+// overflow fallback, and with coupled sampling the drafts must not change what a seed gives.
 bool check_sampled(const char* what,
                    const SampledTokens& toks,
-                   const spule::models::NemoChonkEngine::MinPFilterCounts& counts) {
+                   const spule::models::NemoChonkEngine::MinPFilterCounts& counts,
+                   bool coupled) {
     const auto runs = sampled_runs();
     for (int run = 0; run < kSampledRuns; ++run) {
         if (toks[run][0] != toks[run][1]) {
             std::fprintf(stderr, "FAIL %s sampled %s: min_p device filter vs full logits differ\n",
                          what, runs[run].name);
+            return false;
+        }
+    }
+    for (int run = 0; coupled && run < kSampledRuns; run += 2) {
+        // Logits differ a little with the number of rows, so a late token may flip.
+        const std::vector<uint32_t>&n1 = toks[run][0], &mtp = toks[run + 1][0];
+        const auto diff = std::mismatch(n1.begin(), n1.end(), mtp.begin());
+        const auto same = static_cast<uint32_t>(diff.first - n1.begin());
+        std::printf("%s sampled: %s == %s on the first %u of %u tokens\n", what,
+                    runs[run + 1].name, runs[run].name, same, kSampledTokens);
+        if (same < 8u) {
+            std::fprintf(stderr, "FAIL %s sampled: MTP drafts change the tokens of a seed\n", what);
             return false;
         }
     }
@@ -792,7 +838,8 @@ bool run_real_model_parity(const std::string& model_path, bool wire_bf16, uint32
             std::fprintf(stderr, "FAIL TP=1 sampled decode: %s\n", err.c_str());
             return false;
         }
-        if (!check_sampled("TP=1", tp1_sampled, eng1.min_p_filter_counts())) return false;
+        if (!check_sampled("TP=1", tp1_sampled, eng1.min_p_filter_counts(),
+                           eng1.coupled_sampling())) return false;
         SpuleSamplingParams greedy{};
         greedy.temperature = 0.0f;
         greedy.repeat_penalty = 1.0f;
@@ -823,6 +870,7 @@ bool run_real_model_parity(const std::string& model_path, bool wire_bf16, uint32
     std::vector<uint32_t> tp2_n1[2], tp2_mtp[2], tp2_stoch[2];
     SampledTokens tp2_sampled[2];
     spule::models::NemoChonkEngine::MinPFilterCounts tp2_counts[2];
+    bool coupled[2] = {false, false};
     bool ok[2] = {false, false};
     std::string errs[2];
     uint64_t wb[2] = {0, 0};
@@ -877,6 +925,7 @@ bool run_real_model_parity(const std::string& model_path, bool wire_bf16, uint32
         }
         if (!run_sampled(eng, *sb, tp2_sampled[r], errs[r])) return;
         tp2_counts[r] = eng.min_p_filter_counts();
+        coupled[r] = eng.coupled_sampling();
         ok[r] = true;
     };
 
@@ -906,7 +955,7 @@ bool run_real_model_parity(const std::string& model_path, bool wire_bf16, uint32
         std::fprintf(stderr, "FAIL TP=2 ranks took different min_p filter paths\n");
         return false;
     }
-    if (!check_sampled("TP=2", tp2_sampled[0], tp2_counts[0])) return false;
+    if (!check_sampled("TP=2", tp2_sampled[0], tp2_counts[0], coupled[0])) return false;
     {
         // Informational: TP=1 and TP=2 logits differ in rounding, so a sample may flip.
         size_t same = 0, total = 0;
@@ -1113,11 +1162,13 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::string model_path;
     bool wire_bf16 = false;
-    bool dmb_only = false;
+    bool dmb_only = false, skip_dmb = false;
     uint32_t n_gen = 64;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--dmb-only") == 0) {
             dmb_only = true;
+        } else if (std::strcmp(argv[i], "--skip-dmb") == 0) {
+            skip_dmb = true;  // that check reads the model from disk several times
         } else if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
             model_path = argv[++i];
         } else if (std::strcmp(argv[i], "--bf16") == 0) {
@@ -1164,7 +1215,7 @@ int main(int argc, char** argv) {
     (void)strix_context_destroy(ctx);
     (void)hipStreamDestroy(stream);
 
-    if (ok && !model_path.empty()) {
+    if (ok && !model_path.empty() && !skip_dmb) {
         ok = run_dmb_parity(model_path, 32u);
     }
     if (ok && !model_path.empty()) {

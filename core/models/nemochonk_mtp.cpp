@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace spule::models {
@@ -375,12 +376,14 @@ bool NemoChonkEngine::forward_mtp_cache_only(
     return finish(true);
 }
 
-bool NemoChonkEngine::forward_mtp_greedy(
+bool NemoChonkEngine::forward_mtp_draft(
     NemoChonkSession& session,
     uint32_t token,
     const float* d_h_in,
     float* d_h_out,
     int slot,
+    const SpuleSamplingParams* coupled,
+    uint32_t draft_pos,
     uint32_t* out_token,
     float* out_prob,
     std::string& err) {
@@ -407,13 +410,13 @@ bool NemoChonkEngine::forward_mtp_greedy(
 
     // The previous user of h_pin_ synchronized the stream, so the slot is free.
     if (h_pin_ == nullptr) {
-        err = "MTP greedy: pinned staging not allocated";
+        err = "MTP draft: pinned staging not allocated";
         return finish(false);
     }
     h_pin_->token = token;
     if (hipMemcpyAsync(d_tokens_, &h_pin_->token, sizeof(uint32_t),
                        hipMemcpyHostToDevice, stream_) != hipSuccess) {
-        err = "MTP greedy token H2D failed";
+        err = "MTP draft token H2D failed";
         return finish(false);
     }
 
@@ -527,7 +530,11 @@ bool NemoChonkEngine::forward_mtp_greedy(
     } else {
         if (!run_mtp_tail(slot, err)) return finish(false);
     }
-    if (!read_argmax_conf(out_token, out_prob, err)) return finish(false);
+    const bool read_ok =
+        coupled != nullptr
+            ? read_coupled_draft(session, token, *coupled, draft_pos, out_token, out_prob, err)
+            : read_argmax_conf(out_token, out_prob, err);
+    if (!read_ok) return finish(false);
     session.mtp_pos += 1u;
     return finish(true);
 }
@@ -633,6 +640,85 @@ bool NemoChonkEngine::read_argmax_conf_batch(
 
 bool NemoChonkEngine::read_argmax_conf(uint32_t* out_token, float* out_prob, std::string& err) {
     return read_argmax_conf_batch(1, out_token, out_prob, err);
+}
+
+bool NemoChonkEngine::read_coupled_draft(const NemoChonkSession& session,
+                                         uint32_t token,
+                                         const SpuleSamplingParams& params,
+                                         uint32_t draft_pos,
+                                         uint32_t* out_token,
+                                         float* out_prob,
+                                         std::string& err) {
+    constexpr uint32_t kCands = kernels::Exl3Q1sHead::kTopCands;
+    if (!q1s_head_.ready() || h_pin_ == nullptr) {
+        err = "coupled draft without a draft head";
+        return false;
+    }
+    const bool queued =
+        kernels::launch_exl3_q1s_top_cands(q1s_head_, stream_) &&
+        hipMemcpyAsync(h_pin_->cands, q1s_head_.d_top_cands, sizeof(h_pin_->cands),
+                       hipMemcpyDeviceToHost, stream_) == hipSuccess;
+    // Synchronize even after a failed enqueue: a copy into the pinned array may be in flight.
+    if (hipStreamSynchronize(stream_) != hipSuccess || !queued) {
+        err = "reading the draft candidates failed";
+        return false;
+    }
+    if (tp_size_ > 1u && comm_->check_device_error() != SPULE_OK) {
+        err = "RDMA doorbell device error detected during the draft sync";
+        return false;
+    }
+
+    // What both ranks must agree on: another step here means that they are out of step.
+    struct Step {
+        uint32_t tag;  // gather count, as in read_argmax_conf_batch
+        uint32_t draft_pos;
+        uint32_t token;
+        uint32_t last_draft;  // the draft before this one, also of an earlier step
+    };
+    struct ShardCands {
+        Step step;
+        uint64_t key;      // rank 0's draws the draft, as it draws the target's tokens
+        uint32_t id_base;  // first token ID of the shard
+        uint32_t pad;
+        kernels::Q1sCand cands[kCands];
+    };
+    ShardCands shards[2] = {};
+    ShardCands mine{};
+    mine.step = Step{0xC5000000u | (argmax_gather_seq_++ & 0xFFFFu), draft_pos, token, last_draft_};
+    mine.key = session.rng_state;
+    mine.id_base = vocab_offset_;
+    std::copy(h_pin_->cands, h_pin_->cands + kCands, mine.cands);
+    if (tp_size_ > 1u) {
+        if (comm_->all_gather_host(&mine, shards, sizeof(ShardCands)) != SPULE_OK) {
+            err = "draft candidate all_gather_host failed";
+            return false;
+        }
+        if (std::memcmp(&shards[0].step, &shards[1].step, sizeof(Step)) != 0) {
+            auto show = [](const Step& s) {
+                return "tag=" + std::to_string(s.tag) + " pos=" + std::to_string(s.draft_pos) +
+                       " token=" + std::to_string(s.token) +
+                       " last_draft=" + std::to_string(s.last_draft);
+            };
+            err = "TP rank desync at a coupled draft (rank0 " + show(shards[0].step) + ", rank1 " +
+                  show(shards[1].step) + ")";
+            return false;
+        }
+    } else {
+        shards[0] = mine;
+    }
+    draft_cands_.clear();
+    for (uint32_t sh = 0; sh < tp_size_; ++sh) {
+        for (const kernels::Q1sCand& c : shards[sh].cands) {
+            if (c.id < 0) break;
+            draft_cands_.push_back(
+                sampling::LogitCand{shards[sh].id_base + static_cast<uint32_t>(c.id), c.logit});
+        }
+    }
+    const sampling::DraftPick pick = sampling::pick_draft(
+        draft_cands_, params, sampling::PositionNoise(shards[0].key, draft_pos), draft_dist_);
+    *out_token = pick.id;
+    *out_prob = pick.conf;
+    return true;
 }
 
 bool NemoChonkEngine::argmax_gpu(const float* d_logits, uint32_t* out_token, std::string& err) {
@@ -796,6 +882,7 @@ bool NemoChonkEngine::sample_logits(
     NemoChonkSession& session,
     const float* d_logits,
     const SpuleSamplingParams& params,
+    uint32_t pos,
     uint32_t* out_token,
     std::string& err) {
     if (params.temperature <= 0.0f && params.repeat_penalty == 1.0f) {
@@ -901,10 +988,6 @@ bool NemoChonkEngine::sample_logits(
     } bcast{};
 
     if (tp_size_ == 1u || tp_rank_ == 0u) {
-        if (!session.rng_seeded && params.seed != 0) {
-            session.rng_state = params.seed;
-            session.rng_seeded = true;
-        }
         if (fast) {
             MinPRow& mr = min_p_rows_[0];
             sampling::build_min_p_dist_from_cands(mr.cands, mr.best_id, mr.max_raw, params,
@@ -917,7 +1000,9 @@ bool NemoChonkEngine::sample_logits(
             sampling::build_filtered_dist(
                 shard0, n0, shard1, n1, params, sampling_scratch_, sampling_dist_);
         }
-        bcast.tok = sampling_dist_.sample(session.rng_state);
+        bcast.tok = coupled_sampling_
+            ? sampling_dist_.draw_token(sampling::PositionNoise(session.rng_state, pos))
+            : sampling_dist_.sample(session.rng_state);
         bcast.rng_seeded = session.rng_seeded ? 1u : 0u;
         bcast.rng_state = session.rng_state;
     }
@@ -939,6 +1024,7 @@ bool NemoChonkEngine::verify_mtp_sampled(
     const uint32_t* verify_tokens,
     uint32_t k_drafted,
     const SpuleSamplingParams& params,
+    uint32_t first_pos,
     uint32_t* out_tokens,
     uint32_t* out_accepted,
     std::string& err) {
@@ -986,10 +1072,6 @@ bool NemoChonkEngine::verify_mtp_sampled(
     } bcast{};
 
     if (tp_size_ == 1u || tp_rank_ == 0u) {
-        if (!session.rng_seeded && params.seed != 0) {
-            session.rng_state = params.seed;
-            session.rng_seeded = true;
-        }
         const bool use_rp = (params.repeat_penalty != 1.0f);
         std::vector<uint32_t> local_recent;
         if (use_rp) {
@@ -1033,39 +1115,23 @@ bool NemoChonkEngine::verify_mtp_sampled(
                 s0, n0, s1, n1, params, sampling_scratch_, sampling_dist_);
         };
 
-        uint32_t accepted = 0u;
-        bool rejected = false;
-        for (uint32_t i = 0u; i < k_drafted; ++i) {
-            build_row(i);
-            uint32_t tok = 0u;
-            if (sampling_dist_.accept_or_resample_draft(
-                    verify_tokens[i + 1u], session.rng_state, tok)) {
-                if (is_stop_token(params, tok)) {
-                    // An accepted stop token ends the step unconsumed, in the place of the
-                    // bonus token: it was drawn from the same (target) distribution.
-                    bcast.tokens[accepted] = tok;
-                    rejected = true;
-                    break;
+        auto row = [&](uint32_t i) -> const sampling::FilteredDist& {
+            if (use_rp && i > 0u) {
+                local_recent.push_back(bcast.tokens[i - 1u]);
+                if (local_recent.size() > kMaxRecentTokens) {
+                    local_recent.erase(local_recent.begin());
                 }
-                bcast.tokens[accepted] = tok;
-                ++accepted;
-                if (use_rp) {
-                    local_recent.push_back(tok);
-                    if (local_recent.size() > kMaxRecentTokens) {
-                        local_recent.erase(local_recent.begin());
-                    }
-                }
-            } else {
-                bcast.tokens[accepted] = tok;
-                rejected = true;
-                break;
             }
-        }
-        if (!rejected) {
-            build_row(k_drafted);
-            bcast.tokens[accepted] = sampling_dist_.sample(session.rng_state);
-        }
-        bcast.accepted = accepted;
+            build_row(i);
+            return sampling_dist_;
+        };
+        auto is_stop = [&](uint32_t tok) { return is_stop_token(params, tok); };
+        bcast.accepted =
+            coupled_sampling_
+                ? sampling::verify_coupled(verify_tokens + 1, k_drafted, session.rng_state,
+                                           first_pos, row, is_stop, bcast.tokens)
+                : sampling::verify_rejection(verify_tokens + 1, k_drafted, session.rng_state, row,
+                                             is_stop, bcast.tokens);
         bcast.rng_seeded = session.rng_seeded ? 1u : 0u;
         bcast.rng_state = session.rng_state;
     }

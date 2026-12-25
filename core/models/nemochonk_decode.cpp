@@ -1762,6 +1762,9 @@ SpuleStatus NemoChonkEngine::decode_step(
     if ((params.flags & SPULE_SAMPLING_FLAG_RESEED) != 0u && params.seed != 0u) {
         session.rng_state = params.seed;
         session.rng_seeded = true;
+    } else if (!session.rng_seeded && params.temperature > 0.0f && params.seed != 0u) {
+        session.rng_state = params.seed;
+        session.rng_seeded = true;
     }
 
     auto fail_hip = [&]() -> SpuleStatus {
@@ -1782,7 +1785,7 @@ SpuleStatus NemoChonkEngine::decode_step(
     // Case A: First token right after prefill (logits already computed).
     if (session.has_pending_logits) {
         uint32_t tok = 0;
-        if (!sample_logits(session, session.d_last_logits, params, &tok, err)) {
+        if (!sample_logits(session, session.d_last_logits, params, session.pos, &tok, err)) {
             return fail_hip();
         }
         out_tokens[0] = tok;
@@ -1799,6 +1802,8 @@ SpuleStatus NemoChonkEngine::decode_step(
     }
 
     // Case B: Advance trunk with pending_token (with optional MTP speculative draft+verify).
+    // The pending token goes to position pos0, so the first new one is at pos0 + 1.
+    const uint32_t pos0 = session.pos;
     const bool mtp_sampled = (params.temperature > 0.0f);
     const bool use_mtp =
         mtp_.present && mtp_drafts_ > 0 && max_out >= 2 &&
@@ -1817,7 +1822,7 @@ SpuleStatus NemoChonkEngine::decode_step(
             return fail_hip();
         }
         uint32_t next_tok = 0;
-        if (!sample_logits(session, d_logits_, params, &next_tok, err)) {
+        if (!sample_logits(session, d_logits_, params, pos0 + 1u, &next_tok, err)) {
             return fail_hip();
         }
         const double step_ms = ms_between(t0, std::chrono::steady_clock::now());
@@ -1859,22 +1864,26 @@ SpuleStatus NemoChonkEngine::decode_step(
         return (st.e + p_next) * st.c > st.e * (st.c + cfg.row_cost[j + 2u] + cfg.step_cost);
     };
 
-    // TP: every rank gets the same merged arg-max and confidence, so with equal cost parameters
-    // each rank reaches the same keep/more decision without a per-draft broadcast. Checked once.
+    // TP: every rank gets the same draft and confidence out of the gathered shard results, so with
+    // equal cost parameters each rank reaches the same keep/more decision without a per-draft
+    // broadcast. Checked once.
     // The decision must only read rank-identical host data such as the gathered shard stats:
     // "replicated" device tensors differ in the last bits (bf16 wire AllReduce adds own fp32 to
     // the peer's bf16), so a local decision on them could split the ranks.
-    if (mtp_adaptive_ && tp_size_ > 1u && mtp_local_decision_ < 0) {
+    if (tp_size_ > 1u && mtp_local_decision_ < 0) {
         struct CostSig {
             float row_cost[kMaxVerifyTokens];
             float step_cost;
             float gamma;
             uint32_t flags;
             // Results of the math the decision runs on (exp in the arg-max merge, pow in the cost
-            // model), from runtime inputs: different builds or libm on the two nodes show up here.
+            // model, exp and log in a coupled draft), from runtime inputs: different builds or libm
+            // on the two nodes show up here.
             float canary_exp;
             float canary_pow;
             uint32_t pad;
+            double canary_dexp;
+            double canary_dlog;
         };
         CostSig mine{};
         std::memcpy(mine.row_cost, mtp_cost_.row_cost, sizeof(mine.row_cost));
@@ -1888,6 +1897,8 @@ SpuleStatus NemoChonkEngine::decode_step(
         const float cin = canary_in;
         mine.canary_exp = std::exp(-cin * 7.3f);
         mine.canary_pow = std::pow(cin, mtp_cost_.gamma);
+        mine.canary_dexp = std::exp(-static_cast<double>(cin) * 7.3);
+        mine.canary_dlog = std::log(static_cast<double>(cin) * 0.37);
         CostSig all[2] = {};
         if (tp_size_ != 2u) {
             mtp_local_decision_ = 0;
@@ -1897,15 +1908,18 @@ SpuleStatus NemoChonkEngine::decode_step(
         } else {
             const bool same = std::memcmp(&all[0], &all[1], sizeof(CostSig)) == 0;
             mtp_local_decision_ = (same && !force_bcast) ? 1 : 0;
+            coupled_drafts_ready_ =
+                coupled_drafts_ready_ && (all[0].flags & all[1].flags & 1u) != 0u;
         }
     }
     const bool decide_local = tp_size_ <= 1u || mtp_local_decision_ == 1;
+    const SpuleSamplingParams* coupled =
+        (mtp_sampled && coupled_drafts_ready_) ? &params : nullptr;
 
-    // Speculative greedy MTP path (with optional confidence-gated adaptive depth).
+    // Speculative MTP path (with optional confidence-gated adaptive depth).
     const uint32_t max_k = std::min<uint32_t>(
         {mtp_drafts_, max_out - 1u, static_cast<uint32_t>(kMaxVerifyTokens - 1),
          max_context_ - session.pos - 1u});
-    const uint32_t pos0 = session.pos;
     uint32_t verify_tokens[kMaxVerifyTokens];
     verify_tokens[0] = session.pending_token;
     const bool foreign = foreign_rows_ > 1u && !mtp_sampled && foreign_rows_ <= max_out &&
@@ -1923,34 +1937,36 @@ SpuleStatus NemoChonkEngine::decode_step(
         uint32_t draft_tok = 0;
         float draft_prob = 0.0f;
         ++draft_calls;
-        if (!forward_mtp_greedy(session, verify_tokens[j], cur_h, next_h, slot,
-                                &draft_tok, &draft_prob, err)) {
+        if (!forward_mtp_draft(session, verify_tokens[j], cur_h, next_h, slot, coupled,
+                               pos0 + 1u + j, &draft_tok, &draft_prob, err)) {
             return fail_hip();
         }
         cur_h = next_h;
-        if (mtp_adaptive_) {
-            uint8_t decision = 0u;
-            if (decide_local || tp_rank_ == 0u) {
-                const bool keep = mtp_cost_keep(mtp_cost_, draft_prob, j, &cost_st);
-                const bool more = keep && (j + 1u < max_k) &&
-                                  mtp_cost_more(mtp_cost_, draft_prob, j, cost_st);
-                decision = static_cast<uint8_t>((keep ? 1u : 0u) | (more ? 2u : 0u));
-            }
-            if (!decide_local && comm_->broadcast_host(&decision, 1u, 0u) != SPULE_OK) {
-                err = "TP adaptive MTP decision broadcast failed";
+        uint32_t decision = 3u;  // bit 0: keep the draft, bit 1: draft another one
+        if (mtp_adaptive_ && (decide_local || tp_rank_ == 0u)) {
+            const bool keep = mtp_cost_keep(mtp_cost_, draft_prob, j, &cost_st);
+            const bool more = keep && (j + 1u < max_k) &&
+                              mtp_cost_more(mtp_cost_, draft_prob, j, cost_st);
+            decision = (keep ? 1u : 0u) | (more ? 2u : 0u);
+        }
+        if (!decide_local) {
+            // With the draft: a coupled one comes out of the math the check above compared.
+            uint32_t msg[2] = {draft_tok, decision};
+            if (comm_->broadcast_host(msg, sizeof(msg), 0u) != SPULE_OK) {
+                err = "TP MTP draft broadcast failed";
                 return fail_hip();
             }
-            if ((decision & 1u) == 0u) {
-                break;
-            }
-            verify_tokens[j + 1u] = draft_tok;
-            ++k_drafted;
-            if (j + 1u < max_k && (decision & 2u) == 0u) {
-                break;
-            }
-        } else {
-            verify_tokens[j + 1u] = draft_tok;
-            ++k_drafted;
+            draft_tok = msg[0];
+            decision = msg[1];
+        }
+        last_draft_ = draft_tok;
+        if ((decision & 1u) == 0u) {
+            break;
+        }
+        verify_tokens[j + 1u] = draft_tok;
+        ++k_drafted;
+        if ((decision & 2u) == 0u) {
+            break;
         }
         // Nothing after a stop token counts, so drafting past one is wasted work.
         if (is_stop_token(params, draft_tok)) {
@@ -1978,7 +1994,7 @@ SpuleStatus NemoChonkEngine::decode_step(
         }
         uint32_t next_tok = 0;
         const bool tok_ok = mtp_sampled
-            ? sample_logits(session, d_logits_, params, &next_tok, err)
+            ? sample_logits(session, d_logits_, params, pos0 + 1u, &next_tok, err)
             : argmax_gpu(d_logits_, &next_tok, err);
         if (!tok_ok) {
             return fail_hip();
@@ -2016,7 +2032,7 @@ SpuleStatus NemoChonkEngine::decode_step(
     uint32_t accepted = 0u;
     uint32_t bonus = 0u;
     if (mtp_sampled) {
-        if (!verify_mtp_sampled(session, d_logits_, verify_tokens, k_drafted, params,
+        if (!verify_mtp_sampled(session, d_logits_, verify_tokens, k_drafted, params, pos0 + 1u,
                                 out_tokens, &accepted, err)) {
             return fail_hip();
         }

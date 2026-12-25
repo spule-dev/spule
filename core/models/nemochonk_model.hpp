@@ -165,6 +165,8 @@ struct NemoChonkSession {
     bool rng_seeded = false;
     bool poisoned = false;
     uint32_t pending_token = 0;
+    // Key of the sampling noise (sampling::PositionNoise); with SPULE_COUPLED_SAMPLING=0 the state
+    // of the session's random stream.
     uint64_t rng_state = 0x9E3779B97F4A7C15ull;
     std::vector<uint32_t> recent_tokens;
 
@@ -342,6 +344,7 @@ public:
     // As SPULE_SAMPLE_HOST=1 (true): sample every step from the full logits. For tests; every
     // rank of a TP group must switch at the same point of its call sequence.
     void set_sample_host(bool on) noexcept { sample_host_ = on; }
+    bool coupled_sampling() const noexcept { return coupled_sampling_; }
 
 private:
     bool alloc_scratch(std::string& err);
@@ -703,26 +706,34 @@ private:
                              SpuleDecodeStats* stats,
                              std::string& err);
 
-    bool forward_mtp_greedy(NemoChonkSession& session,
-                            uint32_t token,
-                            const float* d_h_in,
-                            float* d_h_out,
-                            int slot,
-                            uint32_t* out_token,
-                            float* out_prob,
-                            std::string& err);
+    // One draft pass over token: the draft is the head's arg-max, or with `coupled` params a draw
+    // with the noise of draft_pos, the draft's position in the sequence (coupled_drafts_ready_).
+    bool forward_mtp_draft(NemoChonkSession& session,
+                           uint32_t token,
+                           const float* d_h_in,
+                           float* d_h_out,
+                           int slot,
+                           const SpuleSamplingParams* coupled,
+                           uint32_t draft_pos,
+                           uint32_t* out_token,
+                           float* out_prob,
+                           std::string& err);
 
+    // Samples the token at position pos of the sequence.
     bool sample_logits(NemoChonkSession& session,
                        const float* d_logits,
                        const SpuleSamplingParams& params,
+                       uint32_t pos,
                        uint32_t* out_token,
                        std::string& err);
 
+    // first_pos: position of the token that row 0 predicts.
     bool verify_mtp_sampled(NemoChonkSession& session,
                             const float* d_logits,
                             const uint32_t* verify_tokens,
                             uint32_t k_drafted,
                             const SpuleSamplingParams& params,
+                            uint32_t first_pos,
                             uint32_t* out_tokens,
                             uint32_t* out_accepted,
                             std::string& err);
@@ -747,6 +758,15 @@ private:
                                 uint32_t* out_tokens,
                                 float* out_probs,
                                 std::string& err);
+    // Draws the draft for draft_pos from the draft head's candidates of all ranks, after a draft pass
+    // over `token`.
+    bool read_coupled_draft(const NemoChonkSession& session,
+                            uint32_t token,
+                            const SpuleSamplingParams& params,
+                            uint32_t draft_pos,
+                            uint32_t* out_token,
+                            float* out_prob,
+                            std::string& err);
 
     template <typename T>
     bool alloc_dev(T*& ptr, size_t count, bool track_weight, std::string& err);
@@ -881,9 +901,14 @@ private:
     bool use_graphs_ = true;
     bool use_aux_stream_ = true;
     bool use_q1s_draft_ = true;
-    // TP adaptive MTP: -1 not checked yet, 0 rank 0 decides and broadcasts, 1 every rank decides
-    // the same from the gathered arg-max (checked once: equal cost parameters on all ranks).
+    // TP drafts: -1 not checked yet, 0 rank 0 decides and broadcasts, 1 every rank decides the same
+    // from the gathered shard results (checked once: equal cost parameters and math on all ranks).
     int mtp_local_decision_ = -1;
+    // Sampled tokens are drawn with noise that belongs to their position (sampling::PositionNoise),
+    // and so are their drafts if every rank has a draft head that returns candidates.
+    bool coupled_sampling_ = true;
+    bool coupled_drafts_ready_ = false;
+    uint32_t last_draft_ = 0;  // the last draft of any session, for the check in read_coupled_draft
     // Counts distributed arg-max gathers; both ranks tag their shard stats with it.
     uint32_t argmax_gather_seq_ = 0;
     bool use_gdp_group_ = true;
@@ -1005,6 +1030,7 @@ private:
         float probs[kMaxVerifyTokens];
         float max[kMaxVerifyTokens];
         float sum[kMaxVerifyTokens];
+        kernels::Q1sCand cands[kernels::Exl3Q1sHead::kTopCands];
     };
     PinnedArgmax* h_pin_ = nullptr;
     kernels::Exl3Q1sHead q1s_head_;
@@ -1012,6 +1038,8 @@ private:
     std::vector<float> host_gathered_logits_;
     sampling::SamplingScratch sampling_scratch_;
     sampling::FilteredDist sampling_dist_;
+    std::vector<sampling::LogitCand> draft_cands_;
+    sampling::FilteredDist draft_dist_;
 
     // min_p device filter (gather_min_p_candidates). A row block holds the count, then up to
     // kMinPCandCap candidates; 1024 covers min_p = 0.005 unless the distribution is very flat.

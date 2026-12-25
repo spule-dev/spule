@@ -13,6 +13,12 @@
 
 namespace spule::kernels {
 
+// One draft candidate: a row of the lm_head and its exact logit. id is -1 in unused entries.
+struct Q1sCand {
+    int32_t id;
+    float logit;
+};
+
 // Lossless MTP draft lm_head accelerator:
 // Builds a 128-byte-aligned 1-bit sign-sketch (Q1S bits + separate F32 mean-abs
 // row scales) once at load from an existing EXL3 mul1 lm_head (zero duplication
@@ -28,6 +34,7 @@ struct Exl3Q1sHead {
     static constexpr int kTopGroups = 112;
     static constexpr int kBgGroups = 8;
     static constexpr int kRescoreGroups = kTopGroups + kBgGroups;  // 120 (3 x 40 CUs)
+    static constexpr int kTopCands = 32;
 
     // Non-owning view into lm_head's device buffers.
     const uint32_t* trellis = nullptr;
@@ -51,6 +58,8 @@ struct Exl3Q1sHead {
     float* d_blk_max = nullptr;
     int32_t* d_blk_idx = nullptr;
     float* d_blk_sum = nullptr;
+    float* d_grp_logits = nullptr;   // [kRescoreGroups * 128] exact logits of the rescored rows
+    Q1sCand* d_top_cands = nullptr;  // [kTopCands], see launch_exl3_q1s_top_cands
 
     uint64_t q1s_bytes = 0;
     uint64_t rescore_bytes = 0;
@@ -90,6 +99,10 @@ bool launch_exl3_q1s_draft_head(const Exl3Q1sHead& head,
                                 hipStream_t stream,
                                 float* d_out_max = nullptr,
                                 float* d_out_sum = nullptr);
+
+// After launch_exl3_q1s_draft_head on the same stream: writes the kTopCands best rows of the groups
+// it rescored to head.d_top_cands, by descending logit (equal logits: smaller row first).
+bool launch_exl3_q1s_top_cands(const Exl3Q1sHead& head, hipStream_t stream);
 
 }  // namespace spule::kernels
 

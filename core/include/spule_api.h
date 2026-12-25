@@ -106,6 +106,12 @@ typedef struct SpuleEngineInfo {
  * start of this decode step, even if the session sampled before (also in a fork). Without it,
  * only the first non-zero seed a session sees counts. A caller that reuses session states
  * across requests sets it on the first decode step of each request.
+ *
+ * A sampled token depends on the random state, its position in the sequence and the model's
+ * output there. The same seed gives the same tokens with and without MTP drafts, unless rounding
+ * (which differs a little with the number of verified drafts) decides between two tokens. With two
+ * nodes that happens in long texts, because they exchange 16-bit values (SPULE_RDMA_FP32=1 on both
+ * nodes: 32-bit). None of this holds with the environment variable SPULE_COUPLED_SAMPLING=0.
  */
 #define SPULE_SAMPLING_FLAG_RESEED 0x1u
 #define SPULE_SAMPLING_FLAGS_ALL (SPULE_SAMPLING_FLAG_RESEED)

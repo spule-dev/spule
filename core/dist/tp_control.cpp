@@ -259,6 +259,7 @@ uint64_t compute_tp_model_fingerprint(
     mix_env_flag(h, "SPULE_PROFILE", false);
     mix_env_flag(h, "SPULE_NO_Q1S_DRAFT", false);
     mix_env_flag(h, "SPULE_MTP_ADAPTIVE", true);
+    mix_env_flag(h, "SPULE_COUPLED_SAMPLING", true);
     mix_env_flag(h, "SPULE_RDMA_FP32", false);
     mix_env_flag(h, "SPULE_RDMA_STREAM", true);
     mix_env_flag(h, "SPULE_RDMA_HOST_SYNC", false);

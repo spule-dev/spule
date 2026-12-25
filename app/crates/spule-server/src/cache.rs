@@ -15,7 +15,7 @@
 //!
 //! States that sampled are saved like any other: the engine reseeds a session
 //! with the request's seed at the first decode step of every request, so a saved
-//! state never replays the random stream of the request that left it.
+//! state never reuses the random numbers of the request that left it.
 //!
 //! States that leave the cache can go on to the disk tier ([`crate::disk_cache`]):
 //! evictions come back as [`Evicted`] with their history.
