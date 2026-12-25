@@ -2696,6 +2696,18 @@ hipError_t launch_exl3_moe(
         const uint32_t avg_rows = num_routes / l1.num_experts;
         const bool use_b1 = (params.num_tokens <= 8u) ||
                             (params.num_tokens <= 64u && avg_rows <= 2u);
+        // w2 as partial sums over 4 or 2 ranges of its rows, if ws.raw_w1 holds them. One rule for
+        // one to four tokens: other ranges round differently, and the output of a token would
+        // depend on how many MTP drafts are verified with it.
+        uint32_t w2_splits = 1u;
+        if (params.num_tokens <= 4u) {
+            const size_t partial_floats = static_cast<size_t>(num_routes) * I;
+            if ((H / 16u) >= 4u && 4u * partial_floats <= raw_w1_cap_floats) {
+                w2_splits = 4u;
+            } else if ((H / 16u) >= 2u && 2u * partial_floats <= raw_w1_cap_floats) {
+                w2_splits = 2u;
+            }
+        }
         hipError_t rc = hipSuccess;
 
         if (params.num_tokens == 1u) {
@@ -2715,11 +2727,6 @@ hipError_t launch_exl3_moe(
             DISPATCH_RATE(rate1, launch_w1_t1, params, ws, I, H, shared_suh, stream);
             if (rc != hipSuccess) return rc;
 
-            const uint32_t w2_splits =
-                (static_cast<size_t>(I / 128u) * params.top_k <= 128u && (H / 16u) >= 4u &&
-                 4u * static_cast<size_t>(num_routes) * I <= raw_w1_cap_floats)
-                    ? 4u
-                    : 1u;
             if (w2_splits > 1u) {
                 DISPATCH_RATE(rate2, launch_w2_t1_split, params, ws, I, H, w2_splits, stream);
                 if (rc != hipSuccess) return rc;
@@ -2758,16 +2765,6 @@ hipError_t launch_exl3_moe(
             const uint32_t max_tasks = std::min<uint32_t>(num_routes, l1.num_experts + (num_routes / task_bm));
             if (max_tasks > 65535u) return hipErrorInvalidValue;
             const uint32_t grid_tasks = use_r4 ? std::min<uint32_t>(max_tasks, 24u) : max_tasks;
-            uint32_t w2_splits = 1u;
-            if (params.num_tokens <= 4u) {
-                if ((H / 16u) >= 4u &&
-                    4u * static_cast<size_t>(num_routes) * I <= raw_w1_cap_floats) {
-                    w2_splits = 4u;
-                } else if ((H / 16u) >= 2u &&
-                           2u * static_cast<size_t>(num_routes) * I <= raw_w1_cap_floats) {
-                    w2_splits = 2u;
-                }
-            }
 
             if (use_r4) {
                 DISPATCH_RATE_ROWS(rate1, launch_w1_grouped_dec, 4, params, ws, grid_tasks, I, H, shared_suh, stream);

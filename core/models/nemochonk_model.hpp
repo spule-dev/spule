@@ -178,7 +178,7 @@ public:
     // Default prefill chunk; SPULE_PREFILL_CHUNK may raise it up to kMaxPrefillChunk.
     static constexpr int kDefaultPrefillChunk = 8192;
     static constexpr int kMaxPrefillChunk = 16384;
-    static constexpr int kMaxRadixRows = 128;
+    static constexpr int kMaxIndexRows = 128;  // rows scored and selected per step (d_idx_scores_)
     static constexpr int kMaxVerifyTokens = 8;
     static_assert(sizeof(MtpCostParams::row_cost) / sizeof(float) == kMaxVerifyTokens,
                   "MtpCostParams::row_cost needs one entry per verify size");
@@ -369,9 +369,11 @@ private:
                             int in_dim, int out_dim, const DensePrologue& pro, bool on_aux,
                             bool& launched, std::string& err);
     bool ensure_prologue_counters(strix_weights w, int rows, std::string& err);
-    // One fused_both launch for GDP q/k/v/o_gate (shared input d_cur_); launched=false falls back.
-    bool launch_gdp_group(const TrunkLayer& L, int n_tokens, int d_model, int q_dim, int k_dim,
-                          int v_dim, int g_dim, bool& launched, std::string& err);
+    // One fused_both launch for up to 4 projections of the same input on stream_ (GDP q/k/v/o_gate,
+    // attention q/k/v). launched=false: the weights do not fit together, run them one by one.
+    bool launch_dense_group(const strix_weights* ws, float* const* outs, const int* out_dims, int count,
+                            const float* d_in, int in_dim, int n_tokens, bool& launched,
+                            std::string& err);
 
     struct LinearPlanKey {
         strix_weights w = nullptr;
@@ -412,7 +414,8 @@ private:
                         bool on_aux = false);
 
     // Indexer query projection [rows, D] (d_tmp_d_) -> [rows, heads * head_dim] (d_idx_q_), F16 or EXL3.
-    bool run_idx_q_proj(const MqaLayerWeights& w, int rows, std::string& err);
+    // The EXL3 variant always runs on stream_.
+    bool run_idx_q_proj(const MqaLayerWeights& w, int rows, hipStream_t s, std::string& err);
 
     bool all_reduce_pair_checked(float* a,
                                  size_t na,
@@ -422,12 +425,33 @@ private:
                                  std::string& err,
                                  bool on_aux = false);
 
+    // Decode with the aux stream: the routed experts of a layer read the input of the layer, not the
+    // output of its mixer, so they run on aux_stream_ next to the mixer and the shared expert.
+    bool routed_moe_on_aux(const TrunkLayer& L, int n_tokens) const noexcept;
+
+    // The part of a layer behind its mixer. With routed_on_aux the routed branch is already on its
+    // way on aux_stream_; its last steps go there too, and the layer can be cut at the join with that
+    // stream: kUntilJoin ends with the wait for ev_join_, kAfterJoin starts behind it. routed_ready:
+    // d_latent_out_ is complete (TP>1 without the aux stream reduces it with the mixer output).
+    enum class PostMixerPart { kAll, kUntilJoin, kAfterJoin };
     bool run_trunk_layer_post_mixer(size_t il,
                                     int n_tokens,
                                     std::string& err,
                                     bool routed_on_aux = false,
                                     bool* aux_joined = nullptr,
-                                    bool routed_ready = false);
+                                    bool routed_ready = false,
+                                    PostMixerPart part = PostMixerPart::kAll);
+    // Reduced latent sum -> norm (TP>1; TP=1 has done it with the experts) -> routed_up into d_out.
+    bool launch_routed_up(const MoeLayerWeights& w, int n_tokens, float* d_out, float beta, bool on_aux,
+                          std::string& err);
+    // Last steps of the routed branch on aux_stream_: latent AllReduce behind the mixer's one
+    // (ev_mixer_sent_), then launch_routed_up into d_routed_up_. Records ev_join_.
+    bool launch_routed_tail(const MoeLayerWeights& w, int n_tokens, std::string& err);
+
+    // Attention layer with its routed experts on aux_stream_, up to the join. The graph of the next
+    // segment starts behind the join.
+    bool launch_mqa_moe_layer(NemoChonkSession& session, size_t il, int pos0, int n_tokens,
+                              std::string& err);
 
     bool run_trunk_segment(NemoChonkSession* session,
                            size_t seg_idx,
@@ -484,8 +508,14 @@ private:
                        int top_k,
                        bool cache_only,
                        std::string& err,
-                       bool allow_aux = true,
-                       bool skip_all_reduce = false);
+                       bool skip_all_reduce = false,
+                       bool index_launched = false);
+    // Indexer half of an attention layer: the keys of the new rows go into the index cache, and rows
+    // with more than top_k positions behind them get their scores and top_k positions. With an F16
+    // query projection it shares no buffer with q/k/v, so decode can run it on index_stream_.
+    bool launch_mqa_index(const MqaLayerWeights& w, const float* d_x, const MqaCacheBuf& cache,
+                          int pos0, int n_tokens, int top_k, bool cache_only, hipStream_t s,
+                          std::string& err);
 
     bool run_fused_ffn_pair(strix_weights w1,
                             strix_weights w2,
@@ -516,7 +546,8 @@ private:
                                   int moe_slot,
                                   bool on_aux,
                                   std::string& err,
-                                  bool apply_routed_norm = true);
+                                  bool apply_routed_norm = true,
+                                  hipEvent_t experts_after = nullptr);  // on_aux: hold the experts
 
     bool run_moe_block(const MoeLayerWeights& w,
                        const float* d_shared_in,
@@ -631,7 +662,6 @@ private:
         float* d_idx_scores = nullptr;
         size_t idx_scores_cap_floats = 0;
         kernels::MqaSplitScratch mqa_split_scratch{};
-        kernels::RadixScratch* d_radix_scratch = nullptr;
         float* d_ffn_mid = nullptr;
         float* d_router_logits = nullptr;
         int32_t* d_moe_ids = nullptr;
@@ -911,7 +941,7 @@ private:
     uint32_t last_draft_ = 0;  // the last draft of any session, for the check in read_coupled_draft
     // Counts distributed arg-max gathers; both ranks tag their shard stats with it.
     uint32_t argmax_gather_seq_ = 0;
-    bool use_gdp_group_ = true;
+    bool use_dense_group_ = true;
     bool use_prologue_fusion_ = true;
     // Completion counters for prologue launches, per weights, indexed by rows (1..4).
     std::unordered_map<strix_weights, std::array<uint32_t*, 5>> prologue_counters_;
@@ -928,9 +958,13 @@ private:
 
     hipStream_t stream_ = nullptr;
     hipStream_t aux_stream_ = nullptr;
+    // Decode: the indexer of an attention layer next to q/k/v (launch_mqa_moe_layer); null if unused.
+    hipStream_t index_stream_ = nullptr;
     hipEvent_t ev_fork_ = nullptr;
     hipEvent_t ev_q_ready_ = nullptr;
     hipEvent_t ev_join_ = nullptr;
+    hipEvent_t ev_index_join_ = nullptr;
+    hipEvent_t ev_mixer_sent_ = nullptr;  // the AllReduce behind the mixer is through
     // Dual micro-batch TP prefill (see forward_trunk_dmb); dmb_b_.stream is the second stream.
     ChunkBufs dmb_b_{};
     bool dmb_b_bound_ = false;
@@ -999,7 +1033,6 @@ private:
     float* d_idx_scores_ = nullptr;
     size_t idx_scores_cap_floats_ = 0;
     kernels::MqaSplitScratch mqa_split_scratch_{};
-    kernels::RadixScratch* d_radix_scratch_ = nullptr;
 
     // FFN / MoE scratch
     float* d_ffn_mid_ = nullptr;
@@ -1009,6 +1042,7 @@ private:
     float* d_latent_in_ = nullptr;
     float* d_latent_out_ = nullptr;
     float* d_latent_shard_ = nullptr;
+    float* d_routed_up_ = nullptr;  // decode only: kMaxVerifyTokens rows
     void* d_moe_ws_ = nullptr;
     size_t moe_ws_bytes_ = 0;
 

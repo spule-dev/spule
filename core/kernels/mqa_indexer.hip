@@ -343,237 +343,174 @@ __launch_bounds__(128, 3) __global__
     }
 }
 
-__launch_bounds__(256, 2) __global__
-    void indexer_radix_topk_kernel(const float* __restrict__ scores,
-                                   std::int32_t* __restrict__ topk_indices,
-                                   int pos0,
-                                   int n_tokens,
-                                   int top_k,
-                                   int max_kv_len) {
+// Exact top-k in one launch: one group per row, three radix passes over the ordered bits of the
+// scores (11, 11 and 10 bits), then an index-ordered gather. Writes every position above the
+// threshold in index order, then positions equal to it in index order; rows with at most top_k
+// positions get all of them and -1 behind them.
+__launch_bounds__(1024, 2) __global__
+    void indexer_topk_kernel(const float* __restrict__ scores,
+                             std::int32_t* __restrict__ topk_indices,
+                             int pos0,
+                             int top_k,
+                             int stride) {
+    constexpr int kThreads = 1024;
+    constexpr int kWaves = kThreads / 32;
+    constexpr int kWaveStep = 128;  // positions per wave and step, four in a row per lane
+    constexpr int kBins = 2048;
+    constexpr int kCopies = 4;  // of each bin: equal scores would pile up on one LDS bank
+    constexpr int kUnroll = 4;
     const int t = static_cast<int>(blockIdx.x);
-    if (t >= n_tokens) return;
-    const int valid_kv = pos0 + t + 1;
+    const int valid = pos0 + t + 1;
+    const float* row = scores + static_cast<std::size_t>(t) * stride;
     std::int32_t* dst = topk_indices + static_cast<std::size_t>(t) * top_k;
-
-    if (valid_kv <= top_k) {
-        for (int i = static_cast<int>(threadIdx.x); i < top_k; i += static_cast<int>(blockDim.x)) {
-            dst[i] = (i < valid_kv) ? i : -1;
-        }
+    const int tid = static_cast<int>(threadIdx.x);
+    if (valid <= top_k) {
+        for (int i = tid; i < top_k; i += kThreads) dst[i] = i < valid ? i : -1;
         return;
     }
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int steps = (valid + kWaves * kWaveStep - 1) / (kWaves * kWaveStep);
+    const int first = wave * steps * kWaveStep + lane * 4;
 
-    const float* row = scores + static_cast<std::size_t>(t) * max_kv_len;
-    __shared__ std::uint32_t s_hist[256];
-    __shared__ std::uint32_t s_prefix;
-    __shared__ std::uint32_t s_rem;
+    __shared__ alignas(16) std::uint32_t s_hist[kBins * kCopies];
+    __shared__ std::uint32_t s_sum[kWaves];
+    __shared__ std::uint32_t s_eq[kWaves];
+    __shared__ std::uint32_t s_prefix, s_rank;
 
-    if (threadIdx.x == 0) {
-        s_prefix = 0u;
-        s_rem = static_cast<std::uint32_t>(top_k);
-    }
-    __syncthreads();
-
-    for (int pass = 0; pass < 4; ++pass) {
-        const int shift = 24 - pass * 8;
-        const std::uint32_t mask = (pass == 0) ? 0u : (~0u << (shift + 8));
-        s_hist[threadIdx.x] = 0u;
-        __syncthreads();
-
-        const std::uint32_t prefix = s_prefix;
-        for (int j = static_cast<int>(threadIdx.x); j < valid_kv; j += static_cast<int>(blockDim.x)) {
-            const std::uint32_t key = float_to_ordered_u32(row[j]);
-            if ((key & mask) == prefix) {
-                const std::uint32_t bucket = (key >> shift) & 0xffu;
-                atomicAdd(&s_hist[bucket], 1u);
-            }
+    // Four scores from position j on; the ones behind the row are ignored by the callers.
+    auto load4 = [&](int j, float (&v)[4]) {
+        if (j + 4 <= valid) {
+            std::memcpy(v, __builtin_assume_aligned(row + j, 4), 16);
+        } else {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) v[c] = (j + c < valid) ? row[j + c] : 0.0f;
         }
-        __syncthreads();
+    };
 
-        if (threadIdx.x == 0) {
-            std::uint32_t rem = s_rem;
-            std::uint32_t chosen = 0u;
-            for (int b = 255; b >= 0; --b) {
-                const std::uint32_t c = s_hist[b];
-                if (c >= rem) {
-                    chosen = static_cast<std::uint32_t>(b);
-                    break;
+    std::uint32_t prefix = 0u;
+    std::uint32_t rank = static_cast<std::uint32_t>(top_k);
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = pass == 0 ? 21 : pass == 1 ? 10 : 0;
+        const int bins = pass == 2 ? 1024 : 2048;
+        const std::uint32_t mask = pass == 0 ? 0u : (~0u << (pass == 1 ? 21 : 10));
+#pragma unroll
+        for (int i = 0; i < kBins * kCopies / kThreads; ++i) s_hist[i * kThreads + tid] = 0u;
+        __syncthreads();
+        for (int s = 0; s < steps; s += kUnroll) {
+            float v[kUnroll][4];
+#pragma unroll
+            for (int i = 0; i < kUnroll; ++i) {
+                if (s + i < steps) load4(first + (s + i) * kWaveStep, v[i]);
+            }
+#pragma unroll
+            for (int i = 0; i < kUnroll; ++i) {
+                if (s + i >= steps) continue;
+                const int j = first + (s + i) * kWaveStep;
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const std::uint32_t key = float_to_ordered_u32(v[i][c]);
+                    if (j + c < valid && (key & mask) == prefix) {
+                        const std::uint32_t bin = (key >> shift) & (bins - 1);
+                        atomicAdd(&s_hist[bin * kCopies + (lane & (kCopies - 1))], 1u);
+                    }
                 }
-                rem -= c;
-            }
-            s_prefix = prefix | (chosen << shift);
-            s_rem = rem;
-        }
-        __syncthreads();
-    }
-
-    const std::uint32_t threshold = s_prefix;
-    std::uint32_t out_count = 0u;
-    const int wave = static_cast<int>(threadIdx.x >> 5);
-    const int lane = static_cast<int>(threadIdx.x & 31);
-    const std::uint32_t lane_mask = (lane == 0) ? 0u : ((1u << lane) - 1u);
-
-    for (int base = 0; base < valid_kv; base += 256) {
-        const int j = base + static_cast<int>(threadIdx.x);
-        const bool gt = (j < valid_kv) && (float_to_ordered_u32(row[j]) > threshold);
-        const std::uint32_t mask = static_cast<std::uint32_t>(__ballot(gt));
-        const std::uint32_t w_rank = static_cast<std::uint32_t>(__popc(mask & lane_mask));
-        const std::uint32_t w_tot = static_cast<std::uint32_t>(__popc(mask));
-        if (lane == 0) s_hist[wave] = w_tot;
-        __syncthreads();
-
-        std::uint32_t w_off = 0u;
-        std::uint32_t blk_tot = 0u;
-#pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            const std::uint32_t c = s_hist[w];
-            if (w < wave) w_off += c;
-            blk_tot += c;
-        }
-        if (gt) {
-            const std::uint32_t pos = out_count + w_off + w_rank;
-            if (pos < static_cast<std::uint32_t>(top_k)) dst[pos] = j;
-        }
-        out_count += blk_tot;
-        __syncthreads();
-    }
-
-    for (int base = 0;
-         base < valid_kv && out_count < static_cast<std::uint32_t>(top_k);
-         base += 256) {
-        const int j = base + static_cast<int>(threadIdx.x);
-        const bool eq = (j < valid_kv) && (float_to_ordered_u32(row[j]) == threshold);
-        const std::uint32_t mask = static_cast<std::uint32_t>(__ballot(eq));
-        const std::uint32_t w_rank = static_cast<std::uint32_t>(__popc(mask & lane_mask));
-        const std::uint32_t w_tot = static_cast<std::uint32_t>(__popc(mask));
-        if (lane == 0) s_hist[wave] = w_tot;
-        __syncthreads();
-
-        std::uint32_t w_off = 0u;
-        std::uint32_t blk_tot = 0u;
-#pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            const std::uint32_t c = s_hist[w];
-            if (w < wave) w_off += c;
-            blk_tot += c;
-        }
-        if (eq) {
-            const std::uint32_t pos = out_count + w_off + w_rank;
-            if (pos < static_cast<std::uint32_t>(top_k)) dst[pos] = j;
-        }
-        out_count += blk_tot;
-        __syncthreads();
-    }
-}
-
-__global__ void radix_histogram_kernel(const float* scores,
-                                       int stride,
-                                       int pos0,
-                                       RadixScratch* scratch,
-                                       int shift) {
-    const int t = static_cast<int>(blockIdx.y);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int valid = pos0 + t + 1;
-    auto& row = scratch[t];
-    const unsigned prefix = shift == 24 ? 0u : row.prefix;
-    const unsigned mask = shift == 24 ? 0u : ~0u << (shift + 8);
-    __shared__ unsigned bins[256];
-    bins[tid] = 0;
-    __syncthreads();
-    const int span = (valid + static_cast<int>(gridDim.x) - 1) / static_cast<int>(gridDim.x);
-    const int start = static_cast<int>(blockIdx.x) * span;
-    const int end = min(valid, start + span);
-    for (int j = start + tid; j < end; j += 256) {
-        const unsigned key = float_to_ordered_u32(scores[static_cast<std::size_t>(t) * stride + j]);
-        if ((key & mask) == prefix) atomicAdd(&bins[(key >> shift) & 255], 1u);
-    }
-    __syncthreads();
-    row.hist[blockIdx.x][tid] = bins[tid];
-}
-
-__global__ void radix_choose_kernel(RadixScratch* scratch,
-                                    int blocks,
-                                    int shift,
-                                    unsigned top_k) {
-    auto& row = scratch[blockIdx.x];
-    const int tid = static_cast<int>(threadIdx.x);
-    const int bucket = 255 - tid;
-    const int wave = tid / 32;
-    const int lane = tid % 32;
-    unsigned count = 0;
-    for (int b = 0; b < blocks; ++b) count += row.hist[b][bucket];
-    unsigned inclusive = count;
-#pragma unroll
-    for (int delta = 1; delta < 32; delta *= 2) {
-        unsigned v = __shfl_up(inclusive, delta, 32);
-        if (lane >= delta) inclusive += v;
-    }
-    __shared__ unsigned totals[8];
-    __shared__ unsigned rank, prefix;
-    if (lane == 31) totals[wave] = inclusive;
-    if (tid == 0) {
-        rank = shift == 24 ? top_k : row.rank;
-        prefix = shift == 24 ? 0u : row.prefix;
-    }
-    __syncthreads();
-    for (int i = 0; i < wave; ++i) inclusive += totals[i];
-    if (inclusive >= rank && inclusive - count < rank) {
-        row.prefix = prefix | (static_cast<unsigned>(bucket) << shift);
-        row.rank = rank - (inclusive - count);
-    }
-}
-
-template <bool Write>
-__global__ void radix_gather_kernel(const float* scores,
-                                    int stride,
-                                    int pos0,
-                                    int top_k,
-                                    RadixScratch* scratch,
-                                    int* output) {
-    const int t = static_cast<int>(blockIdx.y);
-    const int valid = pos0 + t + 1;
-    const int lane = static_cast<int>(threadIdx.x) % 32;
-    const int wave = static_cast<int>(blockIdx.x) * 8 + static_cast<int>(threadIdx.x) / 32;
-    const int waves = static_cast<int>(gridDim.x) * 8;
-    const int span = (valid + waves - 1) / waves;
-    const int first = wave * span;
-    const int end = min(valid, first + span);
-    auto& row = scratch[t];
-    const unsigned threshold = row.prefix;
-    unsigned gt = 0, eq = 0;
-    if constexpr (Write) {
-        for (int i = lane; i < wave; i += 32) {
-            gt += row.greater[i];
-            eq += row.equal[i];
-        }
-#pragma unroll
-        for (int delta = 16; delta; delta /= 2) {
-            gt += __shfl_xor(gt, delta, 32);
-            eq += __shfl_xor(eq, delta, 32);
-        }
-        eq += static_cast<unsigned>(top_k) - row.rank;
-    }
-    for (int base = first; base < end; base += 32) {
-        const int j = base + lane;
-        const unsigned key = j < end ? float_to_ordered_u32(scores[static_cast<std::size_t>(t) * stride + j]) : 0;
-        const unsigned high = __ballot(j < end && key > threshold);
-        const unsigned same = __ballot(j < end && key == threshold);
-        if constexpr (Write) {
-            const unsigned before = (1u << lane) - 1u;
-            if (j < end && key >= threshold) {
-                const unsigned dest = key > threshold ? gt + __popc(high & before)
-                                                      : eq + __popc(same & before);
-                if (dest < static_cast<unsigned>(top_k))
-                    output[static_cast<std::size_t>(t) * top_k + dest] = j;
             }
         }
-        gt += __popc(high);
-        eq += __popc(same);
-    }
-    if constexpr (!Write) {
-        if (!lane) {
-            row.greater[wave] = gt;
-            row.equal[wave] = eq;
+        __syncthreads();
+        // Find the bin of the top_k-th key: 64 bins per wave from the top, two per lane.
+        int bin[2];
+        std::uint32_t count[2], upto[2];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            bin[k] = bins - 1 - (wave * 64 + k * 32 + lane);
+            count[k] = 0u;
+            if (bin[k] >= 0) {
+                const uint4 c4 = *reinterpret_cast<const uint4*>(&s_hist[bin[k] * kCopies]);
+                count[k] = c4.x + c4.y + c4.z + c4.w;
+            }
+            upto[k] = count[k];
+#pragma unroll
+            for (int d = 1; d < 32; d *= 2) {
+                const std::uint32_t up = __shfl_up(upto[k], d, 32);
+                if (lane >= d) upto[k] += up;
+            }
         }
+        upto[1] += __shfl(upto[0], 31, 32);
+        if (lane == 31) s_sum[wave] = upto[1];
+        __syncthreads();
+        std::uint32_t before = lane < wave ? s_sum[lane] : 0u;
+#pragma unroll
+        for (int d = 16; d; d /= 2) before += __shfl_xor(before, d, 32);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const std::uint32_t incl = before + upto[k];
+            if (incl >= rank && incl - count[k] < rank) {
+                s_prefix = prefix | (static_cast<std::uint32_t>(bin[k]) << shift);
+                s_rank = rank - (incl - count[k]);
+            }
+        }
+        __syncthreads();
+        prefix = s_prefix;
+        rank = s_rank;
+    }
+
+    // First round counts the keys above and at the threshold per wave, the second one writes.
+    const std::uint32_t below = (1u << lane) - 1u;
+    std::uint32_t gt = 0u, eq = 0u;
+    for (int write = 0; write < 2; ++write) {
+        for (int s = 0; s < steps; s += kUnroll) {
+            float v[kUnroll][4];
+#pragma unroll
+            for (int i = 0; i < kUnroll; ++i) {
+                if (s + i < steps) load4(first + (s + i) * kWaveStep, v[i]);
+            }
+#pragma unroll
+            for (int i = 0; i < kUnroll; ++i) {
+                if (s + i >= steps) continue;
+                const int j = first + (s + i) * kWaveStep;
+                bool is_gt[4], is_eq[4];
+                std::uint32_t gt_n = 0u, eq_n = 0u, gt_at = gt, eq_at = eq;
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const std::uint32_t key = float_to_ordered_u32(v[i][c]);
+                    is_gt[c] = j + c < valid && key > prefix;
+                    is_eq[c] = j + c < valid && key == prefix;
+                    const auto m_gt = static_cast<std::uint32_t>(__ballot(is_gt[c]));
+                    const auto m_eq = static_cast<std::uint32_t>(__ballot(is_eq[c]));
+                    gt_n += __popc(m_gt);
+                    eq_n += __popc(m_eq);
+                    gt_at += __popc(m_gt & below);
+                    eq_at += __popc(m_eq & below);
+                }
+                if (write) {
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        if (is_gt[c]) dst[gt_at++] = j + c;
+                        if (is_eq[c]) {
+                            if (eq_at < static_cast<std::uint32_t>(top_k)) dst[eq_at] = j + c;
+                            ++eq_at;
+                        }
+                    }
+                }
+                gt += gt_n;
+                eq += eq_n;
+            }
+        }
+        if (write) break;
+        if (lane == 0) {
+            s_sum[wave] = gt;
+            s_eq[wave] = eq;
+        }
+        __syncthreads();
+        gt = lane < wave ? s_sum[lane] : 0u;
+        eq = lane < wave ? s_eq[lane] : 0u;
+#pragma unroll
+        for (int d = 16; d; d /= 2) {
+            gt += __shfl_xor(gt, d, 32);
+            eq += __shfl_xor(eq, d, 32);
+        }
+        eq += static_cast<std::uint32_t>(top_k) - rank;  // the keys above the threshold come first
     }
 }
 
@@ -920,7 +857,6 @@ __launch_bounds__(256) __global__
                                        int pos0,
                                        int n_tokens,
                                        int top_k,
-                                       int chunk_size,
                                        float scale,
                                        float* __restrict__ scratch) {
     static_assert(kHQ == 16 || kHQ == 8, "split-KV MQA supports 8 or 16 heads");
@@ -947,8 +883,8 @@ __launch_bounds__(256) __global__
     const int valid_kv = pos0 + t + 1;
     const bool sparse = (topk_indices != nullptr);
     const int n_keys = sparse ? top_k : valid_kv;
-    const int k0 = c * chunk_size;
-    const int k1 = min(k0 + chunk_size, n_keys);
+    const int k0 = c * MqaSplitScratch::kChunkKeys;
+    const int k1 = min(k0 + MqaSplitScratch::kChunkKeys, n_keys);
 
     const std::size_t slot_stride = static_cast<std::size_t>(kRowHeads) * (kHD + 2);
     float* out_slot =
@@ -1222,17 +1158,6 @@ __device__ __forceinline__ float e4m3_to_f32(std::uint32_t c) {
     return __uint_as_float(sign | ((mag >> 3) ? normal : sub));
 }
 
-__device__ __forceinline__ _Float16 e4m3_to_f16(std::uint32_t c) {
-    static constexpr std::uint16_t kSub[8] = {
-        0x0000u, 0x1800u, 0x1C00u, 0x1E00u, 0x2000u, 0x2100u, 0x2200u, 0x2300u};
-    const std::uint32_t mag = c & 0x7Fu;
-    const std::uint16_t bits = static_cast<std::uint16_t>(
-        ((c & 0x80u) << 8) | (mag >= 8u ? ((mag << 7) + 0x2000u) : kSub[mag]));
-    _Float16 h;
-    std::memcpy(&h, &bits, 2);
-    return h;
-}
-
 __device__ __forceinline__ std::uint32_t fp8_kv_scale_s2(float sc) {
 #if !defined(__HIP_DEVICE_COMPILE__)
     (void)sc;
@@ -1394,118 +1319,12 @@ __launch_bounds__(256, 2) __global__
     }
 }
 
-template <int Queries, int H = 4>
-__launch_bounds__(256, 2) __global__
-    void indexer_score_fp8_dec_kernel(const float* __restrict__ q,
-                                      const float* __restrict__ weights,
-                                      const std::uint8_t* __restrict__ keys_fp8,
-                                      float* __restrict__ scores,
-                                      int pos0,
-                                      int n,
-                                      int stride) {
-    static_assert(H == 4 || H == 8, "indexer heads");
-    constexpr int kHShift = (H == 4) ? 2 : 3;
-    const int start = static_cast<int>(blockIdx.y) * Queries;
-    const int nt = min(Queries, n - start);
-    if (nt <= 0) return;
-
-    const int wave = static_cast<int>(threadIdx.x >> 5);
-    const int lane = static_cast<int>(threadIdx.x & 31);
-    const int n_tiles = (stride + 7) >> 3;
-    const int per = (n_tiles + static_cast<int>(gridDim.x) - 1) / static_cast<int>(gridDim.x);
-    const int t_lo = static_cast<int>(blockIdx.x) * per;
-    if (t_lo >= n_tiles) return;
-    const int t_hi = min(t_lo + per, n_tiles);
-
-    const float scale = rsqrtf(static_cast<float>(H * 128));
-    float4 qreg[H];
-    float wreg[H];
-    __shared__ float sh_q[Queries][H][128];
-    __shared__ float sh_w[Queries][H];
-
-    if constexpr (Queries == 1) {
-#pragma unroll
-        for (int h = 0; h < H; ++h) {
-            qreg[h] = *reinterpret_cast<const float4*>(
-                q + (static_cast<std::size_t>(start) * H + h) * 128 + lane * 4);
-            wreg[h] = weights[static_cast<std::size_t>(start) * H + h] * scale;
-        }
-    } else {
-        for (int i = static_cast<int>(threadIdx.x); i < nt * H * 32; i += 256) {
-            const int u = i >> (kHShift + 5);
-            const int h = (i >> 5) & (H - 1);
-            const int l = i & 31;
-            const float4 qv = *reinterpret_cast<const float4*>(
-                q + (static_cast<std::size_t>(start + u) * H + h) * 128 + l * 4);
-            *reinterpret_cast<float4*>(&sh_q[u][h][l * 4]) = qv;
-        }
-        if (static_cast<int>(threadIdx.x) < nt * H) {
-            const int u = static_cast<int>(threadIdx.x) >> kHShift;
-            const int h = static_cast<int>(threadIdx.x) & (H - 1);
-            sh_w[u][h] = weights[static_cast<std::size_t>(start + u) * H + h] * scale;
-        }
-        __syncthreads();
-    }
-
-    for (int tile = t_lo; tile < t_hi; ++tile) {
-        const int j = tile * 8 + wave;
-        if (j >= stride) break;
-        if (j >= pos0 + start + nt) {
-            if (lane == 0) {
-#pragma unroll
-                for (int u = 0; u < Queries; ++u) {
-                    if (u < nt) {
-                        scores[static_cast<std::size_t>(start + u) * stride + j] = -FLT_MAX;
-                    }
-                }
-            }
-            continue;
-        }
-
-        const std::uint8_t* row = keys_fp8 + static_cast<std::size_t>(j) * kFp8IdxRowBytes;
-        const float ks = *reinterpret_cast<const float*>(row + 128u);
-        std::uint32_t k4 = 0u;
-        std::memcpy(&k4, row + lane * 4, 4);
-        const float kv0 = e4m3_to_f32(k4 & 0xFFu);
-        const float kv1 = e4m3_to_f32((k4 >> 8) & 0xFFu);
-        const float kv2 = e4m3_to_f32((k4 >> 16) & 0xFFu);
-        const float kv3 = e4m3_to_f32(k4 >> 24);
-
-#pragma unroll
-        for (int u = 0; u < Queries; ++u) {
-            if (u >= nt) break;
-            const int t = start + u;
-            if (j > pos0 + t) {
-                if (lane == 0) {
-                    scores[static_cast<std::size_t>(t) * stride + j] = -FLT_MAX;
-                }
-                continue;
-            }
-            float total = 0.0f;
-#pragma unroll
-            for (int h = 0; h < H; ++h) {
-                float4 qv;
-                float wh;
-                if constexpr (Queries == 1) {
-                    qv = qreg[h];
-                    wh = wreg[h];
-                } else {
-                    qv = *reinterpret_cast<const float4*>(&sh_q[u][h][lane * 4]);
-                    wh = sh_w[u][h];
-                }
-                float dot = fmaf(qv.x, kv0, fmaf(qv.y, kv1, fmaf(qv.z, kv2, qv.w * kv3)));
-                dot = wave32_sum(dot);
-                total = fmaf(fmaxf(dot, 0.0f), wh, total);
-            }
-            if (lane == 0) {
-                scores[static_cast<std::size_t>(t) * stride + j] = total * ks;
-            }
-        }
-    }
-}
-
-template <int H = 4>
-__launch_bounds__(128, 3) __global__
+// Lightning-indexer scores of FP8 keys with WMMA. A group holds the queries of its rows in LDS as
+// FP16 and runs over a share of the key cache: each wave takes 16 keys at a time and multiplies
+// them with 16 (row, head) pairs per instruction. Tiles is the number of such sets of 16 pairs a
+// group has room for, that is Tiles * 16 / H rows.
+template <int H, int Tiles, int Threads>
+__launch_bounds__(Threads, 2) __global__
     void indexer_score_wmma_fp8_kernel(const float* __restrict__ q,
                                        const float* __restrict__ weights,
                                        const std::uint8_t* __restrict__ keys_fp8,
@@ -1513,113 +1332,88 @@ __launch_bounds__(128, 3) __global__
                                        int pos0,
                                        int n,
                                        int stride) {
-    const int k_base = static_cast<int>(blockIdx.x) * 32;
-    const int q_base = static_cast<int>(blockIdx.y) * 32;
-    if (k_base >= stride || q_base >= n) return;
-
-    const int q_cnt = min(32, n - q_base);
-    const int k_max_valid = min(pos0 + q_base + q_cnt, stride);
-
+    static_assert(H == 4 || H == 8, "indexer heads");
+    constexpr int kTileRows = 16 / H;         // rows per tile
+    constexpr int kLaneRows = 8 / H;          // rows per tile whose scores end up in one lane
+    constexpr int kRows = Tiles * kTileRows;  // rows per group
+    constexpr int kWaves = Threads / 32;
+    constexpr std::uint32_t kE4m3ToF16 = 0x5C005C00u;  // 256.0 twice: E4M3 and FP16 exponent bias
+    const int u0 = static_cast<int>(blockIdx.y) * kRows;
+    const int rows = min(kRows, n - u0);
+    if (rows <= 0) return;
     const int tid = static_cast<int>(threadIdx.x);
-    if (k_base >= k_max_valid) {
-        const int k_cnt = min(32, stride - k_base);
-        for (int idx = tid; idx < q_cnt * k_cnt; idx += 128) {
-            const int u = idx / k_cnt;
-            const int k = idx % k_cnt;
-            scores[static_cast<std::size_t>(q_base + u) * stride + k_base + k] = -FLT_MAX;
-        }
-        return;
-    }
-    const int wave = tid >> 5;
     const int lane = tid & 31;
-    const int wm = wave >> 1;
-    const int wn = wave & 1;
     const int l16 = lane & 15;
     const int half = lane >> 4;
+    const int tiles = (rows + kTileRows - 1) / kTileRows;
 
-    __shared__ alignas(16) _Float16 sK[32][136];
-    __shared__ alignas(16) _Float16 sQ[32][136];
-    __shared__ float sKs[32];
+    // 136 per row: with 128 all lanes of a wave would load from the same four LDS banks.
+    __shared__ alignas(16) _Float16 s_q[Tiles * 16][136];
+    __shared__ float s_w[kRows * H];
 
-    for (int k = wave; k < 32; k += 4) {
-        const int gk = k_base + k;
-        _Float16 h4[4];
-        if (gk < k_max_valid) {
-            const std::uint8_t* row = keys_fp8 + static_cast<std::size_t>(gk) * kFp8IdxRowBytes;
-            std::uint32_t k4 = 0u;
-            std::memcpy(&k4, row + lane * 4, 4);
-            h4[0] = e4m3_to_f16(k4 & 0xFFu);
-            h4[1] = e4m3_to_f16((k4 >> 8) & 0xFFu);
-            h4[2] = e4m3_to_f16((k4 >> 16) & 0xFFu);
-            h4[3] = e4m3_to_f16(k4 >> 24);
-            if (lane == 0) sKs[k] = *reinterpret_cast<const float*>(row + 128u);
-        } else {
-            h4[0] = static_cast<_Float16>(0.0f);
-            h4[1] = static_cast<_Float16>(0.0f);
-            h4[2] = static_cast<_Float16>(0.0f);
-            h4[3] = static_cast<_Float16>(0.0f);
-            if (lane == 0) sKs[k] = 0.0f;
+    for (int i = tid; i < tiles * 16 * 32; i += Threads) {
+        const int c = (i & 31) * 4;
+        const int h = (i >> 5) % H;
+        const int u = i / (32 * H);
+        const int ut = u % kTileRows;
+        // Lane half x gets the result rows 2r + x of a WMMA: that is where the heads of a row go.
+        const int slot = (u / kTileRows) * 16 + 2 * ((ut % kLaneRows) * H + h) + ut / kLaneRows;
+        float4 qv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (u < rows) {
+            qv = *reinterpret_cast<const float4*>(
+                q + (static_cast<std::size_t>(u0 + u) * H + h) * 128 + c);
         }
+        const _Float16 v[4] = {static_cast<_Float16>(qv.x), static_cast<_Float16>(qv.y),
+                               static_cast<_Float16>(qv.z), static_cast<_Float16>(qv.w)};
         uint2 packed;
-        std::memcpy(&packed, h4, 8);
-        *reinterpret_cast<uint2*>(&sK[k][lane * 4]) = packed;
+        std::memcpy(&packed, v, 8);
+        *reinterpret_cast<uint2*>(&s_q[slot][c]) = packed;
     }
-
     const float scale = rsqrtf(static_cast<float>(H * 128));
-    IdxFloatx8 total = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    if (tid < rows * H) s_w[tid] = weights[static_cast<std::size_t>(u0) * H + tid] * scale;
+    __syncthreads();
 
-    for (int h = 0; h < H; ++h) {
-        for (int idx = tid; idx < 32 * 32; idx += 128) {
-            const int u = idx >> 5;
-            const int c4 = (idx & 31) << 2;
-            _Float16* dst = &sQ[u][c4];
-            if (u < q_cnt) {
-                const float4 qv = *reinterpret_cast<const float4*>(
-                    q + (static_cast<std::size_t>(q_base + u) * H + h) * 128 + c4);
-                dst[0] = static_cast<_Float16>(qv.x);
-                dst[1] = static_cast<_Float16>(qv.y);
-                dst[2] = static_cast<_Float16>(qv.z);
-                dst[3] = static_cast<_Float16>(qv.w);
-            } else {
-                dst[0] = static_cast<_Float16>(0.f);
-                dst[1] = static_cast<_Float16>(0.f);
-                dst[2] = static_cast<_Float16>(0.f);
-                dst[3] = static_cast<_Float16>(0.f);
-            }
+    // An even share of the key tiles for every wave of the row group.
+    const std::int64_t n_tiles = (stride + 15) >> 4;
+    const int waves = static_cast<int>(gridDim.x) * kWaves;
+    const int id = static_cast<int>(blockIdx.x) * kWaves + (tid >> 5);
+    const int last = static_cast<int>((id + 1) * n_tiles / waves);
+    for (int tile = static_cast<int>(id * n_tiles / waves); tile < last; ++tile) {
+        const int j = tile * 16 + l16;
+        uint4 raw[8]{};
+        float ks = 0.0f;
+        if (j < pos0 + n) {
+            const std::uint8_t* key = keys_fp8 + static_cast<std::size_t>(j) * kFp8IdxRowBytes;
+            std::memcpy(raw, __builtin_assume_aligned(key, 4), 128);
+            ks = *reinterpret_cast<const float*>(key + 128u);
         }
-        __syncthreads();
-
-        IdxFloatx8 dot = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        const _Float16* q_row = &sQ[wm * 16 + l16][0];
-        const _Float16* k_row = &sK[wn * 16 + l16][0];
-#pragma unroll 1
-        for (int k0 = 0; k0 < 128; k0 += 16) {
-            const IdxF16x16 a = load_f16x16(q_row + k0);
-            const IdxF16x16 b = load_f16x16(k_row + k0);
-            dot = idx_wmma_f16(a, b, dot);
-        }
-
+        IdxF16x16 b[8];
 #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            const int u = wm * 16 + 2 * r + half;
-            if (u < q_cnt) {
-                const float w = weights[(q_base + u) * H + h] * scale;
-                total[r] = fmaf(fmaxf(dot[r], 0.f), w, total[r]);
-            }
+        for (int c = 0; c < 8; ++c) {
+            const uint2 d[4] = {decode_fp8x4_f16_fast(raw[c].x, kE4m3ToF16),
+                                decode_fp8x4_f16_fast(raw[c].y, kE4m3ToF16),
+                                decode_fp8x4_f16_fast(raw[c].z, kE4m3ToF16),
+                                decode_fp8x4_f16_fast(raw[c].w, kE4m3ToF16)};
+            std::memcpy(&b[c], d, 32);
         }
-        __syncthreads();
-    }
 
-    const int gk = k_base + wn * 16 + l16;
-    if (gk < stride) {
-        const float ks = sKs[wn * 16 + l16];
+        for (int m = 0; m < tiles; ++m) {
+            IdxFloatx8 dot = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            const int u = wm * 16 + 2 * r + half;
-            if (u < q_cnt) {
-                const int t = q_base + u;
-                scores[static_cast<std::size_t>(t) * stride + gk] =
-                    (gk <= pos0 + t) ? (total[r] * ks) : -FLT_MAX;
+            for (int c = 0; c < 8; ++c) {
+                dot = idx_wmma_f16(load_f16x16(&s_q[m * 16 + l16][c * 16]), b[c], dot);
+            }
+#pragma unroll
+            for (int k = 0; k < kLaneRows; ++k) {
+                const int u = m * kTileRows + half * kLaneRows + k;
+                if (u >= rows || j >= stride) continue;
+                float total = 0.0f;
+#pragma unroll
+                for (int h = 0; h < H; ++h) {
+                    total = fmaf(fmaxf(dot[k * H + h], 0.f), s_w[u * H + h], total);
+                }
+                scores[static_cast<std::size_t>(u0 + u) * stride + j] =
+                    (j <= pos0 + u0 + u) ? total * ks : -FLT_MAX;
             }
         }
     }
@@ -1946,7 +1740,6 @@ __launch_bounds__(256) __global__
                                            int pos0,
                                            int n_tokens,
                                            int top_k,
-                                           int chunk_size,
                                            float scale,
                                            float* __restrict__ scratch) {
     static_assert(kHQ == 16 || kHQ == 8, "split-KV FP8 MQA supports 8 or 16 heads");
@@ -1973,8 +1766,8 @@ __launch_bounds__(256) __global__
     const int valid_kv = pos0 + t + 1;
     const bool sparse = (topk_indices != nullptr);
     const int n_keys = sparse ? top_k : valid_kv;
-    const int k0 = c * chunk_size;
-    const int k1 = min(k0 + chunk_size, n_keys);
+    const int k0 = c * MqaSplitScratch::kChunkKeys;
+    const int k1 = min(k0 + MqaSplitScratch::kChunkKeys, n_keys);
 
     const std::size_t slot_stride = static_cast<std::size_t>(kRowHeads) * (kHD + 2);
     float* out_slot =
@@ -2414,66 +2207,30 @@ bool launch_indexer_scores_fp8(const float* q,
                                bool tiled) {
     if (n <= 0) return true;
     if (dim != 128 || heads <= 0 || stride < pos0 + n) return false;
-    if (tiled && (heads == 4 || heads == 8) && dim == 128 &&
+    if (tiled && (heads == 4 || heads == 8) && is_rdna3_idx_device() &&
         (reinterpret_cast<std::uintptr_t>(q) & 15u) == 0u) {
+        // Up to four rows are limited by reading the keys: one row group, small groups all over the
+        // GPU. More rows share the pass over the keys in larger groups.
         const bool h8 = heads == 8;
-        if (n >= 5 && is_rdna3_idx_device()) {
-            const dim3 grid((stride + 31) / 32, (n + 31) / 32);
-            hipLaunchKernelGGL((h8 ? indexer_score_wmma_fp8_kernel<8> : indexer_score_wmma_fp8_kernel<4>),
-                               grid,
-                               dim3(128),
-                               0,
-                               stream,
-                               q,
-                               weights,
-                               keys_fp8,
-                               scores,
-                               pos0,
-                               n,
-                               stride);
-            return hipGetLastError() == hipSuccess;
-        }
-        const int n_blocks = std::min((stride + 7) / 8, 160);
-        if (n == 1) {
-            hipLaunchKernelGGL((h8 ? indexer_score_fp8_dec_kernel<1, 8> : indexer_score_fp8_dec_kernel<1, 4>),
-                               dim3(n_blocks, 1),
-                               dim3(256),
-                               0,
-                               stream,
-                               q,
-                               weights,
-                               keys_fp8,
-                               scores,
-                               pos0,
-                               n,
-                               stride);
-        } else if (n == 2) {
-            hipLaunchKernelGGL((h8 ? indexer_score_fp8_dec_kernel<2, 8> : indexer_score_fp8_dec_kernel<2, 4>),
-                               dim3(n_blocks, 1),
-                               dim3(256),
-                               0,
-                               stream,
-                               q,
-                               weights,
-                               keys_fp8,
-                               scores,
-                               pos0,
-                               n,
-                               stride);
-        } else {
-            hipLaunchKernelGGL((h8 ? indexer_score_fp8_dec_kernel<4, 8> : indexer_score_fp8_dec_kernel<4, 4>),
-                               dim3(n_blocks, (n + 3) / 4),
-                               dim3(256),
-                               0,
-                               stream,
-                               q,
-                               weights,
-                               keys_fp8,
-                               scores,
-                               pos0,
-                               n,
-                               stride);
-        }
+        const bool few = n <= 4;
+        const int rows_per_group = few ? 4 : 128 / heads;
+        const int blocks = std::clamp((stride + 127) / 128, 1, few ? 160 : 40);
+        const auto kernel = few ? (h8 ? indexer_score_wmma_fp8_kernel<8, 2, 256>
+                                      : indexer_score_wmma_fp8_kernel<4, 1, 256>)
+                                : (h8 ? indexer_score_wmma_fp8_kernel<8, 8, 512>
+                                      : indexer_score_wmma_fp8_kernel<4, 8, 512>);
+        hipLaunchKernelGGL(kernel,
+                           dim3(blocks, (n + rows_per_group - 1) / rows_per_group),
+                           dim3(few ? 256 : 512),
+                           0,
+                           stream,
+                           q,
+                           weights,
+                           keys_fp8,
+                           scores,
+                           pos0,
+                           n,
+                           stride);
         return hipGetLastError() == hipSuccess;
     }
     const int blocks = (stride + 7) / 8;
@@ -2500,72 +2257,19 @@ bool launch_indexer_select(const float* scores,
                            int n,
                            int top_k,
                            int stride,
-                           hipStream_t stream,
-                           RadixScratch* scratch) {
+                           hipStream_t stream) {
     if (n <= 0) return true;
     if (stride < pos0 + n || top_k <= 0) return false;
-    if (!scratch || pos0 < 8192 || pos0 < top_k) {
-        hipLaunchKernelGGL(indexer_radix_topk_kernel,
-                           dim3(n),
-                           dim3(256),
-                           0,
-                           stream,
-                           scores,
-                           indices,
-                           pos0,
-                           n,
-                           top_k,
-                           stride);
-        return hipGetLastError() == hipSuccess;
-    }
-    const int blocks = std::clamp(80 / n, 4, RadixScratch::kBlocks);
-    const dim3 grid(blocks, n);
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        hipLaunchKernelGGL(radix_histogram_kernel,
-                           grid,
-                           dim3(256),
-                           0,
-                           stream,
-                           scores,
-                           stride,
-                           pos0,
-                           scratch,
-                           shift);
-        if (hipGetLastError() != hipSuccess) return false;
-        hipLaunchKernelGGL(radix_choose_kernel,
-                           dim3(n),
-                           dim3(256),
-                           0,
-                           stream,
-                           scratch,
-                           blocks,
-                           shift,
-                           static_cast<unsigned>(top_k));
-        if (hipGetLastError() != hipSuccess) return false;
-    }
-    hipLaunchKernelGGL(radix_gather_kernel<false>,
-                       grid,
-                       dim3(256),
+    hipLaunchKernelGGL(indexer_topk_kernel,
+                       dim3(n),
+                       dim3(1024),
                        0,
                        stream,
                        scores,
-                       stride,
+                       indices,
                        pos0,
                        top_k,
-                       scratch,
-                       indices);
-    if (hipGetLastError() != hipSuccess) return false;
-    hipLaunchKernelGGL(radix_gather_kernel<true>,
-                       grid,
-                       dim3(256),
-                       0,
-                       stream,
-                       scores,
-                       stride,
-                       pos0,
-                       top_k,
-                       scratch,
-                       indices);
+                       stride);
     return hipGetLastError() == hipSuccess;
 }
 
@@ -2632,7 +2336,7 @@ bool launch_mqa_attention(const float* q,
             }
             return true;
         };
-        auto launch_split = [&](auto hq_tag, auto row_tag, int n_chunks, int chunk_size) {
+        auto launch_split = [&](auto hq_tag, auto row_tag, int n_chunks) {
             constexpr int kHQ = decltype(hq_tag)::value;
             constexpr int kRow = decltype(row_tag)::value;
             hipLaunchKernelGGL((mqa_attention_split_kv_kernel<kHQ, kRow>),
@@ -2647,7 +2351,6 @@ bool launch_mqa_attention(const float* q,
                                pos0,
                                n_tokens,
                                top_k,
-                               chunk_size,
                                scale,
                                split_scratch->buf);
             if (hipGetLastError() != hipSuccess) return false;
@@ -2666,10 +2369,9 @@ bool launch_mqa_attention(const float* q,
         }
         if (n_tokens <= 8 && split_scratch != nullptr && split_scratch->buf != nullptr) {
             const int n_keys_max = (topk_indices != nullptr) ? top_k : (pos0 + n_tokens);
-            if (n_keys_max >= 256 && n_keys_max <= MqaSplitScratch::kMaxChunks * 64) {
-                const int chunk_size = (n_tokens <= 2) ? 64 : 128;
-                const int n_chunks = (n_keys_max + chunk_size - 1) / chunk_size;
-                return with_mqa_heads(n_heads, launch_split, n_chunks, chunk_size);
+            constexpr int kChunk = MqaSplitScratch::kChunkKeys;
+            if (n_keys_max <= MqaSplitScratch::kMaxChunks * kChunk) {
+                return with_mqa_heads(n_heads, launch_split, (n_keys_max + kChunk - 1) / kChunk);
             }
             if (n_keys_max > 2048 && is_rdna3_idx_device()) {
                 return with_mqa_heads(n_heads, launch_wmma);
@@ -2755,7 +2457,7 @@ bool launch_mqa_attention_fp8(const float* q,
             }
             return true;
         };
-        auto launch_split = [&](auto hq_tag, auto row_tag, int n_chunks, int chunk_size) {
+        auto launch_split = [&](auto hq_tag, auto row_tag, int n_chunks) {
             constexpr int kHQ = decltype(hq_tag)::value;
             constexpr int kRow = decltype(row_tag)::value;
             hipLaunchKernelGGL((mqa_attention_split_kv_fp8_kernel<kHQ, kRow>),
@@ -2769,7 +2471,6 @@ bool launch_mqa_attention_fp8(const float* q,
                                pos0,
                                n_tokens,
                                top_k,
-                               chunk_size,
                                scale,
                                split_scratch->buf);
             if (hipGetLastError() != hipSuccess) return false;
@@ -2788,10 +2489,9 @@ bool launch_mqa_attention_fp8(const float* q,
         }
         if (n_tokens <= 8 && split_scratch != nullptr && split_scratch->buf != nullptr) {
             const int n_keys_max = (topk_indices != nullptr) ? top_k : (pos0 + n_tokens);
-            if (n_keys_max >= 256 && n_keys_max <= MqaSplitScratch::kMaxChunks * 64) {
-                const int chunk_size = (n_tokens <= 2) ? 64 : 128;
-                const int n_chunks = (n_keys_max + chunk_size - 1) / chunk_size;
-                return with_mqa_heads(n_heads, launch_split, n_chunks, chunk_size);
+            constexpr int kChunk = MqaSplitScratch::kChunkKeys;
+            if (n_keys_max <= MqaSplitScratch::kMaxChunks * kChunk) {
+                return with_mqa_heads(n_heads, launch_split, (n_keys_max + kChunk - 1) / kChunk);
             }
             if (n_keys_max > 2048 && is_rdna3_idx_device()) {
                 return with_mqa_heads(n_heads, launch_wmma);

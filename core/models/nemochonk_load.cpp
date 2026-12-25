@@ -232,6 +232,8 @@ NemoChonkEngine::~NemoChonkEngine() {
     if (ev_fork_) (void)hipEventDestroy(ev_fork_);
     if (ev_q_ready_) (void)hipEventDestroy(ev_q_ready_);
     if (ev_join_) (void)hipEventDestroy(ev_join_);
+    if (ev_mixer_sent_) (void)hipEventDestroy(ev_mixer_sent_);
+    if (ev_index_join_) (void)hipEventDestroy(ev_index_join_);
     if (ev_dmb_fork_) (void)hipEventDestroy(ev_dmb_fork_);
     if (ev_dmb_join_) (void)hipEventDestroy(ev_dmb_join_);
     for (hipEvent_t ev : ev_dmb_step_) {
@@ -242,12 +244,14 @@ NemoChonkEngine::~NemoChonkEngine() {
     }
     if (dmb_b_.stream) (void)hipStreamDestroy(dmb_b_.stream);
     if (aux_stream_) (void)hipStreamDestroy(aux_stream_);
+    if (index_stream_) (void)hipStreamDestroy(index_stream_);
     if (stream_) (void)hipStreamDestroy(stream_);
 }
 
 void NemoChonkEngine::sync_stream() noexcept {
     if (stream_) (void)hipStreamSynchronize(stream_);
     if (aux_stream_) (void)hipStreamSynchronize(aux_stream_);
+    if (index_stream_) (void)hipStreamSynchronize(index_stream_);
     if (dmb_b_.stream) (void)hipStreamSynchronize(dmb_b_.stream);
 }
 
@@ -634,7 +638,7 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
     dmb_reference_ = dmb_wanted && env_flag_true("SPULE_DMB_REFERENCE");
     // Diagnostics: one stderr line per prefill with the AllReduce time split.
     prefill_trace_ = env_flag_true("SPULE_PREFILL_TRACE");
-    use_gdp_group_ = !env_flag_true("SPULE_NO_GDP_GROUP");
+    use_dense_group_ = !env_flag_true("SPULE_NO_GDP_GROUP");
     use_prologue_fusion_ = !env_flag_true("SPULE_NO_PROLOGUE_FUSION");
     use_q1s_draft_ = !env_flag_true("SPULE_NO_Q1S_DRAFT");
     // Microbench for batched decode: a greedy MTP step verifies the real token plus R-1 rows of
@@ -677,14 +681,15 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         return false;
     };
     mtp_cost_ = MtpCostParams{};
-    // Verify cost per extra row (M5.9.0, HIP graphs, NemoChonk Nano): entries 1..4 are measured;
-    // rows 5..8 leave the fused 1..4-row GEMV paths, so the fifth row costs about twice as much.
-    // Entries 5..7 are a smoothed estimate (the measured 0.05-0.12 is noisy). SPULE_MTP_COST_LEGACY
-    // keeps the old flat 0.16 for A/B runs.
+    // Verify cost per extra row (HIP graphs, NemoChonk Nano). Entries 1..3 are measured with the
+    // experts next to the attention: 23.0/26.8/29.4/32.1 ms for 1..4 rows (TP=1), 15.0/17.1/19.1/20.8
+    // (TP=2). The others are from M5.9.0: rows 5..8 leave the fused 1..4-row GEMV paths, so the fifth
+    // row costs about twice as much, and entries 5..7 are a smoothed estimate (the measured 0.05-0.12
+    // is noisy). SPULE_MTP_COST_LEGACY keeps the old flat 0.16 for A/B runs.
     const bool cost_legacy = env_flag_true("SPULE_MTP_COST_LEGACY");
     if (!cost_legacy) {
-        static constexpr float kRowTp1[8] = {0.0f, 0.14f, 0.13f, 0.12f, 0.22f, 0.10f, 0.10f, 0.10f};
-        static constexpr float kRowTp2[8] = {0.0f, 0.11f, 0.12f, 0.12f, 0.27f, 0.10f, 0.10f, 0.10f};
+        static constexpr float kRowTp1[8] = {0.0f, 0.16f, 0.11f, 0.11f, 0.22f, 0.10f, 0.10f, 0.10f};
+        static constexpr float kRowTp2[8] = {0.0f, 0.13f, 0.13f, 0.12f, 0.27f, 0.10f, 0.10f, 0.10f};
         const float* tab = (tp_size_ > 1u) ? kRowTp2 : kRowTp1;
         for (int n = 1; n < 8; ++n) mtp_cost_.row_cost[n] = tab[n];
     }
@@ -836,7 +841,8 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         hipStreamCreateWithFlags(&aux_stream_, hipStreamNonBlocking) != hipSuccess ||
         hipEventCreateWithFlags(&ev_fork_, hipEventDisableTiming) != hipSuccess ||
         hipEventCreateWithFlags(&ev_q_ready_, hipEventDisableTiming) != hipSuccess ||
-        hipEventCreateWithFlags(&ev_join_, hipEventDisableTiming) != hipSuccess) {
+        hipEventCreateWithFlags(&ev_join_, hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&ev_mixer_sent_, hipEventDisableTiming) != hipSuccess) {
         err = "failed to initialize HIP device 0 streams/events";
         return SPULE_ERR_HIP;
     }
@@ -881,7 +887,7 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
     sctx_desc.device_ordinal = 0;
     // 64 KiB fused GEMV LDS keeps the one-launch path for 4 rows (MTP depth 3) at Flash's D=5632;
     // default on for Flash only (NemoChonk shapes stay as validated), SPULE_FUSED_BOTH_LDS64=0/1
-    // overrides for A/B runs.
+    // overrides for A/B runs (with 0, four rows round differently from one to three).
     bool wide_fused_lds = cfg_.dialect == loader::ConfigDialect::MistralLarge5;
     if (const char* v = std::getenv("SPULE_FUSED_BOTH_LDS64"); v != nullptr && v[0] != '\0') {
         if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0) {
@@ -1608,6 +1614,16 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
     if (!alloc_scratch(err)) {
         return SPULE_ERR_OUT_OF_MEMORY;
     }
+    const bool splits_index = std::any_of(layers_.begin(), layers_.end(), [](const TrunkLayer& L) {
+        return L.spec.mixer == loader::MixerType::SparseMqa && L.spec.ffn == loader::FfnType::Moe &&
+               !L.mqa.idx_wq_b;
+    });
+    if (splits_index && aux_stream_enabled() &&
+        (hipStreamCreateWithFlags(&index_stream_, hipStreamNonBlocking) != hipSuccess ||
+         hipEventCreateWithFlags(&ev_index_join_, hipEventDisableTiming) != hipSuccess)) {
+        err = "failed to create the indexer stream";
+        return SPULE_ERR_HIP;
+    }
     if (dmb_wanted) {
         // No fallback to the single-batch path on failure: both TP ranks must split the same way.
         // The sequential reference mode runs on the main buffers and needs no second set.
@@ -1622,10 +1638,10 @@ SpuleStatus NemoChonkEngine::load(const SpuleEngineConfig& cfg,
         bool q1s_oom = false;
         if (kernels::build_exl3_q1s_head(lm_head_, stream_, q1s_head_, q1s_err, &q1s_oom)) {
             pool_bytes_ += q1s_head_.q1s_bytes + q1s_head_.scratch_bytes;
-            // NemoChonk only: one Q1s-head draft call is 1.53 ms of a 25.2 ms step (TP=1), 1.39 of
-            // 19.1 (TP=2). Flash keeps its default until its own cost table is measured.
+            // NemoChonk only: one Q1s-head draft call is 1.43 ms of a 23.0 ms step (TP=1), 1.14 of
+            // 15.0 (TP=2). Flash keeps its default until its own cost table is measured.
             if (!step_cost_overridden && cfg_.dialect != loader::ConfigDialect::MistralLarge5) {
-                mtp_cost_.step_cost = cost_legacy ? 0.065f : ((tp_size_ > 1u) ? 0.073f : 0.061f);
+                mtp_cost_.step_cost = cost_legacy ? 0.065f : ((tp_size_ > 1u) ? 0.076f : 0.062f);
             }
         } else if (!q1s_err.empty()) {
             err = q1s_err;
@@ -1886,7 +1902,7 @@ bool NemoChonkEngine::alloc_scratch(std::string& err) {
     strix_ws_aux_bytes_ = max_decode_ws;
     pool_bytes_ += max_decode_ws;
 
-    return true;
+    return alloc_dev(d_routed_up_, static_cast<size_t>(kMaxVerifyTokens) * D, false, err);
 }
 
 bool NemoChonkEngine::ensure_strix_ws(size_t need_bytes, std::string& err) {
@@ -1922,6 +1938,7 @@ bool NemoChonkEngine::ensure_strix_ws(size_t need_bytes, std::string& err) {
 bool NemoChonkEngine::ensure_idx_scores_cap(size_t need_floats, std::string& err) {
     if (need_floats <= idx_scores_cap_floats_) return true;
     if (stream_) (void)hipStreamSynchronize(stream_);
+    if (index_stream_) (void)hipStreamSynchronize(index_stream_);
     if (d_idx_scores_) {
         (void)hipFree(d_idx_scores_);
         pool_bytes_ -= idx_scores_cap_floats_ * sizeof(float);

@@ -15,18 +15,13 @@ namespace spule::kernels {
 constexpr std::size_t kFp8KvRowBytes = 528;   // 256B K + 256B V (E4M3) + 16B float4 UE8M0 scales
 constexpr std::size_t kFp8IdxRowBytes = 132;  // 128B K_idx (E4M3) + 4B float UE8M0 scale
 
-struct RadixScratch {
-    static constexpr int kBlocks = 40;
-    unsigned hist[kBlocks][256];
-    unsigned greater[kBlocks * 8];
-    unsigned equal[kBlocks * 8];
-    unsigned prefix;
-    unsigned rank;
-};
-
+// Decode attention over up to kMaxTokens rows: partial sums over kChunkKeys keys each, then a merge.
+// The chunks have one size for every number of rows and keys: other chunks round differently, and a
+// token's logits would depend on how many MTP drafts are verified with it.
 struct MqaSplitScratch {
     static constexpr int kMaxTokens = 8;
     static constexpr int kMaxChunks = 32;
+    static constexpr int kChunkKeys = 64;
     static constexpr int kHeads = 32;  // widest row (NemoChonk-Flash at TP=1)
     static constexpr int kHeadDim = 256;
     float* buf{nullptr};
@@ -95,16 +90,15 @@ bool launch_indexer_scores_fp8(const float* q,
                                hipStream_t stream,
                                bool tiled = false);
 
-// Exact 4-pass 8-bit radix Top-K selection.
-// scratch, if supplied, must have at least n entries on this stream.
+// Exact top-k per row: the positions above the top_k-th score in index order, then positions equal to
+// it in index order. Rows with pos0 + t + 1 <= top_k get all their positions, then -1.
 bool launch_indexer_select(const float* scores,
                            std::int32_t* indices,
                            int pos0,
                            int n,
                            int top_k,
                            int stride,
-                           hipStream_t stream,
-                           RadixScratch* scratch = nullptr);
+                           hipStream_t stream);
 
 // Convenience wrapper: launch_indexer_scores + launch_indexer_select (FP16 keys).
 bool launch_indexer_topk(const float* q_idx,

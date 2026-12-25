@@ -333,8 +333,8 @@ SpuleStatus NemoChonkEngine::reserve_kv(NemoChonkSession& session, uint32_t rows
         err = "out of memory growing the session KV cache to " + std::to_string(rows) + " rows";
         return SPULE_ERR_OUT_OF_MEMORY;
     }
-    // Queued work (on either stream) must have written the rows before they are copied,
-    // and the copies must land before the old buffers are freed.
+    // Queued work must have written the rows before they are copied, and the copies must land
+    // before the old buffers are freed. (stream_ waits for all work on index_stream_.)
     auto drain = [&]() {
         return hipStreamSynchronize(stream_) == hipSuccess &&
                (aux_stream_ == nullptr || hipStreamSynchronize(aux_stream_) == hipSuccess);
@@ -764,7 +764,7 @@ SpuleStatus NemoChonkEngine::save_snapshot(const NemoChonkSession& session,
         return d2h(c.k_fp16, kv) && d2h(c.v_fp16, kv) &&
                d2h(c.idx_fp16, static_cast<uint64_t>(rows) * cfg_.dsa_head_dim * sizeof(uint16_t));
     };
-    // Queued work on either stream must have written the state before it is copied.
+    // Queued work must have written the state before it is copied (index_stream_: see reserve_kv).
     bool ok = hipStreamSynchronize(stream_) == hipSuccess &&
               (aux_stream_ == nullptr || hipStreamSynchronize(aux_stream_) == hipSuccess);
     if (session.pos > 0u) {

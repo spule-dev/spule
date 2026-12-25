@@ -497,6 +497,25 @@ bool test_synth_moe(
         return false;
     }
 
+    // Two to four tokens are an MTP verify pass: each must get the same bits as alone.
+    bool same_bits = true;
+    if (bench_iters == 0 && T >= 2 && T <= 4) {
+        spule::kernels::Exl3MoeParams one = p;
+        one.num_tokens = 1;
+        std::vector<float> h_one(I);
+        for (int t = 0; t < T; ++t) {
+            one.d_input = d_x + static_cast<size_t>(t) * I;
+            one.d_expert_ids = d_ids + static_cast<size_t>(t) * top_k;
+            one.d_expert_weights = d_wts + static_cast<size_t>(t) * top_k;
+            same_bits &= spule::kernels::launch_exl3_moe(one, stream) == hipSuccess &&
+                         hipStreamSynchronize(stream) == hipSuccess &&
+                         hipMemcpy(h_one.data(), d_y, I * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess &&
+                         std::memcmp(h_one.data(), h_got.data() + static_cast<size_t>(t) * I,
+                                     I * sizeof(float)) == 0;
+        }
+        if (!same_bits) std::printf("FAIL %s T=%d: a token has other bits alone than in the group\n", label, T);
+    }
+
     double best_ms = 0.0;
     if (bench_iters > 0) {
         // Best of five batches; one batch stays far below a second of GPU time.
@@ -558,7 +577,7 @@ bool test_synth_moe(
     }
 
     const ErrorMetrics m = compare_vecs(h_got.data(), h_ref.data(), h_ref.size());
-    const bool ok = m.finite && (m.max_abs < 2e-2) && (m.cos > 0.9999);
+    const bool ok = m.finite && (m.max_abs < 2e-2) && (m.cos > 0.9999) && same_bits;
     std::printf(
         "%s %s I=%d H=%d E=%d K=%g..%g topk=%d T=%d shared_suh=%d max_abs=%.3e rel_l2=%.3e cos=%.8f\n",
         ok ? "PASS" : "FAIL",
@@ -952,7 +971,7 @@ int main(int argc, char** argv) {
         "synth_moe_b1_low_avg_t20", 256, 512, 128, std::vector<double>(128, 4), 4, 20, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
         "synth_moe_wmma_bm128_t160", 256, 512, 8, std::vector<double>(8, 4), 4, 160, 16.0f, 3.16f, stream);
-    // Fix-pass regression tests: Path B1 split2/nosplit/count=8, Path A nosplit, Path B2 BM=128
+    // Fix-pass regression tests: Path B1 split2/nosplit/count=8, Path A with 65 routes, Path B2 BM=128
     all_ok &= test_synth_moe(
         "synth_moe_b1_w2split2_t2", 256, 512, 8, std::vector<double>(8, 4), 4, 2, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
@@ -960,7 +979,7 @@ int main(int argc, char** argv) {
     all_ok &= test_synth_moe(
         "synth_moe_b1_count8_t8", 128, 256, 2, std::vector<double>(2, 4), 2, 8, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
-        "synth_moe_t1_nosplit", 256, 512, 70, std::vector<double>(70, 4), 65, 1, 16.0f, 3.16f, stream);
+        "synth_moe_t1_topk65", 256, 512, 70, std::vector<double>(70, 4), 65, 1, 16.0f, 3.16f, stream);
     all_ok &= test_synth_moe(
         "synth_moe_wmma_bm128_t210", 128, 256, 4, std::vector<double>(4, 4), 2, 210, 16.0f, 3.16f, stream);
     // M4.0.5 regression tests: Path B1 grid-stride (n_tasks > 24) and <Bits,4> no-split w2
@@ -1007,6 +1026,13 @@ int main(int argc, char** argv) {
                                      stream, shared, false, 3);
         }
     }
+    // One rank of two: Nano (I=768, H=2048) and Flash (I=1536, H=3584) take two w2 splits.
+    all_ok &= test_synth_moe(
+        "synth_moe_nano_rank_t1", 768, 2048, 16, std::vector<double>(16, 4), 10, 1, 16.0f, 3.16f, stream);
+    all_ok &= test_synth_moe(
+        "synth_moe_nano_rank_t3", 768, 2048, 16, std::vector<double>(16, 4), 10, 3, 16.0f, 3.16f, stream);
+    all_ok &= test_synth_moe(
+        "synth_moe_flash_rank_t4", 1536, 3584, 16, std::vector<double>(16, 3), 10, 4, 16.0f, 3.16f, stream);
     // Shapes that pick the other w2 variants: H = 4 * I splits the K walk (T=1 and T=4), H = I does not.
     for (const double k : {1.0, 1.5, 2.5, 3.5}) {
         for (const int tokens : {1, 4}) {

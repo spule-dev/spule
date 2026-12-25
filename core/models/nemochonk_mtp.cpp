@@ -479,7 +479,7 @@ bool NemoChonkEngine::forward_mtp_draft(
             err = "MTP DSA indexer Q layernorm failed";
             return finish(false);
         }
-        if (!run_idx_q_proj(mtp_.mqa, 1, err)) return finish(false);
+        if (!run_idx_q_proj(mtp_.mqa, 1, stream_, err)) return finish(false);
         if (!kernels::launch_f16_linear(mtp_.mqa.idx_wproj_f16, d_cur_, d_idx_w_,
                                         1, D, idx_h, false, stream_)) {
             err = "MTP DSA indexer weight projection failed";
@@ -499,7 +499,7 @@ bool NemoChonkEngine::forward_mtp_draft(
                   pos0, 1, idx_h, idx_d, stride, stream_, true);
         if (!sc_ok || !kernels::launch_indexer_select(
                           d_idx_scores_, d_topk_idx_, pos0, 1, mtp_topk, stride,
-                          stream_, d_radix_scratch_)) {
+                          stream_)) {
             err = "MTP DSA indexer score/select failed";
             return finish(false);
         }

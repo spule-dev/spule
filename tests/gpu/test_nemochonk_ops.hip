@@ -870,7 +870,8 @@ bool test_mqa_32_heads(uint64_t& rng) {
         {Path::Wmma, 0, 24, false},
         {Path::Wmma, 300, 16, false},
         {Path::Wmma, 2100, 4, false},
-        {Path::Generic, 60, 3, false},
+        {Path::Split, 60, 3, false},
+        {Path::Split, 3, 5, false},
     };
     for (const Case& c : cases) {
         const size_t row = static_cast<size_t>(heads) * head_dim;
@@ -942,6 +943,69 @@ bool test_mqa_32_heads(uint64_t& rng) {
     return true;
 }
 
+// A row of the decode attention must have the same bits alone and in a group of rows, or the MTP
+// drafts verified with a token would change the text.
+bool test_mqa_rows_same_bits(uint64_t& rng) {
+    const int head_dim = 256, kv_len = 2500, top_k = 2048, nt = MqaSplitScratch::kMaxTokens;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    std::vector<float> h_k(static_cast<size_t>(kv_len) * head_dim), h_v(h_k.size());
+    for (auto& x : h_k) x = rand_f32(rng, -0.5f, 0.5f);
+    for (auto& x : h_v) x = rand_f32(rng, -0.5f, 0.5f);
+    DevBuf<float> d_k, d_v, d_split;
+    DevBuf<uint16_t> d_kc16, d_vc16;
+    DevBuf<uint8_t> d_kvc8;
+    CHECK(d_k.upload(h_k) && d_v.upload(h_v) && d_split.alloc(MqaSplitScratch::Elems()));
+    CHECK(d_kc16.alloc(h_k.size()) && d_vc16.alloc(h_v.size()) &&
+          d_kvc8.alloc(static_cast<size_t>(kv_len) * kFp8KvRowBytes));
+    CHECK(launch_kv_cache_append_fp16(d_k.ptr, d_v.ptr, d_kc16.ptr, d_vc16.ptr, 0, kv_len, head_dim, nullptr));
+    CHECK(launch_kv_cache_append_fp8(d_k.ptr, d_v.ptr, d_kvc8.ptr, 0, kv_len, head_dim, nullptr));
+    MqaSplitScratch split_sc{d_split.ptr};
+
+    for (int heads : {8, 16, 32}) {
+        const size_t row = static_cast<size_t>(heads) * head_dim;
+        std::vector<float> h_q(static_cast<size_t>(nt) * row);
+        for (auto& x : h_q) x = rand_f32(rng, -8.0f, 8.0f);
+        DevBuf<float> d_q;
+        CHECK(d_q.upload(h_q));
+        for (int pos0 : {0, 60, 252, 1000, kv_len - nt}) {
+            const bool sparse = pos0 >= top_k;
+            std::vector<int32_t> h_idx(static_cast<size_t>(nt) * top_k);
+            for (int t = 0; t < nt; ++t) {
+                for (int k = 0; k < top_k; ++k) {
+                    h_idx[static_cast<size_t>(t) * top_k + k] = (k * 7 + t * 13) % (pos0 + t + 1);
+                }
+            }
+            DevBuf<int32_t> d_idx;
+            CHECK(d_idx.upload(h_idx));
+            for (bool fp8 : {false, true}) {
+                auto run = [&](int t0, int n, std::vector<float>& got) {
+                    DevBuf<float> d_out;
+                    const float* q = d_q.ptr + static_cast<size_t>(t0) * row;
+                    const int32_t* idx = sparse ? d_idx.ptr + static_cast<size_t>(t0) * top_k : nullptr;
+                    return d_out.alloc(static_cast<size_t>(n) * row) &&
+                           (fp8 ? launch_mqa_attention_fp8(q, d_kvc8.ptr, idx, d_out.ptr, pos0 + t0, n, heads,
+                                                           head_dim, top_k, scale, nullptr, &split_sc, true)
+                                : launch_mqa_attention(q, d_kc16.ptr, d_vc16.ptr, idx, d_out.ptr, pos0 + t0, n,
+                                                       heads, head_dim, top_k, scale, nullptr, false, &split_sc,
+                                                       true)) &&
+                           hipDeviceSynchronize() == hipSuccess && d_out.download(got);
+                };
+                std::vector<float> all, some;
+                CHECK(run(0, nt, all));
+                for (int n : {1, 2, 3, 4, 5}) {
+                    for (int t0 : {0, nt - n}) {
+                        CHECK(run(t0, n, some));
+                        CHECK(std::memcmp(some.data(), all.data() + static_cast<size_t>(t0) * row,
+                                          some.size() * sizeof(float)) == 0);
+                    }
+                }
+            }
+        }
+        std::printf("  mqa_split rows alone and in a group (heads=%d): same bits\n", heads);
+    }
+    return true;
+}
+
 // --bench-mqa: time per dispatch of the sparse prefill attention and per call of the decode attention,
 // 16 against 32 heads (top-k 2048, FP8 cache). N doubles; the run stops before a dispatch above about 250 ms.
 bool bench_mqa_heads() {
@@ -995,6 +1059,28 @@ bool bench_mqa_heads() {
         }
     }
     return true;
+}
+
+// Scores of one indexer row over keys [0, valid) of [valid, dim], in double precision. The WMMA
+// kernels take the query as FP16.
+std::vector<float> cpu_indexer_row(const float* q, const float* w, const std::vector<float>& keys, int valid,
+                                   int heads, int dim, bool q_fp16) {
+    std::vector<double> qd(static_cast<size_t>(heads) * dim);
+    for (size_t i = 0; i < qd.size(); ++i) qd[i] = q_fp16 ? f16_bits_to_f32(f32_to_f16_bits(q[i])) : q[i];
+    const double scale = 1.0 / std::sqrt(static_cast<double>(heads * dim));
+    std::vector<float> out(valid);
+    for (int j = 0; j < valid; ++j) {
+        double total = 0.0;
+        for (int h = 0; h < heads; ++h) {
+            double dot = 0.0;
+            for (int d = 0; d < dim; ++d) {
+                dot += qd[static_cast<size_t>(h) * dim + d] * keys[static_cast<size_t>(j) * dim + d];
+            }
+            if (dot > 0.0) total += dot * (w[h] * scale);
+        }
+        out[j] = static_cast<float>(total);
+    }
+    return out;
 }
 
 bool test_mqa_and_indexer() {
@@ -1089,9 +1175,6 @@ bool test_mqa_and_indexer() {
         auto v8_deq = cpu_dequant_kv_fp8(raw_kv8, kv_len, true);
         auto ik8_deq = cpu_dequant_idx_fp8(raw_ik8, kv_len);
 
-        DevBuf<RadixScratch> d_radix;
-        CHECK(d_radix.alloc(16));
-
         for (int nt : {1, 4, 16}) {
             const int pos0 = kv_len - nt;
             std::vector<float> h_q(static_cast<size_t>(nt) * n_heads * head_dim);
@@ -1109,42 +1192,28 @@ bool test_mqa_and_indexer() {
             CHECK(d_out.alloc(h_q.size()));
 
             // Verify indexer scores for tiled=false and tiled=true against dequantized CPU ref.
-            std::vector<float> ref_scores(static_cast<size_t>(nt) * kv_len, -FLT_MAX);
-            const double idx_scale = 1.0 / std::sqrt(static_cast<double>(idx_heads * idx_dim));
-            for (int t = 0; t < nt; ++t) {
-                for (int j = 0; j <= pos0 + t; ++j) {
-                    double total = 0.0;
-                    for (int h = 0; h < idx_heads; ++h) {
-                        double dot = 0.0;
-                        for (int d = 0; d < idx_dim; ++d) {
-                            dot += static_cast<double>(h_iq[(t * idx_heads + h) * idx_dim + d]) *
-                                   ik8_deq[static_cast<size_t>(j) * idx_dim + d];
-                        }
-                        if (dot > 0.0) total += dot * (h_iw[t * idx_heads + h] * idx_scale);
-                    }
-                    ref_scores[static_cast<size_t>(t) * kv_len + j] = static_cast<float>(total);
-                }
-            }
-
             std::vector<int32_t> selected_ids;
             for (bool tiled : {false, true}) {
                 CHECK(launch_indexer_scores_fp8(d_iq.ptr, d_iw.ptr, d_ikc8.ptr, d_scores.ptr,
                                                 pos0, nt, idx_heads, idx_dim, kv_len, nullptr, tiled));
-                CHECK(launch_indexer_select(d_scores.ptr, d_idx.ptr, pos0, nt, top_k, kv_len, nullptr, d_radix.ptr));
+                CHECK(launch_indexer_select(d_scores.ptr, d_idx.ptr, pos0, nt, top_k, kv_len, nullptr));
                 HIP_OK(hipDeviceSynchronize());
 
                 std::vector<float> got_scores;
                 CHECK(d_scores.download(got_scores) && d_idx.download(selected_ids));
                 double max_sc_diff = 0.0;
                 for (int t = 0; t < nt; ++t) {
+                    const std::vector<float> ref =
+                        cpu_indexer_row(&h_iq[static_cast<size_t>(t) * idx_heads * idx_dim],
+                                        &h_iw[static_cast<size_t>(t) * idx_heads], ik8_deq, pos0 + t + 1,
+                                        idx_heads, idx_dim, tiled);
                     for (int j = 0; j < kv_len; ++j) {
                         const float g = got_scores[static_cast<size_t>(t) * kv_len + j];
-                        const float r = ref_scores[static_cast<size_t>(t) * kv_len + j];
                         if (j > pos0 + t) {
                             CHECK(g == -FLT_MAX);
                         } else {
                             CHECK(std::isfinite(g));
-                            max_sc_diff = std::max(max_sc_diff, std::fabs(static_cast<double>(g) - r));
+                            max_sc_diff = std::max(max_sc_diff, std::fabs(static_cast<double>(g) - ref[j]));
                         }
                     }
                     // Verify selected top_k indices are valid, unique, and >= cutoff score.
@@ -1164,7 +1233,7 @@ bool test_mqa_and_indexer() {
                 }
                 std::printf("  indexer_fp8 (kv=%d, N=%d, tiled=%d): score_max_abs=%.3e topk_ok\n",
                             kv_len, nt, static_cast<int>(tiled), max_sc_diff);
-                CHECK(max_sc_diff < ((tiled && nt >= 5) ? 1e-2 : 1e-4));
+                CHECK(max_sc_diff < 1e-5);
             }
 
             // Sparse MQA FP8 (both Split-KV/WMMA path and fallback kernel)
@@ -1184,43 +1253,131 @@ bool test_mqa_and_indexer() {
         }
     }
 
-    // Part C: Exercise multi-block RadixScratch path (pos0 >= 8192) for N=1 and N=4
+    // Part C: selection against a CPU reference, order included: the positions above the top_k-th
+    // score, then the ones equal to it, both in index order; -1 behind rows that take everything.
     {
-        const int kv_len = 8256;
-        const int top_k = 2048;
-        for (int nt : {1, 4}) {
-            const int pos0 = kv_len - nt;
-            std::vector<float> h_scores(static_cast<size_t>(nt) * kv_len, -FLT_MAX);
-            for (int t = 0; t < nt; ++t) {
-                for (int j = 0; j <= pos0 + t; ++j) {
-                    h_scores[static_cast<size_t>(t) * kv_len + j] = rand_f32(rng, -5.0f, 5.0f);
+        auto ordered = [](float f) {
+            uint32_t u;
+            std::memcpy(&u, &f, 4);
+            return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+        };
+        struct Case { int pos0, nt, top_k; };
+        const Case cases[] = {{0, 4, 2048},    {2044, 8, 2048},  {2047, 1, 2048},   {2048, 1, 2048},
+                              {2049, 3, 2048}, {6000, 40, 2048}, {8255, 1, 2048},   {8252, 4, 2048},
+                              {20480, 2, 2048}, {48000, 3, 2048}, {131070, 2, 2048}, {5000, 2, 1},
+                              {5000, 2, 4999}};
+        for (const Case& c : cases) {
+            const int kv_len = c.pos0 + c.nt + 5;  // positions behind the row must not be selected
+            for (int mode = 0; mode < 6; ++mode) {
+                std::vector<float> h_scores(static_cast<size_t>(c.nt) * kv_len, FLT_MAX);
+                std::vector<int32_t> want;
+                for (int t = 0; t < c.nt; ++t) {
+                    const int valid = c.pos0 + t + 1;
+                    float* row = &h_scores[static_cast<size_t>(t) * kv_len];
+                    for (int j = 0; j < valid; ++j) {
+                        const float r = rand_f32(rng, -5.0f, 5.0f);
+                        row[j] = mode == 0   ? r
+                                 : mode == 1 ? std::floor(r * 4.0f) / 4.0f  // many ties
+                                 : mode == 2 ? (r > 4.8f ? r : 0.0f)        // almost all zero
+                                 : mode == 3 ? -std::fabs(r)
+                                             : (r > 0.0f ? 0.0f : -0.0f);
+                        if (mode == 5) {  // any bits: infinities, NaN, denormals
+                            const uint32_t u = static_cast<uint32_t>(rand_f32(rng, 0.0f, 65535.0f)) << 16 |
+                                               static_cast<uint32_t>(rand_f32(rng, 0.0f, 65535.0f));
+                            std::memcpy(&row[j], &u, 4);
+                        }
+                    }
+                    if (valid <= c.top_k) {
+                        for (int k = 0; k < c.top_k; ++k) want.push_back(k < valid ? k : -1);
+                        continue;
+                    }
+                    std::vector<uint32_t> keys(valid);
+                    for (int j = 0; j < valid; ++j) keys[j] = ordered(row[j]);
+                    std::vector<uint32_t> sorted = keys;
+                    std::nth_element(sorted.begin(), sorted.begin() + (c.top_k - 1), sorted.end(),
+                                     std::greater<uint32_t>());
+                    const uint32_t threshold = sorted[c.top_k - 1];
+                    const size_t end = want.size() + static_cast<size_t>(c.top_k);
+                    for (int j = 0; j < valid; ++j) {
+                        if (keys[j] > threshold) want.push_back(j);
+                    }
+                    for (int j = 0; j < valid && want.size() < end; ++j) {
+                        if (keys[j] == threshold) want.push_back(j);
+                    }
                 }
+                constexpr int32_t kCanary = 0x5A5A5A5A;  // nothing may be written behind the last row
+                want.insert(want.end(), 256, kCanary);
+                DevBuf<float> d_scores;
+                DevBuf<int32_t> d_idx;
+                CHECK(d_scores.upload(h_scores) && d_idx.upload(std::vector<int32_t>(want.size(), kCanary)));
+                CHECK(launch_indexer_select(d_scores.ptr, d_idx.ptr, c.pos0, c.nt, c.top_k, kv_len, nullptr));
+                HIP_OK(hipDeviceSynchronize());
+                std::vector<int32_t> got;
+                CHECK(d_idx.download(got));
+                CHECK(got == want);
             }
-            DevBuf<float> d_scores;
-            DevBuf<int32_t> d_idx;
-            DevBuf<RadixScratch> d_radix;
-            CHECK(d_scores.upload(h_scores) &&
-                  d_idx.alloc(static_cast<size_t>(nt) * top_k) &&
-                  d_radix.alloc(static_cast<size_t>(nt)));
-            CHECK(launch_indexer_select(d_scores.ptr, d_idx.ptr, pos0, nt, top_k, kv_len, nullptr, d_radix.ptr));
-            HIP_OK(hipDeviceSynchronize());
-            std::vector<int32_t> got_ids;
-            CHECK(d_idx.download(got_ids));
-            for (int t = 0; t < nt; ++t) {
-                std::vector<uint8_t> seen(kv_len, 0);
-                float min_sel = FLT_MAX;
-                for (int k = 0; k < top_k; ++k) {
-                    const int id = got_ids[static_cast<size_t>(t) * top_k + k];
-                    CHECK(id >= 0 && id <= pos0 + t && !seen[id]);
-                    seen[id] = 1;
-                    min_sel = std::min(min_sel, h_scores[static_cast<size_t>(t) * kv_len + id]);
-                }
-                for (int j = 0; j <= pos0 + t; ++j) {
-                    if (!seen[j]) CHECK(h_scores[static_cast<size_t>(t) * kv_len + j] <= min_sel);
-                }
-            }
-            std::printf("  indexer_select_multiblock_radix (pos0=%d, N=%d, topk=%d): ok\n", pos0, nt, top_k);
+            std::printf("  indexer_select (pos0=%d, N=%d, topk=%d): exact order ok\n", c.pos0, c.nt, c.top_k);
         }
+    }
+
+    // Part C2: an FP8 indexer row has the same score bits whether it is scored alone, with a few
+    // others or in a prompt batch, for every length of the key cache modulo a tile of 16 and for one
+    // and several tiles per wave.
+    for (int heads : {4, 8}) {
+        const int nt = 37;
+        double max_diff = 0.0;
+        for (int kv_len : {53, 2064, 24117}) {
+            const int pos0 = kv_len - nt;
+            std::vector<float> h_ik(static_cast<size_t>(kv_len) * idx_dim);
+            std::vector<float> h_iq(static_cast<size_t>(nt) * heads * idx_dim), h_iw(static_cast<size_t>(nt) * heads);
+            for (auto& x : h_ik) x = rand_f32(rng, -0.8f, 0.8f);
+            for (auto& x : h_iq) x = rand_f32(rng, -0.8f, 0.8f);
+            for (auto& x : h_iw) x = rand_f32(rng, -0.2f, 1.5f);
+            DevBuf<float> d_ik, d_iq, d_iw, d_all, d_few;
+            DevBuf<uint8_t> d_ikc8;
+            CHECK(d_ik.upload(h_ik) && d_iq.upload(h_iq) && d_iw.upload(h_iw) &&
+                  d_ikc8.alloc(static_cast<size_t>(kv_len) * kFp8IdxRowBytes) &&
+                  d_all.alloc(static_cast<size_t>(nt) * kv_len) && d_few.alloc(static_cast<size_t>(nt) * kv_len));
+            CHECK(launch_idx_cache_append_fp8(d_ik.ptr, d_ikc8.ptr, 0, kv_len, idx_dim, nullptr));
+            CHECK(launch_indexer_scores_fp8(d_iq.ptr, d_iw.ptr, d_ikc8.ptr, d_all.ptr, pos0, nt, heads, idx_dim,
+                                            kv_len, nullptr, true));
+            HIP_OK(hipDeviceSynchronize());
+            std::vector<float> all;
+            std::vector<uint8_t> raw;
+            CHECK(d_all.download(all) && d_ikc8.download(raw));
+            const std::vector<float> keys = cpu_dequant_idx_fp8(raw, kv_len);
+            for (int t : {0, 17, nt - 1}) {
+                const std::vector<float> ref =
+                    cpu_indexer_row(&h_iq[static_cast<size_t>(t) * heads * idx_dim],
+                                    &h_iw[static_cast<size_t>(t) * heads], keys, pos0 + t + 1, heads, idx_dim, true);
+                for (int j = 0; j <= pos0 + t; ++j) {
+                    max_diff = std::max(max_diff, std::fabs(static_cast<double>(
+                                                      all[static_cast<size_t>(t) * kv_len + j]) - ref[j]));
+                }
+            }
+            constexpr float kCanary = 12345.0f;
+            const std::vector<float> blank(d_few.count, kCanary);
+            for (int n : {1, 2, 3, 4, 5, 16}) {
+                for (int t0 : {0, 11, nt - n}) {
+                    const int stride = pos0 + t0 + n;
+                    CHECK(d_few.upload(blank));
+                    CHECK(launch_indexer_scores_fp8(d_iq.ptr + static_cast<size_t>(t0) * heads * idx_dim,
+                                                    d_iw.ptr + static_cast<size_t>(t0) * heads, d_ikc8.ptr,
+                                                    d_few.ptr, pos0 + t0, n, heads, idx_dim, stride, nullptr, true));
+                    HIP_OK(hipDeviceSynchronize());
+                    std::vector<float> few;
+                    CHECK(d_few.download(few));
+                    for (int t = 0; t < n; ++t) {
+                        CHECK(std::memcmp(&few[static_cast<size_t>(t) * stride],
+                                          &all[static_cast<size_t>(t0 + t) * kv_len],
+                                          static_cast<size_t>(stride) * sizeof(float)) == 0);
+                    }
+                    for (size_t i = static_cast<size_t>(n) * stride; i < few.size(); ++i) CHECK(few[i] == kCanary);
+                }
+            }
+        }
+        std::printf("  indexer_fp8 rows alone and in a batch (heads=%d): same bits, vs CPU %.3e\n", heads, max_diff);
+        CHECK(max_diff < 1e-5);
     }
 
     // Part D: TP=2 MQA n_heads=8 fastpaths (WMMA f16/fp8 prefill + split-KV f16/fp8 decode)
@@ -1290,7 +1447,7 @@ bool test_mqa_and_indexer() {
         }
     }
 
-    return test_mqa_32_heads(rng);
+    return test_mqa_32_heads(rng) && test_mqa_rows_same_bits(rng);
 }
 
 // ---------------- 6. Review Regression Stress Tests ----------------
@@ -1439,7 +1596,7 @@ bool test_review_regressions() {
         CHECK(launch_indexer_scores_fp8(d_iq_aligned.ptr, d_iw.ptr, d_ikc8.ptr, d_scores_aligned.ptr,
                                         pos0, 1, idx_heads, idx_dim, kv_len, nullptr, false));
         CHECK(launch_indexer_scores_fp8(d_iq_unaligned, d_iw.ptr, d_ikc8.ptr, d_scores_unaligned.ptr,
-                                        pos0, 1, idx_heads, idx_dim, kv_len, nullptr, false));
+                                        pos0, 1, idx_heads, idx_dim, kv_len, nullptr, true));
         HIP_OK(hipDeviceSynchronize());
 
         std::vector<float> s_ref, s_got;
@@ -1810,7 +1967,7 @@ bool test_review_regressions() {
         std::printf("  reg_mtp_fused_norms (vec4/scalar/nt4/d3075/d5120/aliases/overlaps/null): ok\n");
     }
 
-    // (10) M4.0: deterministic single-block indexer_select ordering across repeated runs
+    // (10) M4.0: deterministic indexer_select ordering across repeated runs
     {
         const int kv_len = 6396;
         const int top_k = 2048;
@@ -1827,7 +1984,7 @@ bool test_review_regressions() {
         CHECK(d_scores.upload(h_scores) && d_idx.alloc(static_cast<size_t>(nt) * top_k));
         std::vector<int32_t> ref_ids;
         for (int rep = 0; rep < 10; ++rep) {
-            CHECK(launch_indexer_select(d_scores.ptr, d_idx.ptr, pos0, nt, top_k, kv_len, nullptr, nullptr));
+            CHECK(launch_indexer_select(d_scores.ptr, d_idx.ptr, pos0, nt, top_k, kv_len, nullptr));
             HIP_OK(hipDeviceSynchronize());
             std::vector<int32_t> got_ids;
             CHECK(d_idx.download(got_ids));
@@ -2930,17 +3087,16 @@ bool test_flash_shapes() {
         std::vector<float> k16(raw16.size());
         for (size_t i = 0; i < raw16.size(); ++i) k16[i] = f16_bits_to_f32(raw16[i]);
         const std::vector<float> k8 = cpu_dequant_idx_fp8(raw8, kv_len);
-        for (int nt : {1, 2, 3, 8, 37}) {  // tile Queries 1/2/4, WMMA, grid.y > 1
+        for (int nt : {1, 2, 3, 8, 37}) {  // F16 tile Queries 1/2/4, WMMA, grid.y > 1
             const int pos0 = kv_len - nt;
             std::vector<float> h_q(static_cast<size_t>(nt) * heads * dim), h_w(static_cast<size_t>(nt) * heads);
             for (auto& x : h_q) x = rand_f32(rng, -0.8f, 0.8f);
             for (auto& x : h_w) x = rand_f32(rng, 0.2f, 1.5f);
             DevBuf<float> d_q, d_w, d_sc;
             CHECK(d_q.upload(h_q) && d_w.upload(h_w) && d_sc.alloc(static_cast<size_t>(nt) * kv_len));
-            const double scale = 1.0 / std::sqrt(static_cast<double>(heads * dim));
             for (int fp8 = 0; fp8 < 2; ++fp8) {
                 const std::vector<float>& keys = fp8 ? k8 : k16;
-                // tiled=false: generic kernel; tiled=true: the 8-head tile (N<5) / WMMA (N>=5) kernels.
+                // tiled=false: generic kernel; tiled=true: WMMA, for F16 keys only from N=5 on.
                 for (bool tiled : {false, true}) {
                     const bool ok = fp8
                         ? launch_indexer_scores_fp8(d_q.ptr, d_w.ptr, d_ikc8.ptr, d_sc.ptr, pos0, nt, heads, dim,
@@ -2952,26 +3108,21 @@ bool test_flash_shapes() {
                     std::vector<float> got;
                     CHECK(d_sc.download(got));
                     double max_diff = 0.0;
+                    const bool wmma = tiled && (fp8 || nt >= 5);
                     for (int t = 0; t < nt; ++t) {
+                        const std::vector<float> ref =
+                            cpu_indexer_row(&h_q[static_cast<size_t>(t) * heads * dim],
+                                            &h_w[static_cast<size_t>(t) * heads], keys, pos0 + t + 1, heads, dim, wmma);
                         for (int j = 0; j <= pos0 + t; ++j) {
-                            double total = 0.0;
-                            for (int h = 0; h < heads; ++h) {
-                                double dot = 0.0;
-                                for (int d = 0; d < dim; ++d) {
-                                    dot += static_cast<double>(h_q[(static_cast<size_t>(t) * heads + h) * dim + d]) *
-                                           keys[static_cast<size_t>(j) * dim + d];
-                                }
-                                if (dot > 0.0) total += dot * (h_w[static_cast<size_t>(t) * heads + h] * scale);
-                            }
                             const float g = got[static_cast<size_t>(t) * kv_len + j];
                             CHECK(std::isfinite(g));
-                            max_diff = std::max(max_diff, std::fabs(static_cast<double>(g) - total));
+                            max_diff = std::max(max_diff, std::fabs(static_cast<double>(g) - ref[j]));
                         }
                         for (int j = pos0 + t + 1; j < kv_len; ++j) {
                             CHECK(got[static_cast<size_t>(t) * kv_len + j] == -FLT_MAX);  // causal mask
                         }
                     }
-                    CHECK(max_diff < ((tiled && nt >= 5) ? 2e-3 : 1e-4));  // WMMA rounds q to FP16
+                    CHECK(max_diff < 1e-5);
                 }
             }
         }

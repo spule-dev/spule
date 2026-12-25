@@ -16,13 +16,14 @@
 namespace spule::models {
 using namespace detail;
 
-bool NemoChonkEngine::run_idx_q_proj(const MqaLayerWeights& w, int rows, std::string& err) {
+bool NemoChonkEngine::run_idx_q_proj(const MqaLayerWeights& w, int rows, hipStream_t s,
+                                     std::string& err) {
     const int D = static_cast<int>(cfg_.hidden_size);
     const int out = static_cast<int>(cfg_.dsa_n_heads * cfg_.dsa_head_dim);
     if (w.idx_wq_b) {
         return run_dense_exl3(w.idx_wq_b, d_tmp_d_, d_idx_q_, rows, D, out, err);
     }
-    if (!kernels::launch_f16_linear(w.idx_wq_b_f16, d_tmp_d_, d_idx_q_, rows, D, out, false, stream_)) {
+    if (!kernels::launch_f16_linear(w.idx_wq_b_f16, d_tmp_d_, d_idx_q_, rows, D, out, false, s)) {
         err = "indexer q projection (F16) failed";
         return false;
     }
@@ -381,33 +382,31 @@ bool NemoChonkEngine::run_dense_exl3_batch(const strix_weights* ws,
     return true;
 }
 
-bool NemoChonkEngine::launch_gdp_group(const TrunkLayer& L, int n_tokens, int d_model, int q_dim,
-                                       int k_dim, int v_dim, int g_dim, bool& launched,
-                                       std::string& err) {
+bool NemoChonkEngine::launch_dense_group(const strix_weights* ws, float* const* outs,
+                                         const int* out_dims, int count, const float* d_in,
+                                         int in_dim, int n_tokens, bool& launched,
+                                         std::string& err) {
+    constexpr int kMaxGroup = 4;
     launched = false;
-    if (!use_gdp_group_ || n_tokens < 1 || n_tokens > 4) return true;
-    strix_trellis::DeviceWeights dw[4]{};
-    if (!strix_trellis::get_device_weights(L.gdp.q_proj, dw[0]) ||
-        !strix_trellis::get_device_weights(L.gdp.k_proj, dw[1]) ||
-        !strix_trellis::get_device_weights(L.gdp.v_proj, dw[2]) ||
-        !strix_trellis::get_device_weights(L.gdp.o_gate_proj, dw[3])) {
-        return true;
-    }
-    const strix_trellis::DeviceWeights* wp[4] = {&dw[0], &dw[1], &dw[2], &dw[3]};
-    float* ys[4] = {d_q_, d_k_, d_v_, d_gate_};
+    if (!use_dense_group_ || count < 2 || count > kMaxGroup || n_tokens < 1 || n_tokens > 4) return true;
+    strix_trellis::DeviceWeights dw[kMaxGroup]{};
+    const strix_trellis::DeviceWeights* wp[kMaxGroup]{};
     // The grouped kernel trusts its operands: the shapes must match the scratch buffers they
     // write, and the outputs must not alias.
-    const int outs[4] = {q_dim, k_dim, v_dim, g_dim};
-    for (int i = 0; i < 4; ++i) {
-        if (dw[i].input != d_model || dw[i].output != outs[i] || !ys[i]) return true;
-        for (int j = 0; j < i; ++j) {
-            if (ys[j] == ys[i]) return true;
+    for (int i = 0; i < count; ++i) {
+        if (!strix_trellis::get_device_weights(ws[i], dw[i]) || dw[i].input != in_dim ||
+            dw[i].output != out_dims[i] || !outs[i]) {
+            return true;
         }
+        for (int j = 0; j < i; ++j) {
+            if (outs[j] == outs[i]) return true;
+        }
+        wp[i] = &dw[i];
     }
-    if (!strix_trellis::fused_both_group_eligible(wp, ys, 4, d_cur_, n_tokens)) return true;
-    const hipError_t rc = strix_trellis::launch_fused_both_group(wp, ys, 4, d_cur_, n_tokens, stream_);
+    if (!strix_trellis::fused_both_group_eligible(wp, outs, count, d_in, n_tokens)) return true;
+    const hipError_t rc = strix_trellis::launch_fused_both_group(wp, outs, count, d_in, n_tokens, stream_);
     if (rc != hipSuccess) {
-        err = std::string("grouped GDP projection failed: ") + hipGetErrorString(rc);
+        err = std::string("grouped projection failed: ") + hipGetErrorString(rc);
         return false;
     }
     launched = true;
@@ -435,9 +434,55 @@ bool NemoChonkEngine::all_reduce_pair_checked(float* a,
     return true;
 }
 
+bool NemoChonkEngine::routed_moe_on_aux(const TrunkLayer& L, int n_tokens) const noexcept {
+    return aux_stream_enabled() && L.spec.ffn == loader::FfnType::Moe && n_tokens >= 1 &&
+           n_tokens <= kMaxVerifyTokens;
+}
+
+bool NemoChonkEngine::launch_routed_up(const MoeLayerWeights& w, int n_tokens, float* d_out, float beta,
+                                       bool on_aux, std::string& err) {
+    const int D = static_cast<int>(cfg_.hidden_size);
+    const int routed_up_in = static_cast<int>(local_routed_up_in_);
+    const float* routed_src = d_latent_out_;
+    if (tp_size_ > 1u) {
+        if (!kernels::launch_rmsnorm_slice(
+                d_latent_out_, w.routed_norm, d_latent_shard_, n_tokens,
+                static_cast<int>(cfg_.moe_expert_latent_dim),
+                static_cast<int>(tp_rank_ * local_routed_up_in_), routed_up_in,
+                static_cast<float>(cfg_.rms_norm_eps), on_aux ? aux_stream_ : stream_)) {
+            err = "TP routed_expert_norm slice failed";
+            return false;
+        }
+        routed_src = d_latent_shard_;
+    }
+    return run_dense_exl3(w.routed_up, routed_src, d_out, n_tokens, routed_up_in, D, err, true, beta, on_aux);
+}
+
+bool NemoChonkEngine::launch_routed_tail(const MoeLayerWeights& w, int n_tokens, std::string& err) {
+    if (tp_size_ > 1u) {
+        // Both ranks must run their AllReduces in the same order and one at a time, so the latent
+        // sum waits for the one behind the mixer.
+        if (hipStreamWaitEvent(aux_stream_, ev_mixer_sent_, 0) != hipSuccess) {
+            err = "routed tail: waiting for the mixer AllReduce failed";
+            return false;
+        }
+        if (!all_reduce_pair_checked(d_latent_out_,
+                                     static_cast<size_t>(n_tokens) * cfg_.moe_expert_latent_dim,
+                                     nullptr, 0u, "trunk_moe_latent", err, true)) {
+            return false;
+        }
+    }
+    if (!launch_routed_up(w, n_tokens, d_routed_up_, 0.0f, true, err)) return false;
+    if (hipEventRecord(ev_join_, aux_stream_) != hipSuccess) {
+        err = "routed tail: join record failed";
+        return false;
+    }
+    return true;
+}
+
 bool NemoChonkEngine::run_trunk_layer_post_mixer(size_t il, int n_tokens, std::string& err,
                                                  bool routed_on_aux, bool* aux_joined,
-                                                 bool routed_ready) {
+                                                 bool routed_ready, PostMixerPart part) {
     const TrunkLayer& L = layers_[il];
     const int D = static_cast<int>(cfg_.hidden_size);
     const float rms_eps = static_cast<float>(cfg_.rms_norm_eps);
@@ -472,6 +517,10 @@ bool NemoChonkEngine::run_trunk_layer_post_mixer(size_t il, int n_tokens, std::s
         return true;
     };
 
+    if (part != PostMixerPart::kAll && !routed_on_aux) {
+        err = "only a layer with its routed experts on the aux stream can be cut at the join";
+        return false;
+    }
     if (L.spec.ffn == loader::FfnType::None) {
         prof_begin(PROF_EMBED_HC);
         const bool ok = write_and_prep_next(L.attn_mix, L.attn_write_w, il + 1);
@@ -479,15 +528,24 @@ bool NemoChonkEngine::run_trunk_layer_post_mixer(size_t il, int n_tokens, std::s
         return ok;
     }
 
-    prof_begin(PROF_EMBED_HC);
-    if (!kernels::launch_hc_write_read_rmsnorm(
+    if (part != PostMixerPart::kAfterJoin) {
+        if (routed_on_aux && tp_size_ > 1u && hipEventRecord(ev_mixer_sent_, stream_) != hipSuccess) {
+            err = "recording the end of the mixer AllReduce failed";
+            return false;
+        }
+        prof_begin(PROF_EMBED_HC);
+        const bool ok = kernels::launch_hc_write_read_rmsnorm(
             d_streams_, L.attn_mix, L.attn_write_w, d_upd_,
-            L.ffn_read_w, L.ffn_norm, d_cur_, n_tokens, D, rms_eps, stream_)) {
+            L.ffn_read_w, L.ffn_norm, d_cur_, n_tokens, D, rms_eps, stream_);
         prof_end();
-        err = "HC attn_write+ffn_read failed at layer " + std::to_string(il);
-        return false;
+        if (!ok) {
+            err = "HC attn_write+ffn_read failed at layer " + std::to_string(il);
+            return false;
+        }
+        // Behind the first kernel after the AllReduce, not before it: the first successor of a graph
+        // node keeps its queue, and stream_ is the one that has to stay on it.
+        if (routed_on_aux && !launch_routed_tail(L.moe, n_tokens, err)) return false;
     }
-    prof_end();
 
     if (L.spec.ffn == loader::FfnType::Dense) {
         prof_begin(PROF_DENSE_FFN);
@@ -513,60 +571,46 @@ bool NemoChonkEngine::run_trunk_layer_post_mixer(size_t il, int n_tokens, std::s
             return false;
         }
     } else if (routed_on_aux || routed_ready) {
-        // Routed MoE branch either ran concurrently on aux_stream_ (TP=1: ev_join_ recorded)
-        // or already finished + reduced d_latent_out_ (TP>1 coalesced ME layer).
-        const int latent = static_cast<int>(cfg_.moe_expert_latent_dim);
-        const int routed_up_in = static_cast<int>(local_routed_up_in_);
-        const int moe_h = static_cast<int>(local_moe_h_);
-        prof_begin(PROF_MOE_ROUTER_SHARED);
-        DensePrologue relu_pro{};
-        relu_pro.kind = strix_trellis::FusedInputPrologue::kReluSqr;
-        relu_pro.clamp = clamp_scale;
-        bool w2_fused = false;
-        if (!run_dense_exl3(L.moe.shared_w1, d_cur_, d_ffn_mid_, n_tokens, D, moe_h, err) ||
-            !run_dense_prologue(L.moe.shared_w2, d_ffn_mid_, d_upd_, n_tokens, moe_h, D, relu_pro,
-                                false, w2_fused, err) ||
-            (!w2_fused &&
-             (!kernels::launch_clamped_relu_sqr(
-                  d_ffn_mid_, d_ffn_mid_, static_cast<size_t>(n_tokens) * moe_h, clamp_scale, stream_) ||
-              !run_dense_exl3(L.moe.shared_w2, d_ffn_mid_, d_upd_, n_tokens, moe_h, D, err)))) {
-            prof_end();
-            if (err.empty()) err = "MoE shared expert failed";
-            return false;
-        }
-        if (routed_on_aux) {
-            if (hipStreamWaitEvent(stream_, ev_join_, 0) != hipSuccess) {
-                prof_end();
-                err = "GDP+MoE aux-stream join failed";
-                return false;
-            }
-            if (aux_joined) *aux_joined = true;
-        }
-        if (tp_size_ > 1u && !routed_ready) {
-            prof_end();
-            if (!all_reduce_pair_checked(d_latent_out_, static_cast<size_t>(n_tokens) * latent,
-                                         nullptr, 0u, "trunk_moe_latent", err)) {
-                return false;
-            }
+        if (part != PostMixerPart::kAfterJoin) {
+            const int moe_h = static_cast<int>(local_moe_h_);
+            DensePrologue relu_pro{};
+            relu_pro.kind = strix_trellis::FusedInputPrologue::kReluSqr;
+            relu_pro.clamp = clamp_scale;
+            bool w2_fused = false;
             prof_begin(PROF_MOE_ROUTER_SHARED);
-        }
-        const float* routed_src = d_latent_out_;
-        if (tp_size_ > 1u) {
-            if (!kernels::launch_rmsnorm_slice(
-                    d_latent_out_, L.moe.routed_norm, d_latent_shard_,
-                    n_tokens, latent, static_cast<int>(tp_rank_ * local_routed_up_in_),
-                    routed_up_in, rms_eps, stream_)) {
-                prof_end();
-                err = "TP routed_expert_norm slice failed";
+            const bool shared_ok =
+                run_dense_exl3(L.moe.shared_w1, d_cur_, d_ffn_mid_, n_tokens, D, moe_h, err) &&
+                run_dense_prologue(L.moe.shared_w2, d_ffn_mid_, d_upd_, n_tokens, moe_h, D, relu_pro,
+                                   false, w2_fused, err) &&
+                (w2_fused ||
+                 (kernels::launch_clamped_relu_sqr(
+                      d_ffn_mid_, d_ffn_mid_, static_cast<size_t>(n_tokens) * moe_h, clamp_scale,
+                      stream_) &&
+                  run_dense_exl3(L.moe.shared_w2, d_ffn_mid_, d_upd_, n_tokens, moe_h, D, err)));
+            prof_end();
+            if (!shared_ok) {
+                if (err.empty()) err = "MoE shared expert failed";
                 return false;
             }
-            routed_src = d_latent_shard_;
+            if (routed_on_aux) {
+                if (hipStreamWaitEvent(stream_, ev_join_, 0) != hipSuccess) {
+                    err = "MoE aux-stream join failed";
+                    return false;
+                }
+                if (aux_joined) *aux_joined = true;
+            }
         }
-        if (!run_dense_exl3(L.moe.routed_up, routed_src, d_upd_, n_tokens, routed_up_in, D, err, true, 1.0f)) {
-            prof_end();
+        if (part == PostMixerPart::kUntilJoin) return true;
+        prof_begin(PROF_MOE_ROUTER_SHARED);
+        const bool sum_ok =
+            routed_on_aux ? kernels::launch_add_f32(d_upd_, d_routed_up_, d_upd_,
+                                                    static_cast<size_t>(n_tokens) * D, stream_)
+                          : launch_routed_up(L.moe, n_tokens, d_upd_, 1.0f, false, err);
+        prof_end();
+        if (!sum_ok) {
+            if (err.empty()) err = "adding the routed experts to the shared expert failed";
             return false;
         }
-        prof_end();
         if (!all_reduce_pair_checked(d_upd_, static_cast<size_t>(n_tokens) * D,
                                      nullptr, 0u, "trunk_moe_out", err)) {
             return false;
@@ -647,7 +691,9 @@ bool NemoChonkEngine::run_trunk_segment(
         start_il = 0;
     } else {
         const size_t prev_mqa = mqa_layer_indices_[seg_idx - 1];
-        if (!run_trunk_layer_post_mixer(prev_mqa, n_tokens, err)) {
+        const bool joined = routed_moe_on_aux(layers_[prev_mqa], n_tokens);  // launch_mqa_moe_layer
+        if (!run_trunk_layer_post_mixer(prev_mqa, n_tokens, err, joined, nullptr, false,
+                                        joined ? PostMixerPart::kAfterJoin : PostMixerPart::kAll)) {
             return false;
         }
         start_il = prev_mqa + 1;
@@ -665,15 +711,15 @@ bool NemoChonkEngine::run_trunk_segment(
     }
     for (size_t il = start_il; il < end_il; ++il) {
         const TrunkLayer& L = layers_[il];
-        const bool use_aux = aux_stream_enabled() &&
-                             n_tokens >= 1 && n_tokens <= kMaxVerifyTokens;
-        const bool parallel_moe = use_aux && (L.spec.ffn == loader::FfnType::Moe);
-        const bool gdp_aux = use_aux && !parallel_moe;
+        const bool parallel_moe = routed_moe_on_aux(L, n_tokens);
+        const bool gdp_aux = aux_stream_enabled() && !parallel_moe && n_tokens >= 1 &&
+                             n_tokens <= kMaxVerifyTokens;
 
         AuxJoinGuard aux_guard{stream_, aux_stream_, ev_join_, false, false};
         if (parallel_moe) {
             // NemoChonk routed MoE reads pre-mixer d_shortcut_ (independent of GDP).
-            // Overlap the entire routed MoE branch on aux_stream_ with GDP + HC + shared expert on stream_.
+            // Overlap it on aux_stream_ with GDP + AllReduce + HC + shared expert on stream_; the
+            // post-mixer part launches its last steps and the join.
             if (hipEventRecord(ev_fork_, stream_) != hipSuccess ||
                 hipStreamWaitEvent(aux_stream_, ev_fork_, 0) != hipSuccess) {
                 err = "GDP+MoE aux-stream fork failed";
@@ -684,16 +730,14 @@ bool NemoChonkEngine::run_trunk_segment(
                                           tp_size_ == 1u)) {
                 return false;
             }
-            if (hipEventRecord(ev_join_, aux_stream_) != hipSuccess) {
-                err = "GDP+MoE aux-stream join record failed";
-                return false;
-            }
-            aux_guard.mark_recorded();
         }
 
         prof_begin(PROF_GDP_DENSE);
+        const strix_weights gdp_ws[4] = {L.gdp.q_proj, L.gdp.k_proj, L.gdp.v_proj, L.gdp.o_gate_proj};
+        float* const gdp_outs[4] = {d_q_, d_k_, d_v_, d_gate_};
+        const int gdp_dims[4] = {q_dim, k_dim, v_dim, g_dim};
         bool gdp_grouped = false;
-        if (!launch_gdp_group(L, n_tokens, D, q_dim, k_dim, v_dim, g_dim, gdp_grouped, err)) {
+        if (!launch_dense_group(gdp_ws, gdp_outs, gdp_dims, 4, d_cur_, D, n_tokens, gdp_grouped, err)) {
             prof_end();
             return false;
         }
@@ -851,10 +895,9 @@ bool NemoChonkEngine::run_trunk_segment(
 
         bool aux_joined = false;
         bool post_ok = false;
-        // When TP=2 runs routed MoE concurrently on aux_stream_ (parallel_moe), keep aux_stream_
-        // running across GDP o_proj's AllReduce, HC write/read, and shared_w1/w2 so the tail of
-        // routed MoE overlaps both the USB4 RDMA wait and the shared expert branch (late-join).
-        // When aux_stream_ is disabled (serial/profile), coalesce d_upd_ + d_latent_out_ instead.
+        // With the routed experts on aux_stream_ (parallel_moe) that stream keeps running across this
+        // AllReduce, HC write/read and the shared expert (late join). Without aux_stream_
+        // (serial/profile) TP=2 reduces d_upd_ and d_latent_out_ together instead.
         if (tp_size_ > 1u && L.spec.ffn == loader::FfnType::Moe && !parallel_moe) {
             if (!launch_moe_routed_branch(L.moe, d_shortcut_, n_tokens, L.moe_slot, false, err,
                                           false)) {
@@ -872,7 +915,7 @@ bool NemoChonkEngine::run_trunk_segment(
                                          nullptr, 0u, "trunk_gdp_o_proj", err)) {
                 return false;
             }
-            post_ok = run_trunk_layer_post_mixer(il, n_tokens, err, parallel_moe, &aux_joined, false);
+            post_ok = run_trunk_layer_post_mixer(il, n_tokens, err, parallel_moe, &aux_joined);
         }
         if (aux_joined) aux_guard.disarm();
         if (!post_ok) return false;
@@ -996,9 +1039,8 @@ bool NemoChonkEngine::ensure_decode_plans(int n_tokens, bool all_logits, std::st
 
     const bool aux_ok = aux_stream_enabled();
     for (const auto& L : layers_) {
-        const bool gdp_parallel_moe =
-            aux_ok && L.spec.mixer == loader::MixerType::Gdp && L.spec.ffn == loader::FfnType::Moe;
-        const bool gdp_aux = aux_ok && L.spec.mixer == loader::MixerType::Gdp && !gdp_parallel_moe;
+        const bool routed_on_aux = routed_moe_on_aux(L, n_tokens);
+        const bool gdp_aux = aux_ok && L.spec.mixer == loader::MixerType::Gdp && !routed_on_aux;
         if (L.spec.mixer == loader::MixerType::Gdp) {
             if (!ensure_plan(L.gdp.q_proj, d_cur_, d_q_, n_tokens, D, q_dim, 0.0f, gdp_aux) ||
                 !ensure_plan(L.gdp.k_proj, d_cur_, d_k_, n_tokens, D, k_dim, 0.0f, gdp_aux) ||
@@ -1008,7 +1050,7 @@ bool NemoChonkEngine::ensure_decode_plans(int n_tokens, bool all_logits, std::st
                 return false;
             }
         } else {
-            if (!ensure_plan(L.mqa.q_proj, d_cur_, d_mqa_q_, n_tokens, D, q_mqa, 0.0f, aux_ok) ||
+            if (!ensure_plan(L.mqa.q_proj, d_cur_, d_mqa_q_, n_tokens, D, q_mqa) ||
                 !ensure_plan(L.mqa.k_proj, d_cur_, d_mqa_k_, n_tokens, D, kv_mqa) ||
                 !ensure_plan(L.mqa.v_proj, d_cur_, d_mqa_v_, n_tokens, D, kv_mqa) ||
                 !ensure_plan(L.mqa.o_proj, d_mqa_out_, d_upd_, n_tokens, q_mqa, D) ||
@@ -1022,15 +1064,17 @@ bool NemoChonkEngine::ensure_decode_plans(int n_tokens, bool all_logits, std::st
                 return false;
             }
         } else if (L.spec.ffn == loader::FfnType::Moe) {
-            const bool coalesced_tp_me =
-                (tp_size_ > 1u && L.spec.mixer == loader::MixerType::Gdp);
-            const bool shared_on_aux = aux_ok && !gdp_parallel_moe && !coalesced_tp_me;
-            const float routed_up_beta = (aux_ok || coalesced_tp_me) ? 1.0f : 0.0f;
-            const float shared_w2_beta = (aux_ok || coalesced_tp_me) ? 0.0f : 1.0f;
-            if (!ensure_plan(L.moe.routed_down, d_shortcut_, d_latent_in_, n_tokens, D, latent, 0.0f, gdp_parallel_moe) ||
-                !ensure_plan(L.moe.routed_up, routed_up_src, d_upd_, n_tokens, routed_up_in, D, routed_up_beta) ||
-                !ensure_plan(L.moe.shared_w1, d_cur_, d_ffn_mid_, n_tokens, D, moe_h, 0.0f, shared_on_aux) ||
-                !ensure_plan(L.moe.shared_w2, d_ffn_mid_, d_upd_, n_tokens, moe_h, D, shared_w2_beta, shared_on_aux)) {
+            // Without the aux stream: TP>1 GDP layers have the routed branch ready before the shared
+            // expert (routed_ready), everything else goes through run_moe_block.
+            const bool routed_ready =
+                !routed_on_aux && tp_size_ > 1u && L.spec.mixer == loader::MixerType::Gdp;
+            const float shared_w2_beta = (routed_on_aux || routed_ready) ? 0.0f : 1.0f;
+            if (!ensure_plan(L.moe.routed_down, d_shortcut_, d_latent_in_, n_tokens, D, latent, 0.0f,
+                             routed_on_aux) ||
+                !ensure_plan(L.moe.routed_up, routed_up_src, routed_on_aux ? d_routed_up_ : d_upd_, n_tokens,
+                             routed_up_in, D, routed_ready ? 1.0f : 0.0f, routed_on_aux) ||
+                !ensure_plan(L.moe.shared_w1, d_cur_, d_ffn_mid_, n_tokens, D, moe_h) ||
+                !ensure_plan(L.moe.shared_w2, d_ffn_mid_, d_upd_, n_tokens, moe_h, D, shared_w2_beta)) {
                 return false;
             }
         }
@@ -1291,11 +1335,13 @@ bool NemoChonkEngine::forward_trunk_decode(
             }
         }
         if (s < mqa_layer_indices_.size()) {
-            const TrunkLayer& Lm = layers_[mqa_layer_indices_[s]];
-            if (!run_mqa_block(Lm.mqa, d_cur_, session.mqa_cache[Lm.mqa_slot],
-                               d_upd_, pos0, n_tokens, static_cast<int>(cfg_.dsa_topk), false, err)) {
-                return false;
-            }
+            const size_t il = mqa_layer_indices_[s];
+            const TrunkLayer& Lm = layers_[il];
+            const bool ok = routed_moe_on_aux(Lm, n_tokens)
+                ? launch_mqa_moe_layer(session, il, pos0, n_tokens, err)
+                : run_mqa_block(Lm.mqa, d_cur_, session.mqa_cache[Lm.mqa_slot], d_upd_, pos0, n_tokens,
+                                static_cast<int>(cfg_.dsa_topk), false, err);
+            if (!ok) return false;
         }
     }
     if (graph_compat) {
@@ -1310,6 +1356,120 @@ bool NemoChonkEngine::forward_trunk_decode(
     return true;
 }
 
+bool NemoChonkEngine::launch_mqa_moe_layer(NemoChonkSession& session, size_t il, int pos0,
+                                           int n_tokens, std::string& err) {
+    const TrunkLayer& L = layers_[il];
+    const MqaCacheBuf& cache = session.mqa_cache[L.mqa_slot];
+    const int top_k = static_cast<int>(cfg_.dsa_topk);
+    // Nothing writes d_shortcut_, the input of the routed branch, before the end of this layer.
+    if (hipEventRecord(ev_fork_, stream_) != hipSuccess ||
+        hipStreamWaitEvent(aux_stream_, ev_fork_, 0) != hipSuccess) {
+        err = "MQA+MoE aux-stream fork failed";
+        return false;
+    }
+    AuxJoinGuard aux_guard{stream_, aux_stream_, ev_join_, true, false};
+    AuxJoinGuard index_guard{stream_, index_stream_, ev_index_join_, false, false};
+    // Rows with more than top_k positions behind them need scores and a selection, a chain about as
+    // long as q/k/v that the attention waits for: it runs next to q/k/v, and the experts, which fill
+    // all wave slots, start behind it. (An EXL3 query projection shares its workspace with q/k/v.)
+    const bool index_split = index_stream_ != nullptr && pos0 + n_tokens > top_k && !L.mqa.idx_wq_b;
+    if (index_split) {
+        if (hipStreamWaitEvent(index_stream_, ev_fork_, 0) != hipSuccess) {
+            err = "MQA index-stream fork failed";
+            return false;
+        }
+        index_guard.active = true;
+        if (!launch_mqa_index(L.mqa, d_cur_, cache, pos0, n_tokens, top_k, false, index_stream_, err)) {
+            return false;
+        }
+        if (hipEventRecord(ev_index_join_, index_stream_) != hipSuccess) {
+            err = "MQA index-stream join record failed";
+            return false;
+        }
+        index_guard.mark_recorded();
+    }
+    if (!launch_moe_routed_branch(L.moe, d_shortcut_, n_tokens, L.moe_slot, true, err, tp_size_ == 1u,
+                                  index_split ? ev_index_join_ : nullptr) ||
+        !run_mqa_block(L.mqa, d_cur_, cache, d_upd_, pos0, n_tokens, top_k, false, err, false,
+                       index_split)) {
+        return false;
+    }
+    index_guard.disarm();
+    bool aux_joined = false;
+    const bool ok = run_trunk_layer_post_mixer(il, n_tokens, err, true, &aux_joined, false,
+                                               PostMixerPart::kUntilJoin);
+    if (aux_joined) aux_guard.disarm();
+    return ok;
+}
+
+// Rows with pos0 + t + 1 <= top_k attend to all causal keys densely; only the rows behind them
+// need the indexer's scores and its selection.
+static int mqa_dense_rows(int pos0, int n_tokens, int top_k) {
+    return (pos0 + n_tokens > top_k) ? std::max(0, std::min(n_tokens, top_k - pos0)) : n_tokens;
+}
+
+bool NemoChonkEngine::launch_mqa_index(const MqaLayerWeights& w, const float* d_x,
+                                       const MqaCacheBuf& cache, int pos0, int n_tokens, int top_k,
+                                       bool cache_only, hipStream_t s, std::string& err) {
+    const int D = static_cast<int>(cfg_.hidden_size);
+    const int idx_h = static_cast<int>(cfg_.dsa_n_heads);
+    const int idx_d = static_cast<int>(cfg_.dsa_head_dim);
+    const float dsa_eps = static_cast<float>(cfg_.dsa_norm_eps);
+    if (!kernels::launch_f16_linear(w.idx_wk_f16, d_x, d_idx_k_, n_tokens, D, idx_d, false, s) ||
+        !kernels::launch_layernorm(d_idx_k_, w.idx_k_norm_w, w.idx_k_norm_b, d_idx_k_,
+                                   n_tokens, idx_d, dsa_eps, s)) {
+        err = "indexer_wk / k_norm failed";
+        return false;
+    }
+    const bool appended =
+        kv_fp8_ ? kernels::launch_idx_cache_append_fp8(d_idx_k_, cache.idx_fp8, pos0, n_tokens, idx_d, s)
+                : kernels::launch_idx_cache_append_fp16(d_idx_k_, cache.idx_fp16, pos0, n_tokens, idx_d, s);
+    if (!appended) {
+        err = "indexer cache append failed";
+        return false;
+    }
+    const int dense_n = mqa_dense_rows(pos0, n_tokens, top_k);
+    const int sparse_n = n_tokens - dense_n;
+    if (cache_only || sparse_n <= 0) return true;
+
+    const int stride = pos0 + n_tokens;
+    const float* sx = d_x + static_cast<size_t>(dense_n) * D;
+    if (!kernels::launch_layernorm(sx, w.idx_q_in_norm_w, w.idx_q_in_norm_b, d_tmp_d_,
+                                   sparse_n, D, dsa_eps, s)) {
+        err = "DSA indexer Q layernorm failed";
+        return false;
+    }
+    if (!run_idx_q_proj(w, sparse_n, s, err)) return false;
+    if (!kernels::launch_f16_linear(w.idx_wproj_f16, sx, d_idx_w_, sparse_n, D, idx_h, false, s)) {
+        err = "DSA indexer weight projection failed";
+        return false;
+    }
+    if (static_cast<size_t>(stride) > idx_scores_cap_floats_ &&
+        !ensure_idx_scores_cap(static_cast<size_t>(stride), err)) {
+        return false;
+    }
+    // As many rows as the score buffer holds, in whole row groups of the scoring kernels (32 rows).
+    int rows_per_step = std::max(1, static_cast<int>(idx_scores_cap_floats_ / static_cast<size_t>(stride)));
+    if (rows_per_step >= 32) rows_per_step = std::min(kMaxIndexRows, rows_per_step & ~31);
+    for (int r0 = 0; r0 < sparse_n; r0 += rows_per_step) {
+        const int rc = std::min(rows_per_step, sparse_n - r0);
+        const float* rq = d_idx_q_ + static_cast<size_t>(r0) * idx_h * idx_d;
+        const float* rw = d_idx_w_ + static_cast<size_t>(r0) * idx_h;
+        int32_t* ridx = d_topk_idx_ + static_cast<size_t>(r0) * top_k;
+        const bool sc_ok = kv_fp8_
+            ? kernels::launch_indexer_scores_fp8(rq, rw, cache.idx_fp8, d_idx_scores_,
+                                                 pos0 + dense_n + r0, rc, idx_h, idx_d, stride, s, true)
+            : kernels::launch_indexer_scores(rq, rw, cache.idx_fp16, d_idx_scores_,
+                                             pos0 + dense_n + r0, rc, idx_h, idx_d, stride, s, true);
+        if (!sc_ok || !kernels::launch_indexer_select(d_idx_scores_, ridx, pos0 + dense_n + r0, rc,
+                                                      top_k, stride, s)) {
+            err = "DSA indexer score/select failed";
+            return false;
+        }
+    }
+    return true;
+}
+
 bool NemoChonkEngine::run_mqa_block(
     const MqaLayerWeights& w,
     const float* d_x,
@@ -1320,50 +1480,31 @@ bool NemoChonkEngine::run_mqa_block(
     int top_k,
     bool cache_only,
     std::string& err,
-    bool allow_aux,
-    bool skip_all_reduce) {
+    bool skip_all_reduce,
+    bool index_launched) {
     const int D = static_cast<int>(cfg_.hidden_size);
     const int n_heads = static_cast<int>(local_mqa_heads_);
     const int head_dim = static_cast<int>(cfg_.head_dim);
     const int q_dim = n_heads * head_dim;
     const int kv_dim = static_cast<int>(cfg_.num_key_value_heads) * head_dim;
-    const int idx_h = static_cast<int>(cfg_.dsa_n_heads);
-    const int idx_d = static_cast<int>(cfg_.dsa_head_dim);
-    const float rms_eps = static_cast<float>(cfg_.rms_norm_eps);
-    const float dsa_eps = static_cast<float>(cfg_.dsa_norm_eps);
     const float mqa_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-    (void)rms_eps;
 
-    const bool use_aux = allow_aux && !cache_only && aux_stream_enabled() &&
-                         n_tokens >= 1 && n_tokens <= kMaxVerifyTokens;
-    AuxJoinGuard aux_guard{stream_, aux_stream_, ev_join_, false, false};
-
+    const int dense_n = mqa_dense_rows(pos0, n_tokens, top_k);
+    const int sparse_n = n_tokens - dense_n;
     prof_begin(PROF_MQA_DENSE);
+    const strix_weights qkv_ws[3] = {w.q_proj, w.k_proj, w.v_proj};
+    float* const qkv_outs[3] = {d_mqa_q_, d_mqa_k_, d_mqa_v_};
+    const int qkv_dims[3] = {q_dim, kv_dim, kv_dim};
     bool q_computed = false;
-    if (use_aux) {
-        // Overlap q_proj (3072->4096) on aux_stream_ with k_proj, v_proj, idx_wk,
-        // cache appends, and DSA indexer on stream_.
-        if (hipEventRecord(ev_fork_, stream_) != hipSuccess ||
-            hipStreamWaitEvent(aux_stream_, ev_fork_, 0) != hipSuccess) {
-            prof_end();
-            err = "MQA aux-stream fork failed";
-            return false;
-        }
-        aux_guard.active = true;
-        if (!run_dense_exl3(w.q_proj, d_x, d_mqa_q_, n_tokens, D, q_dim, err, true, 0.0f, true) ||
-            hipEventRecord(ev_join_, aux_stream_) != hipSuccess) {
-            prof_end();
-            if (err.empty()) err = "MQA aux q_proj failed";
-            return false;
-        }
-        aux_guard.mark_recorded();
-        q_computed = true;
+    if (!cache_only &&
+        !launch_dense_group(qkv_ws, qkv_outs, qkv_dims, 3, d_x, D, n_tokens, q_computed, err)) {
+        prof_end();
+        return false;
     }
-    if (!cache_only && !use_aux && n_tokens >= 256) {
-        const strix_weights ws[3] = {w.q_proj, w.k_proj, w.v_proj};
-        float* outs[3] = {d_mqa_q_, d_mqa_k_, d_mqa_v_};
-        const int odims[3] = {q_dim, kv_dim, kv_dim};
-        if (!run_dense_exl3_batch(ws, outs, odims, 3, d_x, n_tokens, D, err)) {
+    if (q_computed) {
+        // All three ran as one grouped launch.
+    } else if (!cache_only && n_tokens >= 256) {
+        if (!run_dense_exl3_batch(qkv_ws, qkv_outs, qkv_dims, 3, d_x, n_tokens, D, err)) {
             prof_end();
             return false;
         }
@@ -1375,31 +1516,25 @@ bool NemoChonkEngine::run_mqa_block(
     }
     prof_end();
     prof_begin(PROF_MQA_IDX_ATTN);
-    if (!kernels::launch_f16_linear(w.idx_wk_f16, d_x, d_idx_k_, n_tokens, D, idx_d, false, stream_) ||
-        !kernels::launch_layernorm(d_idx_k_, w.idx_k_norm_w, w.idx_k_norm_b, d_idx_k_,
-                                   n_tokens, idx_d, dsa_eps, stream_)) {
-        prof_end();
-        err = "indexer_wk / k_norm failed";
-        return false;
-    }
     if (kv_fp8_) {
         if (!kernels::launch_kv_cache_append_fp8(d_mqa_k_, d_mqa_v_, cache.kv_fp8,
-                                                 pos0, n_tokens, head_dim, stream_) ||
-            !kernels::launch_idx_cache_append_fp8(d_idx_k_, cache.idx_fp8,
-                                                  pos0, n_tokens, idx_d, stream_)) {
+                                                 pos0, n_tokens, head_dim, stream_)) {
             prof_end();
-            err = "FP8 KV/indexer cache append failed";
+            err = "FP8 KV cache append failed";
             return false;
         }
     } else {
         if (!kernels::launch_kv_cache_append_fp16(d_mqa_k_, d_mqa_v_, cache.k_fp16, cache.v_fp16,
-                                                  pos0, n_tokens, head_dim, stream_) ||
-            !kernels::launch_idx_cache_append_fp16(d_idx_k_, cache.idx_fp16,
-                                                   pos0, n_tokens, idx_d, stream_)) {
+                                                  pos0, n_tokens, head_dim, stream_)) {
             prof_end();
-            err = "FP16 KV/indexer cache append failed";
+            err = "FP16 KV cache append failed";
             return false;
         }
+    }
+    if (!index_launched &&
+        !launch_mqa_index(w, d_x, cache, pos0, n_tokens, top_k, cache_only, stream_, err)) {
+        prof_end();
+        return false;
     }
     prof_end();
     if (cache_only) return true;
@@ -1413,70 +1548,12 @@ bool NemoChonkEngine::run_mqa_block(
         prof_end();
     }
 
+    if (index_launched && hipStreamWaitEvent(stream_, ev_index_join_, 0) != hipSuccess) {
+        err = "MQA index-stream join failed";
+        return false;
+    }
+
     prof_begin(PROF_MQA_IDX_ATTN);
-    const int stride = pos0 + n_tokens;
-    // Tokens with pos0 + t + 1 <= top_k attend to all causal keys densely; skip indexer
-    // projections/scoring/selection for that prefix and run sparse DSA only for the suffix.
-    const int dense_n = (stride > top_k) ? std::max(0, std::min(n_tokens, top_k - pos0)) : n_tokens;
-    const int sparse_n = n_tokens - dense_n;
-    if (sparse_n > 0) {
-        const float* sx = d_x + static_cast<size_t>(dense_n) * D;
-        if (!kernels::launch_layernorm(sx, w.idx_q_in_norm_w, w.idx_q_in_norm_b, d_tmp_d_,
-                                       sparse_n, D, dsa_eps, stream_)) {
-            prof_end();
-            err = "DSA indexer Q layernorm failed";
-            return false;
-        }
-        if (!run_idx_q_proj(w, sparse_n, err)) {
-            prof_end();
-            return false;
-        }
-        if (!kernels::launch_f16_linear(w.idx_wproj_f16, sx, d_idx_w_,
-                                        sparse_n, D, idx_h, false, stream_)) {
-            prof_end();
-            err = "DSA indexer weight projection failed";
-            return false;
-        }
-        if (static_cast<size_t>(stride) > idx_scores_cap_floats_) {
-            if (!ensure_idx_scores_cap(static_cast<size_t>(stride), err)) {
-                prof_end();
-                return false;
-            }
-        }
-        const int rows_per_step = std::min(
-            kMaxRadixRows,
-            std::max(1, static_cast<int>(idx_scores_cap_floats_ / static_cast<size_t>(stride))));
-        for (int r0 = 0; r0 < sparse_n; r0 += rows_per_step) {
-            const int rc = std::min(rows_per_step, sparse_n - r0);
-            const float* rq = d_idx_q_ + static_cast<size_t>(r0) * idx_h * idx_d;
-            const float* rw = d_idx_w_ + static_cast<size_t>(r0) * idx_h;
-            int32_t* ridx = d_topk_idx_ + static_cast<size_t>(r0) * top_k;
-            const bool sc_ok = kv_fp8_
-                ? kernels::launch_indexer_scores_fp8(
-                      rq, rw, cache.idx_fp8, d_idx_scores_,
-                      pos0 + dense_n + r0, rc, idx_h, idx_d, stride, stream_, true)
-                : kernels::launch_indexer_scores(
-                      rq, rw, cache.idx_fp16, d_idx_scores_,
-                      pos0 + dense_n + r0, rc, idx_h, idx_d, stride, stream_, true);
-            if (!sc_ok || !kernels::launch_indexer_select(
-                              d_idx_scores_, ridx, pos0 + dense_n + r0, rc, top_k, stride,
-                              stream_, d_radix_scratch_)) {
-                prof_end();
-                err = "DSA indexer score/select failed";
-                return false;
-            }
-        }
-    }
-
-    if (use_aux) {
-        if (hipStreamWaitEvent(stream_, ev_join_, 0) != hipSuccess) {
-            prof_end();
-            err = "MQA aux-stream join failed";
-            return false;
-        }
-        aux_guard.disarm();
-    }
-
     bool attn_ok = true;
     if (dense_n > 0) {
         attn_ok = kv_fp8_
@@ -1523,7 +1600,8 @@ bool NemoChonkEngine::launch_moe_routed_branch(
     int moe_slot,
     bool on_aux,
     std::string& err,
-    bool apply_routed_norm) {
+    bool apply_routed_norm,
+    hipEvent_t experts_after) {
     const int D = static_cast<int>(cfg_.hidden_size);
     const int E = static_cast<int>(cfg_.num_routed_experts);
     const int top_k = static_cast<int>(cfg_.num_experts_per_tok);
@@ -1565,6 +1643,10 @@ bool NemoChonkEngine::launch_moe_routed_branch(
     }
     if (!on_aux) prof_end();
 
+    if (experts_after && hipStreamWaitEvent(s, experts_after, 0) != hipSuccess) {
+        err = "holding the routed experts back failed";
+        return false;
+    }
     // Do NOT double-scale: launch_moe_route_topk already multiplied weights by routed_scale.
     if (!on_aux) prof_begin(PROF_MOE_ROUTED);
     kernels::Exl3MoeParams mp{};

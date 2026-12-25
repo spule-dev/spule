@@ -64,6 +64,10 @@ enum class ControlOp : uint32_t {
 // refuse each other at the handshake instead of failing on the first request that differs.
 constexpr uint32_t kControlWireVersion = 4u;
 
+// Bump when a kernel changes the bits of a result that every rank computes for itself: the indexer
+// (its scores pick the positions the heads of a rank attend to). Also part of the fingerprint.
+constexpr uint32_t kReplicatedKernelRevision = 2u;
+
 constexpr size_t kMaxTpImages = 64u;
 constexpr uint64_t kMaxPruneKeys = 1u << 20;
 constexpr uint64_t kMaxTpMultimodalBytes = 256ull * 1024ull * 1024ull;
@@ -187,6 +191,7 @@ uint64_t compute_tp_model_fingerprint(
     // Builds that differ in the C ABI (whose structs cross the wire) or the control format.
     fnv1a_val(h, static_cast<uint32_t>(SPULE_API_VERSION));
     fnv1a_val(h, kControlWireVersion);
+    fnv1a_val(h, kReplicatedKernelRevision);
     fnv1a_str(h, mcfg.model_type);
     fnv1a_str(h, mcfg.hybrid_layer_pattern);
     fnv1a_val(h, mcfg.vocab_size);
@@ -273,6 +278,8 @@ uint64_t compute_tp_model_fingerprint(
     // Parity dumps turn the DMB prefill off on the rank that dumps, which changes its collective
     // sequence; a dump on one node only would hang. The paths differ per node, so only presence.
     mix_env_present(h, "SPULE_DUMP_DIR");
+    // Other kernels for the replicated k/v projections of the attention.
+    mix_env_flag(h, "SPULE_NO_GDP_GROUP", false);
     // The 64 KiB fused GEMV selects other kernels for the replicated EXL3 indexer: a per-node
     // difference would make the ranks' top-k diverge. Hashed as the engine resolves it (default
     // on for Flash), so "1" and "true", or unset and the explicit default, still pair.

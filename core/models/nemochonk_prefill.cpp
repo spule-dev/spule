@@ -21,7 +21,9 @@ using namespace detail;
 
 namespace {
 
-constexpr size_t kMaxIdxScoresBytes = 64u * 1024u * 1024u;
+// The selection reads back what the scoring has just written: from about 20 MB on the matrix falls
+// out of the GPU's caches and a prompt row costs up to twice as much.
+constexpr size_t kMaxIdxScoresBytes = 16u * 1024u * 1024u;
 
 }  // namespace
 
@@ -490,7 +492,7 @@ bool NemoChonkEngine::forward_trunk_chunk(
         } else {
             if (!run_mqa_block(L.mqa, d_cur_, session.mqa_cache[L.mqa_slot],
                                d_upd_, pos0, n_tokens, static_cast<int>(cfg_.dsa_topk),
-                               false, err, false, tp_prefill_overlap)) {
+                               false, err, tp_prefill_overlap)) {
                 return false;
             }
         }
@@ -946,12 +948,11 @@ bool NemoChonkEngine::alloc_chunk_scratch(size_t N, std::string& err) {
         !alloc_dev(d_idx_k_, N * cfg_.dsa_head_dim, false, err) ||
         !alloc_dev(d_idx_w_, N * cfg_.dsa_n_heads, false, err) ||
         !alloc_dev(d_topk_idx_, N * std::max(cfg_.dsa_topk, cfg_.mtp_dsa_topk), false, err) ||
-        !alloc_dev(mqa_split_scratch_.buf, kernels::MqaSplitScratch::Elems(), false, err) ||
-        !alloc_dev(d_radix_scratch_, static_cast<size_t>(kMaxRadixRows), false, err)) {
+        !alloc_dev(mqa_split_scratch_.buf, kernels::MqaSplitScratch::Elems(), false, err)) {
         return false;
     }
 
-    // Indexer scores buffer capped at 64 MiB (sub-batched when larger).
+    // Indexer scores buffer, capped (launch_mqa_index goes in steps of the rows that fit).
     const size_t want_scores =
         std::min(kMaxIdxScoresBytes, N * static_cast<size_t>(max_context_) * sizeof(float));
     if (!ensure_idx_scores_cap(std::max<size_t>(1, want_scores / sizeof(float)), err)) {
@@ -1007,7 +1008,6 @@ void NemoChonkEngine::swap_chunk_bufs(ChunkBufs& b) noexcept {
     std::swap(d_idx_scores_, b.d_idx_scores);
     std::swap(idx_scores_cap_floats_, b.idx_scores_cap_floats);
     std::swap(mqa_split_scratch_, b.mqa_split_scratch);
-    std::swap(d_radix_scratch_, b.d_radix_scratch);
     std::swap(d_ffn_mid_, b.d_ffn_mid);
     std::swap(d_router_logits_, b.d_router_logits);
     std::swap(d_moe_ids_, b.d_moe_ids);
@@ -1120,7 +1120,7 @@ bool NemoChonkEngine::dmb_advance(DmbMicro& m, NemoChonkSession& session, std::s
                 if (!run_gdp_mixer_chunk(L, il, session, n, false, err, m.pos0)) return false;
             } else if (!run_mqa_block(L.mqa, d_cur_, session.mqa_cache[L.mqa_slot], d_upd_,
                                       m.pos0, n, static_cast<int>(cfg_.dsa_topk), false, err,
-                                      false, true)) {
+                                      true)) {
                 return false;
             }
             m.ar_a = d_upd_;

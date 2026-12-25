@@ -534,6 +534,9 @@ int test_tp_fingerprint_env() {
     SPULE_CHECK(dump_a != base);
     SPULE_CHECK(dump_a == dump_b);
     unsetenv("SPULE_DUMP_DIR");
+    setenv("SPULE_NO_GDP_GROUP", "1", 1);
+    SPULE_CHECK(base != spule::dist::compute_tp_model_fingerprint(cfg, mcfg));
+    unsetenv("SPULE_NO_GDP_GROUP");
     // Hashed as resolved: NemoChonk defaults to off, so "0" pairs with unset; "1" pairs with "true".
     setenv("SPULE_FUSED_BOTH_LDS64", "0", 1);
     const uint64_t lds0 = spule::dist::compute_tp_model_fingerprint(cfg, mcfg);
