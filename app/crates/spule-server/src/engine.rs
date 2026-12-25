@@ -46,6 +46,7 @@ use crate::backend::{
 use crate::cache::{realign_on, snapshot_point_safe, CacheHit, EntryKind, Evicted, PrefixCache};
 use crate::disk_cache::{decode_meta, encode_meta, snapshot_key, DiskHit, DiskIndex, SnapshotMeta};
 use crate::parse::{MarkerIds, OutputEvent, OutputParser};
+use crate::realign::TokenKind;
 use crate::stop::StopMatcher;
 use crate::template::strftime_utc;
 use crate::tokenizer::TextTokenizer;
@@ -2182,8 +2183,9 @@ impl<B: Backend> Worker<B> {
     }
 
     /// Rewrites the prompt where it spells a saved state's text with other tokens
-    /// (a reply the client sent back, tokenized anew), if that state then covers
-    /// more of the prompt than `hit`. Returns whether the prompt changed.
+    /// (a reply the client sent back, tokenized anew, its tool arguments maybe serialized
+    /// anew), if that state then covers more of the prompt than `hit`. Returns whether the
+    /// prompt changed.
     fn realign(
         &self,
         req: &mut GenerationRequest,
@@ -2204,7 +2206,11 @@ impl<B: Backend> Worker<B> {
             image_keys,
             covered,
             max_context,
-            |t| specials.is_special(t),
+            |t| match t {
+                t if self.markers.args == Some(t) => TokenKind::ArgsMarker,
+                t if specials.is_special(t) => TokenKind::Control,
+                _ => TokenKind::Text,
+            },
             |ids| {
                 budget.set(budget.get().checked_sub(ids.len())?);
                 self.tokenizer.decode(ids).ok()

@@ -21,7 +21,7 @@
 //! evictions come back as [`Evicted`] with their history.
 
 use crate::backend::ImageKey;
-use crate::realign::{realign, Realigned};
+use crate::realign::{realign, Realigned, TokenKind};
 
 /// What a saved state is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,10 +147,10 @@ impl<S> PrefixCache<S> {
         images: &[ImageKey],
         min_tokens: usize,
         max_len: usize,
-        is_control: impl Fn(u32) -> bool,
+        kind: impl Fn(u32) -> TokenKind,
         decode: impl Fn(&[u32]) -> Option<String>,
     ) -> Option<Realigned> {
-        realign_on(self.histories(), prompt, images, min_tokens, max_len, is_control, decode)
+        realign_on(self.histories(), prompt, images, min_tokens, max_len, kind, decode)
     }
 
     /// Every history with its last use (for realigning a prompt on them).
@@ -278,14 +278,14 @@ pub fn realign_on<'a>(
     images: &[ImageKey],
     min_tokens: usize,
     max_len: usize,
-    is_control: impl Fn(u32) -> bool,
+    kind: impl Fn(u32) -> TokenKind,
     decode: impl Fn(&[u32]) -> Option<String>,
 ) -> Option<Realigned> {
     let mut candidates: Vec<(&[u32], &[ImageKey], u64)> =
         histories.filter(|(tokens, _, _)| tokens.len() > min_tokens).collect();
     candidates.sort_by_key(|(tokens, _, last_used)| std::cmp::Reverse((tokens.len(), *last_used)));
     candidates.into_iter().find_map(|(tokens, entry_images, _)| {
-        let r = realign(tokens, prompt, &is_control, &decode)?;
+        let r = realign(tokens, prompt, &kind, &decode)?;
         if r.prompt.len() >= max_len {
             return None;
         }
@@ -415,18 +415,18 @@ mod tests {
                 })
                 .collect()
         };
-        let is_control = |t: u32| t < 10;
+        let kind = |t: u32| if t < 10 { TokenKind::Control } else { TokenKind::Text };
         let mut c: PrefixCache<&str> = PrefixCache::new(4);
         // The model wrote "ab" as "a" "b"; the prompt spells it "ab".
         c.insert(vec![1, 100, 101, 2], vec![], "short", Generation);
         c.insert(vec![1, 100, 101, 2, 3, 100, 101, 2], vec![], "long", Generation);
         let prompt = [1, 102, 2, 3, 102, 2, 4];
-        let r = c.realign(&prompt, &[], 0, 10, is_control, decode).unwrap();
+        let r = c.realign(&prompt, &[], 0, 10, kind, decode).unwrap();
         assert_eq!(r.prompt, [1, 100, 101, 2, 3, 100, 101, 2, 4]);
         // Realigned on the longer entry, the prompt would not fit 9 tokens.
-        let r = c.realign(&prompt, &[], 0, 9, is_control, decode).unwrap();
+        let r = c.realign(&prompt, &[], 0, 9, kind, decode).unwrap();
         assert_eq!(r.prompt, [1, 100, 101, 2, 3, 102, 2, 4]);
-        assert!(c.realign(&prompt, &[], 0, 8, is_control, decode).is_none());
+        assert!(c.realign(&prompt, &[], 0, 8, kind, decode).is_none());
     }
 
     #[test]

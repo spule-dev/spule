@@ -561,6 +561,35 @@ fn a_reply_sent_back_in_another_spelling_continues_the_saved_state() {
 }
 
 #[test]
+fn tool_arguments_serialized_anew_continue_the_saved_state() {
+    // The model puts spaces into its JSON; the client parses the arguments and sends them
+    // back without.
+    let r = rig(cfg(), |_| {}, |p| {
+        if p.ends_with("18 Grad") {
+            "Sonnig.".into()
+        } else {
+            "[THINK]Wetter.[/THINK][TOOL_CALLS]get[ARGS]{\"city\": \"Bad Ems\", \"days\": [1, 2]}".into()
+        }
+    });
+    let first = "<s>[INST]Wetter?[/INST]";
+    r.run(r.request(first));
+    let turn = |args: &str| {
+        format!("{first}[THINK]Wetter.[/THINK][TOOL_CALLS]get[ARGS]{args}</s>[TOOL_RESULTS]18 Grad[/TOOL_RESULTS]")
+    };
+    let as_written = r.tok.encode(&turn("{\"city\": \"Bad Ems\", \"days\": [1, 2]}")).unwrap();
+    let ev = r.run(r.request(&turn("{\"city\":\"Bad Ems\",\"days\":[1,2]}")));
+    assert_eq!(content(&ev), "Sonnig.");
+    // Only the tool result is prefilled, and the model sees the arguments as it wrote them.
+    let result_len = r.tok.encode("[TOOL_RESULTS]18 Grad[/TOOL_RESULTS]").unwrap().len();
+    assert_eq!(cached_tokens(&ev), as_written.len() - result_len);
+    assert_eq!(r.last_generation_input(), as_written);
+
+    // Other arguments are another conversation from there on.
+    let ev = r.run(r.request(&turn("{\"city\":\"BadEms\",\"days\":[1,2]}")));
+    assert!(cached_tokens(&ev) <= r.tok.encode(first).unwrap().len(), "{ev:?}");
+}
+
+#[test]
 fn a_respelled_reply_between_images_continues_the_saved_state() {
     use crate::backend::PreparedImage;
     use crate::vision::hash_rgb_image;
