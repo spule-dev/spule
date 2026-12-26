@@ -66,6 +66,44 @@ hf download turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 \
   --local-dir /path/to/nemochonk-exl3
 ```
 
+### Prepare a NemoChonk-Flash folder yourself
+
+The [Flash downloads in the README](../README.md#1-download) are ready to run. If you already have Mia-AiLab's original `3.0bpw` or `1.75bpw` files, add the missing parts to the same folder:
+
+```bash
+# Vision weights from the original model (17 GiB)
+hf download mistralai/NemoChonk-Flash-422B-A24B-Preview \
+  consolidated-00013-of-00013.safetensors \
+  --local-dir ~/models/nemochonk-flash
+
+# Chat template and defaults
+hf download turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 --revision sc_4.12bpw \
+  chat_template.jinja generation_config.json preprocessor_config.json \
+  --local-dir ~/models/nemochonk-flash
+
+# Convert the MTP layer to EXL3 (about 35 minutes, can be stopped and resumed)
+M=~/models/nemochonk-flash
+./build/rocm10/spule_exl3_quant encode --src $M/model-mtp.safetensors --out mtp-work --gpu
+./build/rocm10/spule_exl3_quant check  --src $M/model-mtp.safetensors --out mtp-work
+./build/rocm10/spule_exl3_quant merge  --src $M/model-mtp.safetensors --out mtp-work \
+  --file $M/model-mtp-exl3.safetensors
+```
+
+Then save this as `spule-model.json` in the folder:
+
+```json
+{
+  "dialect": "mistral_large5",
+  "params": "params.json",
+  "extra_sources": [
+    { "file": "consolidated-00013-of-00013.safetensors",
+      "include_prefixes": ["vision_encoder.", "patch_merger.", "pre_mm_projector_norm.", "vision_language_adapter."] },
+    { "file": "model-mtp-exl3.safetensors",
+      "include_prefixes": ["mtp_layers."] }
+  ]
+}
+```
+
 ## Tests
 
 ### CPU-only C++ tests

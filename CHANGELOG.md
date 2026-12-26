@@ -24,7 +24,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Documentation
 - **README:** It starts with the two supported models and the quants to download: turboderp's `sc_4.12bpw` for NemoChonk-Nano and Mia-AiLab's quants for NemoChonk-Flash, `3.0bpw` for two machines and `1.75bpw` for one. Every number names the quant it was measured with.
-- **NemoChonk-Flash setup:** One step-by-step guide from download to start, for one 128 GB machine (`TP=1`) and for two (`TP=2`).
+- **NemoChonk-Flash setup:** One download per variant contains everything, including Vision, the EXL3 MTP layer, the chat template and the manifest. The steps to prepare a folder from the original files moved to the development guide.
 
 ## [0.1.0] - 2026-12-24
 

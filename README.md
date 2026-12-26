@@ -18,8 +18,10 @@ Both models run on one or two 128 GB Strix Halo machines, with Vision and MTP sp
 | Model | Machines | Download | Size | Context | Setup |
 |---|---|---|---:|---:|---|
 | **NemoChonk-Nano-95B-A7B** | 1 or 2 | [turboderp, EXL3 `sc_4.12bpw`](https://huggingface.co/turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3/tree/sc_4.12bpw) | 49 GiB | 1M | [Quick start](#quick-start) (the installer can download it) |
-| **NemoChonk-Flash-422B-A24B** | 2 | [Mia-AiLab, EXL3 `3.0bpw`](https://huggingface.co/BeebroxAI/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw) (hosted by BeebroxAI) | 161 GiB | 256k | [Running NemoChonk-Flash](#running-nemochonk-flash) |
-| **NemoChonk-Flash-422B-A24B** | 1 | [Mia-AiLab, EXL3 `1.75bpw`](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw) | 101 GiB | 128k | [Running NemoChonk-Flash](#running-nemochonk-flash) |
+| **NemoChonk-Flash-422B-A24B** | 2 | [Mia-AiLab, EXL3 `3.0bpw`](https://huggingface.co/arnomatic/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw) | 169 GiB | 256k | [Running NemoChonk-Flash](#running-nemochonk-flash) |
+| **NemoChonk-Flash-422B-A24B** | 1 | [Mia-AiLab, EXL3 `1.75bpw`](https://huggingface.co/arnomatic/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw) | 110 GiB | 128k | [Running NemoChonk-Flash](#running-nemochonk-flash) |
+
+The Flash links are complete copies of [Mia-AiLab](https://huggingface.co/Mia-AiLab)'s quants, with the Vision, MTP and chat template files that `spule` needs already included.
 
 Original models by Mistral AI: [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview)
 
@@ -182,65 +184,31 @@ Check that `ibv_devices` lists the `usb4_rdma*` devices on both nodes before sta
 
 ## Running NemoChonk-Flash
 
-NemoChonk-Flash-422B runs on two 128 GB machines with the `3.0bpw` quant, or on one with the smaller `1.75bpw` quant. Both are by Mia-AiLab. The setup differs only in the first download.
+NemoChonk-Flash-422B runs on two 128 GB machines with the `3.0bpw` quant, or on one with the smaller `1.75bpw` quant. Both are by [Mia-AiLab](https://huggingface.co/Mia-AiLab). The downloads contain everything `spule` needs, including Vision, MTP and the chat template.
 
-**1. Download** everything into one folder, in this order.
+### 1. Download
 
-For **two machines**, start with [`3.0bpw`](https://huggingface.co/BeebroxAI/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw) (161 GiB, a copy of Mia-AiLab's files hosted by BeebroxAI; about 190 GiB of disk space per machine in total):
+For **two machines**, [`3.0bpw`](https://huggingface.co/arnomatic/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw) (169 GiB):
 
 ```bash
-hf download BeebroxAI/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw \
+hf download arnomatic/NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw \
   --local-dir ~/models/nemochonk-flash
 ```
 
-For **one machine**, start with [`1.75bpw`](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw) (101 GiB; about 130 GiB of disk space in total). It needs `spule` built from `main`, as the installer does; release `v0.1.0` cannot load it:
+For **one machine**, [`1.75bpw`](https://huggingface.co/arnomatic/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw) (110 GiB):
 
 ```bash
-hf download Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw \
+hf download arnomatic/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw \
   --local-dir ~/models/nemochonk-flash
 ```
 
-Then, for both, add the vision weights from Mistral's original and the tokenizer and chat template files:
+`1.75bpw` needs `spule` built from `main`, as the installer does. Release `v0.1.0` cannot load it.
 
-```bash
-hf download mistralai/NemoChonk-Flash-422B-A24B-Preview \
-  consolidated-00013-of-00013.safetensors \
-  --local-dir ~/models/nemochonk-flash
-
-hf download turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 --revision sc_4.12bpw \
-  chat_template.jinja generation_config.json preprocessor_config.json \
-  tokenizer.json tokenizer_config.json \
-  --local-dir ~/models/nemochonk-flash
-```
-
-**2. Convert the MTP layer to EXL3.** Run this once, in the `spule` source folder. It takes about 35 minutes and can be stopped and resumed. With ROCm 7.2.4, use `build/rocm7`:
-
-```bash
-M=~/models/nemochonk-flash
-./build/rocm10/spule_exl3_quant encode --src $M/model-mtp.safetensors --out mtp-work --gpu
-./build/rocm10/spule_exl3_quant check  --src $M/model-mtp.safetensors --out mtp-work
-./build/rocm10/spule_exl3_quant merge  --src $M/model-mtp.safetensors --out mtp-work \
-  --file $M/model-mtp-exl3.safetensors
-```
-
-**3. Save this as `spule-model.json`** in the model folder:
-
-```json
-{
-  "dialect": "mistral_large5",
-  "params": "params.json",
-  "extra_sources": [
-    { "file": "consolidated-00013-of-00013.safetensors",
-      "include_prefixes": ["vision_encoder.", "patch_merger.", "pre_mm_projector_norm.", "vision_language_adapter."] },
-    { "file": "model-mtp-exl3.safetensors",
-      "include_prefixes": ["mtp_layers."] }
-  ]
-}
-```
+### 2. Start
 
 <a id="flash-on-one-machine"></a>
 
-**4. Start on one machine** (`TP=1`, `1.75bpw`, 128k context):
+**On one machine** (`TP=1`, `1.75bpw`, 128k context):
 
 ```bash
 SPULE_PREFILL_CHUNK=2048 spule serve --model ~/models/nemochonk-flash \
@@ -251,7 +219,7 @@ SPULE_PREFILL_CHUNK=2048 spule serve --model ~/models/nemochonk-flash \
 
 This uses 107 GiB after loading and up to 111 GiB under load, so close other large programs first.
 
-**Or start on two machines** (`TP=2`, `3.0bpw`, 256k context). Copy the model folder to the second machine, then start the worker first:
+**On two machines** (`TP=2`, `3.0bpw`, 256k context). Copy the model folder to the second machine, then start the worker first:
 
 ```bash
 # Machine 2 (worker, rank 1):
@@ -265,7 +233,11 @@ spule serve --model ~/models/nemochonk-flash --host 127.0.0.1 --port 8102 \
   --disk-cache-dir ~/.cache/spule/snapshots-flash --disk-cache-max-gb 64
 ```
 
+### Good to know
+
 **Quality:** `1.75bpw` is compressed much more than `3.0bpw`, so expect more errors from it. In long German answers, `3.0bpw` occasionally puts in a single word in another script, and `1.75bpw` more English words. Both model pages list the measured loss against the original.
+
+**Mia-AiLab's original files:** If you already have them, [prepare the folder yourself](docs/development.md#prepare-a-nemochonk-flash-folder-yourself).
 
 **Switching between Nano and Flash:** Stop the leader first, then the worker, and start the other model. Use a separate `--disk-cache-dir` per model. With `--model-alias <id>` clients can keep one fixed model name.
 
