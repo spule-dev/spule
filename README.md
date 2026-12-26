@@ -13,6 +13,15 @@
 
 It targets both **single-box setups (`TP=1`)** and **2-node clusters (`TP=2`)** connected over USB4 RDMA (`libibverbs` / [`donnerkeule`](https://github.com/neuhaus/donnerkeule)).
 
+## Documentation
+
+- [Documentation index](docs/README.md)
+- [CLI reference](docs/cli.md) — commands, options, defaults, and environment variables
+- [HTTP API](docs/api.md) — requests, streaming, authentication, queues, and errors
+- [Architecture](docs/architecture.md) — Rust/C++ responsibilities and the C ABI
+- [Operation & troubleshooting](docs/troubleshooting.md) — diagnostics and recovery steps
+- [Development & testing](docs/development.md) — source builds, CPU/GPU tests, and parity checks
+
 ## Highlights
 
 - **Native EXL3 (`K=1..8`):** Loads Hugging Face EXL3 safetensors directly via `mmap` with on-the-fly expert-bank packing and custom zero-spill `gfx1151` Wave32 HIP kernels (ROCm 10.1 & ROCm 7.2.4). Routed experts may also use the half rates `K=1.5/2.5/3.5` (mul1), and experts of one layer may differ in rate; mixes up to `K=4` take the fast paths.
@@ -88,71 +97,7 @@ What it does, skipping whatever is already in place:
 
 Re-running is safe. Pass `--yes` together with `--role` for unattended runs, or `./install.sh --help` for all flags. Exit status `2` means the installer finished with manual follow-ups (reboot, re-login, or the peer node) listed at the end.
 
-<details>
-<summary><strong>Manual installation (build from source)</strong></summary>
-
-### Requirements
-
-- **Hardware / OS:** Linux x86-64 with AMD Strix Halo (`gfx1151`, RDNA 3.5 UMA)
-- **Build tools:** CMake `>= 3.24`, Ninja, C++20 compiler, Rust stable toolchain (`rustup`)
-- **ROCm:** ROCm 10.1 (`/opt/rocm/core-10.1`, recommended) or ROCm 7.2.4 (`/opt/rocm-7.2.4`)
-- **Optional (for `TP=2`):** `libibverbs-dev` + USB4 RDMA kernel driver ([`donnerkeule`](https://github.com/neuhaus/donnerkeule) / `thunderbolt_ibverbs`)
-
-On Ubuntu/Debian:
-
-```bash
-sudo apt install cmake ninja-build build-essential pkg-config libibverbs-dev
-```
-
-### 1. Clone and build the HIP core (`core/`)
-
-Choose the preset matching your installed ROCm toolchain (`rocm10` or `rocm7`):
-
-```bash
-git clone https://github.com/spule-dev/spule.git
-cd spule
-
-# ROCm 10.1 (/opt/rocm/core-10.1):
-cmake --preset rocm10
-cmake --build --preset rocm10
-
-# Or ROCm 7.2.4 (/opt/rocm-7.2.4):
-# cmake --preset rocm7
-# cmake --build --preset rocm7
-```
-
-> If your ROCm installation lives at a different prefix (e.g. `/opt/rocm`), configure directly without a preset:
-> `cmake -S . -B build/custom -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_HIP_ARCHITECTURES=gfx1151 -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm && cmake --build build/custom`
-
-### 2. Build the Rust CLI & server (`app/`)
-
-Point `SPULE_CORE_BUILD_DIR` at the C++ build directory from step 1. The binary embeds the ROCm `RUNPATH`, so no `LD_LIBRARY_PATH` is needed at runtime.
-
-```bash
-SPULE_CORE_BUILD_DIR=$PWD/build/rocm10 \
-  cargo build --manifest-path app/Cargo.toml --release
-
-# Verify GPU detection and HIP kernel execution:
-./app/target/release/spule inspect --hip-selftest
-```
-
-Optionally install the binary onto your `PATH`:
-
-```bash
-install -Dm755 app/target/release/spule ~/.local/bin/spule
-```
-
-### 3. Download an EXL3 checkpoint
-
-For example, `NemoChonk-Nano-95B-A7B-Preview` (`sc_4.12bpw`, ~49 GiB, includes MTP + Pixtral Vision):
-
-```bash
-hf download turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 \
-  --revision sc_4.12bpw \
-  --local-dir /path/to/nemochonk-exl3
-```
-
-</details>
+For a manual source build, see [Build from source](docs/development.md#build-from-source). The guide covers ROCm presets, the Rust CLI/server, checkpoint download, and self-tests.
 
 ---
 
@@ -385,104 +330,6 @@ On `7671c7e` (with the Q1S draft head): `31.0 tok/s` short German chat, `34.8 to
 | Multi-turn agent chat (cold → 2 tools / after tool / follow-up) | `11.5 s` / `0.55 s` / `0.44 s` | — |
 
 Memory per node: `84.7 GiB` weights + `7.3 GiB` workspace pool (rank 0); load about 160–200 s. Prefill on `TP=2` is bound by GPU compute and the per-layer AllReduce over USB4 (about 1.16 MB per token); with unequal nodes the slower one sets the pace.
-
-</details>
-
-<details>
-<summary><strong>Architecture &amp; Directory Layout</strong></summary>
-
-`spule` splits the system across a strict token-level C ABI (`core/include/spule_api.h`):
-
-```text
-spule/
-├── core/                      # Standalone C++20 + HIP engine (builds without Rust)
-│   ├── include/spule_api.h    # Token-level C ABI
-│   ├── loader/                # Safetensors mmap, HF config, EXL3 & expert-bank packer
-│   ├── kernels/               # strix-trellis, EXL3 MoE, embed, Q1s draft head, GDP, MQA/DSA, Vision, common ops
-│   ├── dist/                  # NoOpComm (TP=1) & libibverbs RDMA comm / control RPC (TP=2)
-│   ├── models/                # NemoChonk model graph, vision tower, fast sampling, snapshot store
-│   ├── engine/                # C ABI implementation
-│   └── bench/                 # Standalone spule_core_bench CLI
-├── app/                       # Thin Rust workspace
-│   └── crates/
-│       ├── spule-ffi/         # Safe Rust bindings to spule_api.h
-│       ├── spule-server/      # axum OpenAI HTTP/SSE server, minijinja templates, tokenizer, vision prep, prefix/disk cache
-│       └── spule-cli/         # spule serve | worker | bench | inspect
-├── install.sh                 # Interactive Strix Halo installer (TP=1 and TP=2)
-├── tools/exl3_quant/          # GPU/CPU EXL3 requantizer for Flash MTP
-└── tests/                     # CPU, GPU, RDMA, and offline installer tests
-```
-
-- **Strict FFI boundary:** Rust never touches GPU pointers, streams, or RDMA handles.
-- **Single source of truth:** `core/` reads model weights and owns GPU/RDMA state; `app/` handles HTTP, tokenization, chat templates, tool-call/reasoning parsing, image preprocessing, and prefix-cache scheduling.
-
-</details>
-
-<details>
-<summary><strong>CLI &amp; Server Reference</strong></summary>
-
-#### Subcommands
-
-- `spule inspect [--hip-selftest] [--model <dir>]` — check ABI version, GPU/RDMA capabilities, and optionally open a model.
-- `spule serve --model <dir> [options]` — start the OpenAI-compatible HTTP server.
-- `spule worker --model <dir> --rdma-peer :29500 [options]` — run the rank-1 RDMA worker for `TP=2` (`:29500` listens on every interface, `<ip>:29500` on one; the port is unauthenticated).
-- `spule bench --model <dir> [options]` — run cold/warm/repeat benchmarks through the serving path without HTTP.
-
-#### Common `spule serve` flags
-
-| Flag | Default | Description |
-|---|---:|---|
-| `--host` / `--port` | `127.0.0.1` / `8102` | Bind address and port (loopback by default) |
-| `--served-model-name` | derived from dir | Model ID returned by `/v1/models` |
-| `--model-alias` | none | Extra model ID `/v1/models` also lists (repeatable), e.g. a fixed name clients keep when the model behind the server changes |
-| `--max-context` | `32768` | Maximum context length (grows on demand up to this limit) |
-| `--mtp-drafts` | `3` | MTP draft tokens per decode step (`0` disables MTP) |
-| `--kv-fp16` | off (`FP8`) | Use FP16 KV/indexer cache instead of native FP8 |
-| `--no-vision` | off | Skip loading the vision tower |
-| `--prefix-cache-slots` | `8` | In-memory prefix-cache slots (`0` disables) |
-| `--prefix-cache-max-gb` / `--memory-reserve-gb` | `12` / `6` | Most GiB the saved states may hold (`0`: no limit), and GiB to leave free for the rest of the machine: older states go (to disk, if enabled) when either is exceeded, all but the last used one. With `TP=2` the reserve watches the leader's machine only. A state of a long conversation takes over 1 GiB |
-| `--prefix-block` / `--prefix-fine-block` | `4096` / `256` | Coarse and near-end snapshot block sizes |
-| `--disk-cache-dir` / `--disk-cache-max-gb` | off / `32` | Persistent NVMe L2 prefix cache directory and GiB budget |
-| `--max-active` | `4` | Requests computed at the same time, time-sliced step by step (`1` serves them one after the other) |
-| `--queue` / `--max-queue-wait` | `16` / `300` | Requests that may wait beyond `--max-active`, and seconds one may wait before a `503 queue_timeout` (`0`: no limit) |
-| `--prefill-slice` | `2048` (Flash), `4096` | Prompt tokens prefilled per step, alone or not (other requests stall for one slice; up to twice as long at the end of a prompt or before a snapshot point) |
-| `--reasoning-effort` | template default | Default `reasoning_effort` when omitted by requests |
-| `--world-size` / `--rdma-peer` / `--rdma-rails` | `1` / none / `0` | Enable `TP=2` over RDMA (`--world-size 2 --rdma-peer host:29500`) |
-| `--api-key` / `--allow-origin` | none | Optional Bearer auth (or `SPULE_API_KEY` in the environment; the service set up by `install.sh` reads it from `~/.config/spule/env`) and CORS origins |
-
-#### HTTP Endpoints
-
-- `POST /v1/chat/completions` — streaming (`text/event-stream` with `usage` and `timings`) and non-streaming; supports `tools`, `reasoning_effort`, `reasoning_content`, `stop`, and `image_url` (`data:image/...;base64,...`, PNG/JPEG/WebP, EXIF orientation, RGBA-over-white compositing).
-- `GET /v1/models` — lists the loaded model.
-- `GET /health` — returns `200 {"status":"ok", ...}` when ready (including `active`, `queued`, `max_active`), `503 {"status":"loading"}` while loading.
-- `GET /v1/queue` — the running requests (phase, progress) and the waiting ones (position, rough `eta_s`).
-
-Several requests share the GPU by time-slicing: each step decodes one request or prefills one slice of a prompt, so a chat never waits for an agent's long generation to end (throughput is shared, not added; there is no batched decode). Requests sent with the header `x-spule-priority: background` (aliases `low`, `batch`; `interactive`, `normal` and `high` mean the default) or with `"service_tier": "flex"` get a third of the GPU share of interactive ones and queue behind them; any other `service_tier` counts as interactive. A streamed request that has to wait hears its position: the header `x-spule-queue-position` and SSE comments `: queued position=N eta_s=S` (a non-streamed one just waits). A full queue answers `503 queue_full` with an estimated `Retry-After`. A request that waits longer than `--max-queue-wait` fails with `queue_timeout`: a non-streamed one as `503` with `Retry-After`, a streamed one, whose `200` is already sent, as an SSE error event.
-
-Sampling defaults (`temperature`, `top_p`, `min_p`, etc.) are loaded automatically from the checkpoint's `generation_config.json` when omitted by the client.
-
-</details>
-
-<details>
-<summary><strong>Testing &amp; Verification</strong></summary>
-
-```bash
-# C++ / HIP tests
-ctest --preset rocm10 --output-on-failure
-
-# Rust unit, template, server, and FFI tests + Clippy
-SPULE_CORE_BUILD_DIR=$PWD/build/rocm10 cargo test --manifest-path app/Cargo.toml
-SPULE_CORE_BUILD_DIR=$PWD/build/rocm10 cargo clippy --manifest-path app/Cargo.toml --all-targets -- -D warnings
-
-# Offline installer test suite (57 stubbed cases, touches nothing on host)
-./tests/installer/test_install.sh
-
-# Core model parity check (prefix fork + exact MTP verification)
-./build/rocm10/spule_core_bench \
-  --run-model /path/to/nemochonk-exl3 \
-  --prompt-tokens "1,3,2048,4096,1234,5678,9012,3456,7890,2345,6789,1111,2222,3333,4444,5555" \
-  --max-tokens 64 --mtp 3 --verify-mtp --test-fork
-```
 
 </details>
 
