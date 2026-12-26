@@ -440,6 +440,7 @@ spule/
 | `--kv-fp16` | off (`FP8`) | Use FP16 KV/indexer cache instead of native FP8 |
 | `--no-vision` | off | Skip loading the vision tower |
 | `--prefix-cache-slots` | `8` | In-memory prefix-cache slots (`0` disables) |
+| `--prefix-cache-max-gb` / `--memory-reserve-gb` | `12` / `6` | Most GiB the saved states may hold (`0`: no limit), and GiB to leave free for the rest of the machine: older states go (to disk, if enabled) when either is exceeded, all but the last used one. With `TP=2` the reserve watches the leader's machine only. A state of a long conversation takes over 1 GiB |
 | `--prefix-block` / `--prefix-fine-block` | `4096` / `256` | Coarse and near-end snapshot block sizes |
 | `--disk-cache-dir` / `--disk-cache-max-gb` | off / `32` | Persistent NVMe L2 prefix cache directory and GiB budget |
 | `--max-active` | `4` | Requests computed at the same time, time-sliced step by step (`1` serves them one after the other) |

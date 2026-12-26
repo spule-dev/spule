@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
 
 pub const SPULE_API_VERSION_MAJOR: u32 = 0;
-pub const SPULE_API_VERSION_MINOR: u32 = 5;
+pub const SPULE_API_VERSION_MINOR: u32 = 6;
 pub const SPULE_API_VERSION_PATCH: u32 = 0;
 pub const SPULE_API_VERSION: u32 =
     (SPULE_API_VERSION_MAJOR << 16) | (SPULE_API_VERSION_MINOR << 8) | SPULE_API_VERSION_PATCH;
@@ -259,6 +259,11 @@ extern "C" {
         out: *mut *mut SpuleSession,
     ) -> i32;
     pub fn spule_session_ready(session: *const SpuleSession) -> i32;
+    pub fn spule_session_bytes(session: *const SpuleSession) -> u64;
+    pub fn spule_state_bytes(engine: *const SpuleEngine, n_tokens: usize) -> u64;
+    pub fn spule_release_unused(engine: *mut SpuleEngine);
+    pub fn spule_snapshot_pending_bytes(engine: *const SpuleEngine) -> u64;
+    pub fn spule_snapshot_room_bytes(engine: *const SpuleEngine) -> u64;
 
     pub fn spule_session_save(
         session: *const SpuleSession,
@@ -544,6 +549,30 @@ impl Engine {
         })
     }
 
+    /// Device memory a session at `n_tokens` tokens occupies on this rank.
+    pub fn state_bytes(&self, n_tokens: usize) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { spule_state_bytes(guard.ptr.as_ptr(), n_tokens) }
+    }
+
+    /// Frees buffers parked for the next session (see `spule_release_unused`).
+    pub fn release_unused(&self) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { spule_release_unused(guard.ptr.as_ptr()) }
+    }
+
+    /// Host memory held by snapshots still being written on this rank.
+    pub fn snapshot_pending_bytes(&self) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { spule_snapshot_pending_bytes(guard.ptr.as_ptr()) }
+    }
+
+    /// How many more bytes of snapshots may wait to be written on this rank now.
+    pub fn snapshot_room_bytes(&self) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { spule_snapshot_room_bytes(guard.ptr.as_ptr()) }
+    }
+
     pub fn create_session(&self) -> Result<Session, Status> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: *mut SpuleSession = ptr::null_mut();
@@ -655,6 +684,12 @@ impl Session {
     pub fn ready(&self) -> bool {
         let _guard = self.engine.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { spule_session_ready(self.ptr.as_ptr()) != 0 }
+    }
+
+    /// Device memory this session's buffers occupy on this rank.
+    pub fn bytes(&self) -> u64 {
+        let _guard = self.engine.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { spule_session_bytes(self.ptr.as_ptr()) }
     }
 
     /// Writes this session's state as snapshot `key` (in the background); returns the size of

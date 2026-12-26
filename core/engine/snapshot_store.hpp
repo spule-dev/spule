@@ -126,6 +126,10 @@ public:
     // Waits until every queued write has finished.
     void drain();
     [[nodiscard]] uint64_t failed_writes() const noexcept;
+    // Payload bytes claimed and not written yet.
+    [[nodiscard]] uint64_t pending_bytes() const noexcept;
+    // Payload bytes that can still be claimed.
+    [[nodiscard]] uint64_t room_bytes() const noexcept;
 
     // Deletes every snapshot file whose key is not in keep[0..n) (n keys of kSnapshotKeyBytes)
     // and every leftover temporary file, without waiting for pending writes: a queued write of

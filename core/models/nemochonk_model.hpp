@@ -254,6 +254,14 @@ public:
         SnapshotInfo peer;
     };
     [[nodiscard]] bool has_snapshot_store() const noexcept { return snapshot_store_ != nullptr; }
+    // Host memory held by snapshots not written yet.
+    [[nodiscard]] uint64_t snapshot_pending_bytes() const noexcept {
+        return snapshot_store_ ? snapshot_store_->pending_bytes() : 0u;
+    }
+    // How much more the snapshot store takes now.
+    [[nodiscard]] uint64_t snapshot_room_bytes() const noexcept {
+        return snapshot_store_ ? snapshot_store_->room_bytes() : 0u;
+    }
     // Model, layout and rank identity a snapshot file must carry to load here.
     [[nodiscard]] uint64_t snapshot_fingerprint() const noexcept;
     // Copies the session's state to host memory (on the engine stream) and queues the write.
@@ -297,6 +305,8 @@ public:
     [[nodiscard]] uint32_t kv_round_rows(uint32_t needed) const noexcept;
     // Rows create_session (pos 0) and fork_session (the source's position) allocate.
     [[nodiscard]] uint32_t kv_initial_rows(uint32_t pos) const noexcept;
+    // Device memory of a session whose KV caches hold `rows` rows.
+    [[nodiscard]] uint64_t session_bytes(uint32_t rows) const noexcept;
     // Grows the session's KV caches to at least `rows` (capped at max_context).
     SpuleStatus reserve_kv(NemoChonkSession& session, uint32_t rows, std::string& err);
 

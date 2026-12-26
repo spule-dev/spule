@@ -181,6 +181,11 @@ mod tests {
         assert!(!nv_args.engine.engine_config().enable_vision);
         assert!(nv_args.disk_cache_dir.is_none());
         assert_eq!(serve::disk_cache_bytes(&nv_args), Ok(0));
+        assert_eq!((nv_args.prefix_cache_max_gb, nv_args.memory_reserve_gb), (12.0, 6.0));
+        assert_eq!(serve::gib_bytes("--x", 0.5), Ok(1 << 29));
+        assert_eq!(serve::gib_bytes("--x", 0.0), Ok(0));
+        assert!(serve::gib_bytes("--x", -1.0).is_err());
+        assert!(serve::gib_bytes("--x", f64::NAN).is_err());
 
         let cli_disk = Cli::try_parse_from([
             "spule",

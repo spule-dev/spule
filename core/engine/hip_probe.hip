@@ -84,6 +84,9 @@ SpuleStatus hip_probe_device(SpuleDeviceInfo* out) {
         if (total_bytes > 0) {
             out->total_memory_bytes = static_cast<uint64_t>(total_bytes);
         }
+    } else {
+        // The kernel launchers check HIP's last error: do not leave one behind.
+        (void)hipGetLastError();
     }
 
     return SPULE_OK;

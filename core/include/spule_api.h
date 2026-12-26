@@ -21,7 +21,7 @@ extern "C" {
 #endif
 
 #define SPULE_API_VERSION_MAJOR 0u
-#define SPULE_API_VERSION_MINOR 5u
+#define SPULE_API_VERSION_MINOR 6u
 #define SPULE_API_VERSION_PATCH 0u
 #define SPULE_API_VERSION \
     (((SPULE_API_VERSION_MAJOR) << 16) | ((SPULE_API_VERSION_MINOR) << 8) | (SPULE_API_VERSION_PATCH))
@@ -198,6 +198,25 @@ SpuleStatus spule_session_arm_prefix_forks(
     SpuleSession** out);
 /* 1 if the session can be used (not poisoned, not an unfinished prefix fork), else 0. */
 int spule_session_ready(const SpuleSession* session);
+
+/*
+ * Device memory in bytes, on this rank (the other TP rank needs the same): what a session's
+ * buffers occupy now, and what a fork at a position of n_tokens would. A grown session holds
+ * more than its fork, since growing at least doubles the KV caches. 0 for the stub engine and
+ * for NULL.
+ */
+uint64_t spule_session_bytes(const SpuleSession* session);
+uint64_t spule_state_bytes(const SpuleEngine* engine, size_t n_tokens);
+/*
+ * Memory in use beside the sessions, on this rank. spule_release_unused frees the buffers of
+ * destroyed sessions that are parked for the next one (create and fork then allocate anew).
+ * spule_snapshot_pending_bytes: host copies of saved states whose files are still being
+ * written; they free themselves. spule_snapshot_room_bytes: how much more may wait to be
+ * written now (0 without a disk cache).
+ */
+void spule_release_unused(SpuleEngine* engine);
+uint64_t spule_snapshot_pending_bytes(const SpuleEngine* engine);
+uint64_t spule_snapshot_room_bytes(const SpuleEngine* engine);
 
 /*
  * Session snapshots on disk (the second tier of a prefix cache).

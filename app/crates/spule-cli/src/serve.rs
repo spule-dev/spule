@@ -175,6 +175,15 @@ pub struct ServeArgs {
     /// Saved session states for prompt-prefix reuse (0 disables the cache)
     #[arg(long, default_value_t = 8)]
     pub prefix_cache_slots: usize,
+    /// Most memory those states may hold, in GiB (0: no limit but the slots). A state of a
+    /// long conversation takes over 1 GiB. The other TP rank needs the same
+    #[arg(long, default_value_t = 12.0)]
+    pub prefix_cache_max_gb: f64,
+    /// Memory to leave free for the rest of the machine, in GiB: saved states go when less is
+    /// left, all but the last used one (0: only when an allocation fails). With --world-size 2
+    /// only this machine is watched; the worker's is bounded by --prefix-cache-max-gb
+    #[arg(long, default_value_t = 6.0)]
+    pub memory_reserve_gb: f64,
     /// Snapshot interval inside long prompts, in tokens (0 disables snapshots)
     #[arg(long, default_value_t = 4096)]
     pub prefix_block: usize,
@@ -243,6 +252,7 @@ pub fn start_engine(
     let mut cfg = args.engine_config();
     cfg.disk_cache_dir = disk_cache_dir.map(|d| d.to_string_lossy().into_owned());
     let (max_active, prefill_slice) = (config.max_active, config.prefill_slice);
+    let (slots, cache_bytes, reserve) = (config.prefix_cache_slots, config.prefix_cache_bytes, config.memory_reserve);
     EngineHandle::start(
         move || {
             let t0 = Instant::now();
@@ -271,6 +281,17 @@ pub fn start_engine(
                 "  up to {max_active} requests at a time, {} prompt tokens per prefill step",
                 prefill_slice.unwrap_or(info.prefill_slice)
             ));
+            let gib = |b: u64| b as f64 / f64::from(1u32 << 30);
+            log_line(&format!(
+                "  prefix cache: up to {slots} states{}, {:.1} GiB of memory kept free (now {:.1} GiB free)",
+                cache_bytes.map_or(String::new(), |b| format!(" and {:.1} GiB", gib(b))),
+                gib(reserve),
+                backend.memory_available().map_or(f64::NAN, gib)
+            ));
+            // Below the reserve plus a few states of a medium conversation, most reuse is gone.
+            if slots > 0 && reserve > 0 && backend.memory_available().is_some_and(|b| b < reserve + (2 << 30)) {
+                log_line("warning: little free memory: the prefix cache keeps few states (see --memory-reserve-gb)");
+            }
             Ok(backend)
         },
         tokenizer,
@@ -284,6 +305,14 @@ fn is_loopback(host: &str) -> bool {
             .trim_matches(['[', ']'])
             .parse::<IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// A size in GiB given as `flag`, in bytes (0 allowed).
+pub(crate) fn gib_bytes(flag: &str, gb: f64) -> Result<u64, String> {
+    if !gb.is_finite() || !(0.0..=1.0e6).contains(&gb) {
+        return Err(format!("{flag} must be a size in GiB or 0 (got {gb})"));
+    }
+    Ok((gb * f64::from(1u32 << 30)) as u64)
 }
 
 /// The disk budget in bytes (0 without a directory).
@@ -304,6 +333,8 @@ pub(crate) fn disk_cache_bytes(args: &ServeArgs) -> Result<u64, String> {
 pub fn run(args: ServeArgs) -> Result<(), String> {
     args.engine.validate()?;
     let disk_cache_bytes = disk_cache_bytes(&args)?;
+    let prefix_cache_bytes = gib_bytes("--prefix-cache-max-gb", args.prefix_cache_max_gb)?;
+    let memory_reserve = gib_bytes("--memory-reserve-gb", args.memory_reserve_gb)?;
     let files_dir = args.engine.files_dir();
     let model_dir = {
         let p = Path::new(&args.engine.model);
@@ -382,6 +413,8 @@ pub fn run(args: ServeArgs) -> Result<(), String> {
         Arc::clone(&files.tokenizer),
         engine::EngineConfig {
             prefix_cache_slots: args.prefix_cache_slots,
+            prefix_cache_bytes: (prefix_cache_bytes > 0).then_some(prefix_cache_bytes),
+            memory_reserve,
             snapshot_block: args.prefix_block,
             snapshot_fine_block: args.prefix_fine_block,
             snapshot_min_tokens: args.prefix_min_tokens,

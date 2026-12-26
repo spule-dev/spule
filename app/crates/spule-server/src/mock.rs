@@ -59,6 +59,8 @@ pub struct MockStats {
     pub stale_uses: usize,
     /// Token counts of every `reserve` call, in order.
     pub reserves: Vec<usize>,
+    /// Calls of `release_unused`.
+    pub releases: usize,
 }
 
 impl MockStats {
@@ -86,6 +88,10 @@ pub struct MockFaults {
     pub max_live_sessions: Option<isize>,
     /// The next this many `reserve` calls fail with `OutOfMemory`.
     pub reserve_oom: usize,
+    /// Memory for sessions on the machine; what living ones leave of it is available.
+    pub memory: Option<u64>,
+    /// Bytes of snapshot files still being written.
+    pub pending_writes: u64,
 }
 
 /// The mock's snapshot directory. Share one between backends to model a restart.
@@ -229,6 +235,8 @@ pub struct MockBackend {
     pub disk: Option<Arc<Mutex<MockDisk>>>,
     /// Supports arm_prefix_forks (snapshots inside one prefill).
     pub prefix_forks: bool,
+    /// Memory of one session, whatever its length (0: unknown).
+    pub session_bytes: u64,
 }
 
 impl MockBackend {
@@ -245,6 +253,7 @@ impl MockBackend {
             stats: Arc::new(Mutex::new(MockStats::default())),
             disk: None,
             prefix_forks: false,
+            session_bytes: 0,
         }
     }
 
@@ -363,6 +372,31 @@ impl Backend for MockBackend {
         }
         self.stats.lock().unwrap().prefix_forks += at.len();
         Ok(Some(forks))
+    }
+
+    fn session_bytes(&self, _s: &MockSession) -> u64 {
+        self.session_bytes
+    }
+
+    fn state_bytes(&self, _n_tokens: usize) -> u64 {
+        self.session_bytes
+    }
+
+    fn release_unused(&mut self) {
+        self.stats.lock().unwrap().releases += 1;
+    }
+
+    fn pending_write_bytes(&self) -> u64 {
+        self.faults.lock().unwrap().pending_writes
+    }
+
+    fn can_write_now(&self, _s: &MockSession) -> bool {
+        self.faults.lock().unwrap().pending_writes == 0
+    }
+
+    fn memory_available(&self) -> Option<u64> {
+        let live = u64::try_from(self.stats.lock().unwrap().live_sessions).unwrap_or(0);
+        self.faults.lock().unwrap().memory.map(|m| m.saturating_sub(live * self.session_bytes))
     }
 
     fn session_ready(&self, s: &MockSession) -> bool {

@@ -3,12 +3,13 @@
 
 //! The serving layer's `Backend` on top of the C ABI.
 
+use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU8;
 use std::time::SystemTime;
 
 use spule_ffi::{
-    Engine, EngineConfig, ImageInput, Session, SpuleSamplingParams, Status, SPULE_MAX_STOP_TOKENS,
+    probe_device, Engine, EngineConfig, ImageInput, Session, SpuleSamplingParams, Status, SPULE_MAX_STOP_TOKENS,
     SPULE_SAMPLING_FLAG_RESEED,
 };
 use spule_server::backend::{
@@ -67,6 +68,13 @@ impl FfiBackend {
     pub fn engine(&self) -> &Engine {
         &self.engine
     }
+}
+
+/// `MemAvailable` of `/proc/meminfo`, in bytes.
+fn mem_available(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    let kib: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    kib.checked_mul(1024)
 }
 
 fn map_status(st: Status, what: &str) -> BackendError {
@@ -144,6 +152,35 @@ impl Backend for FfiBackend {
             Err(Status::NotImplemented) => Ok(None),
             Err(e) => Err(map_status(e, "arm_prefix_forks")),
         }
+    }
+
+    fn session_bytes(&self, session: &Session) -> u64 {
+        session.bytes()
+    }
+
+    fn state_bytes(&self, n_tokens: usize) -> u64 {
+        self.engine.state_bytes(n_tokens)
+    }
+
+    fn release_unused(&mut self) {
+        self.engine.release_unused();
+    }
+
+    fn pending_write_bytes(&self) -> u64 {
+        self.engine.snapshot_pending_bytes()
+    }
+
+    fn can_write_now(&self, session: &Session) -> bool {
+        // With an empty queue the save itself decides (the state may be larger than the queue).
+        self.engine.snapshot_pending_bytes() == 0 || session.bytes() <= self.engine.snapshot_room_bytes()
+    }
+
+    /// The least of what the GPU can still map and what the host has left: device memory is
+    /// host memory here, and either can run out first. This rank only.
+    fn memory_available(&self) -> Option<u64> {
+        let device = probe_device().ok().map(|d| d.free_memory_bytes).filter(|&b| b > 0);
+        let host = fs::read_to_string("/proc/meminfo").ok().and_then(|s| mem_available(&s));
+        [device, host].into_iter().flatten().min()
     }
 
     fn session_ready(&self, session: &Session) -> bool {
@@ -257,6 +294,13 @@ impl Backend for FfiBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_available_host_memory() {
+        let s = "MemTotal:       130000000 kB\nMemFree:  1 kB\nMemAvailable:   50471476 kB\n";
+        assert_eq!(super::mem_available(s), Some(50_471_476 * 1024));
+        assert_eq!(super::mem_available("MemFree: 1 kB\n"), None);
+    }
 
     #[test]
     fn flash_prefills_in_smaller_steps() {

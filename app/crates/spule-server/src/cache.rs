@@ -10,8 +10,9 @@
 //! sent back as text). The engine therefore saves states at points that later
 //! prompts tend to share: the end of a prompt, a block boundary inside a long
 //! prompt, and the state after a generation (which the next chat turn extends).
-//! Every entry holds a full session allocation, so the cache is a small LRU with a
-//! fixed number of slots.
+//! Every entry holds a full session allocation that grows with its history (about 1.5 GiB
+//! at 190k tokens of NemoChonk-Flash), so the cache is a small LRU with a fixed number of
+//! slots, and the engine also bounds its bytes (`EngineConfig::prefix_cache_bytes`).
 //!
 //! States that sampled are saved like any other: the engine reseeds a session
 //! with the request's seed at the first decode step of every request, so a saved
@@ -255,6 +256,35 @@ impl<S> PrefixCache<S> {
         Some(Evicted::from_entry(self.entries.swap_remove(oldest), true))
     }
 
+    /// Like [`Self::evict_lru`], but never the most recently used entry.
+    pub fn evict_lru_but_newest(&mut self) -> Option<Evicted<S>> {
+        if self.entries.len() < 2 {
+            return None;
+        }
+        self.evict_lru()
+    }
+
+    /// Puts back an entry just taken out by an eviction, as the least recently used one.
+    pub fn restore(&mut self, e: Evicted<S>) {
+        self.entries.push(CacheEntry {
+            tokens: e.tokens,
+            images: e.images,
+            session: e.session,
+            kind: e.kind,
+            last_used: 0,
+        });
+    }
+
+    /// The session of every entry.
+    pub fn sessions(&self) -> impl Iterator<Item = &S> {
+        self.entries.iter().map(|e| &e.session)
+    }
+
+    /// The most recently used entry's session.
+    pub fn newest(&self) -> Option<&S> {
+        self.entries.iter().max_by_key(|e| e.last_used).map(|e| &e.session)
+    }
+
     /// Empties the cache, e.g. after an engine failure.
     pub fn clear(&mut self) -> Vec<S> {
         self.entries.drain(..).map(|e| e.session).collect()
@@ -381,6 +411,24 @@ mod tests {
 
     fn sessions<S>(evicted: Vec<Evicted<S>>) -> Vec<S> {
         evicted.into_iter().map(|e| e.session).collect()
+    }
+
+    #[test]
+    fn the_newest_entry_is_never_evicted_for_space() {
+        let mut c: PrefixCache<&str> = PrefixCache::new(4);
+        assert!(c.evict_lru_but_newest().is_none());
+        c.insert(vec![1], vec![], "a", EntryKind::Snapshot);
+        c.insert(vec![2], vec![], "b", EntryKind::Snapshot);
+        assert_eq!(c.newest(), Some(&"b"));
+        assert_eq!(c.evict_lru_but_newest().map(|e| e.session), Some("a"));
+        assert!(c.evict_lru_but_newest().is_none());
+        assert_eq!(c.sessions().collect::<Vec<_>>(), [&"b"]);
+        c.insert(vec![3], vec![], "c", EntryKind::Snapshot);
+        let b = c.evict_lru().unwrap();
+        c.restore(b);
+        assert!(c.lookup(&[2, 9], &[]).is_some());
+        assert_eq!(c.newest(), Some(&"c"));
+        assert_eq!(c.evict_lru().map(|e| e.session), Some("b"));
     }
 
     #[test]

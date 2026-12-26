@@ -1436,6 +1436,179 @@ fn memory_pressure_drops_saved_states_without_writing_them() {
     assert_eq!(r.engine.status().state, EngineState::Ready);
 }
 
+/// Sessions of 100 bytes each.
+fn sized(b: &mut MockBackend) {
+    b.session_bytes = 100;
+}
+
+#[test]
+fn saved_states_stay_within_the_byte_budget() {
+    let config = EngineConfig { prefix_cache_slots: 8, prefix_cache_bytes: Some(350), ..cfg() };
+    let r = rig(config, sized, |_| "x".into());
+    for i in 0..5 {
+        r.run(r.request(&format!("<s>[INST]Frage {i} mit Text[/INST]")));
+        let st = r.engine.status();
+        assert!(st.cache_bytes <= 350 && st.cache_entries <= 3, "{} bytes, {}", st.cache_bytes, st.cache_entries);
+    }
+    assert_eq!(r.engine.status().cache_entries, 3);
+    // The last conversation is still there.
+    let ev = r.run(r.request("<s>[INST]Frage 4 mit Text[/INST]x</s>[INST]Und?[/INST]"));
+    assert!(cached_tokens(&ev) > 0);
+}
+
+#[test]
+fn states_over_the_byte_budget_go_to_disk() {
+    let disk = MockDisk::new();
+    let config = EngineConfig { prefix_cache_slots: 8, prefix_cache_bytes: Some(350), ..disk_cfg() };
+    let d = Arc::clone(&disk);
+    let r = rig(
+        config,
+        move |b| {
+            b.disk = Some(d);
+            b.session_bytes = 100;
+        },
+        |_| "x".into(),
+    );
+    for i in 0..4 {
+        r.run(r.request(&format!("<s>[INST]Frage {i} mit Text[/INST]")));
+    }
+    let st = r.engine.status();
+    // Idle, the engine keeps room for the two states of the next request.
+    assert_eq!((st.cache_entries, st.disk_pending), (1, 0));
+    assert_eq!(st.cache_bytes, 100);
+    assert!(st.disk_entries >= 4, "{} on disk", st.disk_entries);
+    // The first conversation comes back from there.
+    let ev = r.run(r.request("<s>[INST]Frage 0 mit Text[/INST]x</s>[INST]Und?[/INST]"));
+    assert!(cached_tokens(&ev) > 0);
+    assert!(disk.lock().unwrap().loads > 0);
+}
+
+#[test]
+fn saved_states_leave_the_memory_reserve_free() {
+    let config = EngineConfig { prefix_cache_slots: 8, memory_reserve: 500, ..cfg() };
+    let r = rig(config, sized, |_| "x".into());
+    r.faults.lock().unwrap().memory = Some(1000);
+    for i in 0..6 {
+        r.run(r.request(&format!("<s>[INST]Frage {i} mit Text[/INST]")));
+        let live = r.stats.lock().unwrap().live_sessions;
+        assert!(live <= 5, "{live} sessions of 100 bytes leave less than 500 of 1000");
+    }
+    assert!(r.engine.status().cache_entries >= 3);
+}
+
+#[test]
+fn an_idle_engine_gives_memory_back_when_others_need_it() {
+    let config = EngineConfig { prefix_cache_slots: 8, memory_reserve: 500, ..cfg() };
+    let r = rig(config, sized, |_| "x".into());
+    r.faults.lock().unwrap().memory = Some(10_000);
+    for i in 0..3 {
+        r.run(r.request(&format!("<s>[INST]Frage {i} mit Text[/INST]")));
+    }
+    assert_eq!(r.engine.status().cache_entries, 6);
+    // Another program takes the memory; nobody sends a request.
+    r.faults.lock().unwrap().memory = Some(700);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while r.engine.status().cache_entries > 2 {
+        assert!(Instant::now() < deadline, "{} states", r.engine.status().cache_entries);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(r.engine.status().state, EngineState::Ready);
+}
+
+#[test]
+fn too_little_memory_for_the_reserve_still_serves_and_continues_a_conversation() {
+    let config = EngineConfig { prefix_cache_slots: 8, memory_reserve: 500, ..cfg() };
+    let r = rig(config, sized, |_| "x".into());
+    // Never 500 free, whatever goes.
+    r.faults.lock().unwrap().memory = Some(400);
+    let ev = r.run(r.request("<s>[INST]Frage mit Text[/INST]"));
+    assert_eq!(content(&ev), "x");
+    // The end state is kept, but no copy was made for the prompt's end.
+    assert_eq!(r.engine.status().cache_entries, 1);
+    assert_eq!(r.stats.lock().unwrap().forks, 0);
+    let ev = r.run(r.request("<s>[INST]Frage mit Text[/INST]x</s>[INST]Und?[/INST]"));
+    assert_eq!(content(&ev), "x");
+    assert!(cached_tokens(&ev) > 0);
+    // Another conversation replaces it.
+    r.run(r.request("<s>[INST]Etwas anderes[/INST]"));
+    assert_eq!(r.engine.status().cache_entries, 1);
+}
+
+#[test]
+fn states_wait_in_memory_while_the_write_queue_is_full() {
+    let disk = MockDisk::new();
+    let config = EngineConfig { prefix_cache_slots: 8, prefix_cache_bytes: Some(350), ..disk_cfg() };
+    let d = Arc::clone(&disk);
+    let r = rig(
+        config,
+        move |b| {
+            b.disk = Some(d);
+            b.session_bytes = 100;
+        },
+        |_| "x".into(),
+    );
+    // The write queue is full: no headroom is made, and within the budget no state goes.
+    r.faults.lock().unwrap().pending_writes = 1000;
+    r.run(r.request("<s>[INST]Frage 0 mit Text[/INST]"));
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!((r.engine.status().cache_entries, disk.lock().unwrap().saves), (2, 0));
+    // Over the budget now: the states stay, and are found, until the queue has room.
+    let ev = r.run(r.request("<s>[INST]Frage 1 mit Text[/INST]"));
+    assert_eq!(content(&ev), "x");
+    assert_eq!(disk.lock().unwrap().saves, 0);
+    let ev = r.run(r.request("<s>[INST]Frage 0 mit Text[/INST]x</s>[INST]Und?[/INST]"));
+    assert!(cached_tokens(&ev) > 0);
+    r.faults.lock().unwrap().pending_writes = 0;
+    let first = r.tok.encode("<s>[INST]Frage 1 mit Text[/INST]").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !disk.lock().unwrap().histories().iter().any(|h| h.starts_with(&first)) {
+        assert!(Instant::now() < deadline, "the state never reached the disk");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn unused_buffers_go_before_saved_states() {
+    let config = EngineConfig { prefix_cache_slots: 8, memory_reserve: 500, ..cfg() };
+    let r = rig(config, sized, |_| "x".into());
+    r.faults.lock().unwrap().memory = Some(10_000);
+    r.run(r.request("<s>[INST]Frage mit Text[/INST]"));
+    assert_eq!(r.engine.status().cache_entries, 2);
+    // 400 free with the spare session, 500 without it: both states can stay.
+    r.faults.lock().unwrap().memory = Some(700);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while r.stats.lock().unwrap().live_sessions > 2 {
+        assert!(Instant::now() < deadline, "the spare is still there");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(r.engine.status().cache_entries, 2);
+    assert!(r.stats.lock().unwrap().releases > 0);
+}
+
+#[test]
+fn prefix_forks_without_memory_to_spare_do_not_split_the_prefill() {
+    let config = EngineConfig { prefix_cache_slots: 8, snapshot_block: 16, memory_reserve: 500, ..cfg() };
+    let prompt = format!("<s>[INST]{}[/INST]", "Text ".repeat(20));
+    let run = |memory: u64| {
+        let r = rig(
+            config.clone(),
+            |b| {
+                b.session_bytes = 100;
+                b.prefix_forks = true;
+            },
+            |_| "x".into(),
+        );
+        r.faults.lock().unwrap().memory = Some(memory);
+        r.run(r.request(&prompt));
+        let st = r.stats.lock().unwrap().clone();
+        (st.prefills, st.prefix_forks)
+    };
+    let (whole, forks) = run(10_000);
+    assert!(forks > 0);
+    assert_eq!(run(400), (whole, 0));
+}
+
 #[test]
 fn the_shutdown_writes_saved_states_least_recently_used_first() {
     let disk = MockDisk::new();

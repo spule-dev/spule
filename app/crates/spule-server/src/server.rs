@@ -271,6 +271,7 @@ async fn health(State(app): State<Arc<AppState>>) -> Response {
             "queue_capacity": st.queue_capacity,
             "completed": st.completed,
             "cache_entries": st.cache_entries,
+            "cache_bytes": st.cache_bytes,
             "disk_entries": st.disk_entries,
             "disk_pending": st.disk_pending,
             "fork_ms": st.fork_ms,

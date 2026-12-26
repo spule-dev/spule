@@ -168,6 +168,12 @@ int main() {
     SPULE_CHECK(s2 != nullptr);
     SPULE_CHECK(spule_session_reset(s2) == SPULE_OK);
     // The stub has no KV caches to reserve.
+    SPULE_CHECK(spule_session_bytes(nullptr) == 0u);
+    SPULE_CHECK(spule_session_bytes(s1) == 0u);
+    SPULE_CHECK(spule_state_bytes(nullptr, 16) == 0u);
+    SPULE_CHECK(spule_snapshot_pending_bytes(nullptr) == 0u);
+    SPULE_CHECK(spule_snapshot_room_bytes(nullptr) == 0u);
+    spule_release_unused(nullptr);
     SPULE_CHECK(spule_session_reserve(nullptr, 16) == SPULE_ERR_INVALID_ARG);
     SPULE_CHECK(spule_session_reserve(s1, 1u << 20) == SPULE_OK);
 

@@ -128,6 +128,16 @@ uint32_t NemoChonkEngine::kv_round_rows(uint32_t needed) const noexcept {
     return static_cast<uint32_t>(std::min<uint64_t>((needed + g - 1u) / g * g, max_context_));
 }
 
+uint64_t NemoChonkEngine::session_bytes(uint32_t rows) const noexcept {
+    // The same sizes as alloc_mqa_cache and alloc_session_buffers_once.
+    const uint64_t row_bytes =
+        kv_fp8_ ? static_cast<uint64_t>(kernels::kFp8KvRowBytes) + kernels::kFp8IdxRowBytes
+                : (2ull * cfg_.head_dim + cfg_.dsa_head_dim) * sizeof(uint16_t);
+    const uint64_t caches = static_cast<uint64_t>(n_mqa_) + (mtp_.present ? 1u : 0u);
+    return caches * row_bytes * rows + gdp_blob_bytes_ +
+           (static_cast<uint64_t>(cfg_.hidden_size) + local_vocab_) * sizeof(float);
+}
+
 uint32_t NemoChonkEngine::kv_rows_for_prefill(const NemoChonkSession& s, size_t n_tokens) const noexcept {
     const uint64_t used = static_cast<uint64_t>(s.pos) + (s.has_pending_token ? 1u : 0u);
     if (used > max_context_ || n_tokens > max_context_ - used) return 0u;  // rejected as context-full

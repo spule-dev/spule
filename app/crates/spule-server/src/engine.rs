@@ -73,6 +73,17 @@ const MAX_PENDING_SPILLS: usize = 4;
 /// How long the shutdown waits for a full write queue while it writes the saved states.
 const FLUSH_TIME: Duration = Duration::from_secs(20);
 
+/// How often the engine compares the free memory with the reserve while requests run, and
+/// while it sleeps with saved states in memory (another program may have grown).
+const MEMORY_CHECK_BUSY: Duration = Duration::from_millis(250);
+const MEMORY_CHECK_IDLE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 5000 });
+
+/// How soon an idle engine looks again while snapshot files are being written.
+const WRITE_QUEUE_POLL: Duration = Duration::from_millis(50);
+
+/// A released session larger than this is freed instead of kept as the spare.
+const SPARE_MAX_BYTES: u64 = 512 << 20;
+
 const MIB: f64 = 1024.0 * 1024.0;
 const GIB: f64 = 1024.0 * MIB;
 
@@ -80,6 +91,13 @@ const GIB: f64 = 1024.0 * MIB;
 pub struct EngineConfig {
     /// Saved session states kept for prefix reuse (0 disables the cache).
     pub prefix_cache_slots: usize,
+    /// Most memory those states may hold, in bytes, those waiting to be written to disk
+    /// included (None: no limit but the slots).
+    pub prefix_cache_bytes: Option<u64>,
+    /// Memory to leave free for the rest of the machine, in bytes: saved states go when less
+    /// is left, all but the most recently used one (0: only when an allocation fails). GPU and
+    /// host share their memory here, so a cache that fills it starves the desktop first.
+    pub memory_reserve: u64,
     /// Block size for snapshots inside long prompts (0 disables them).
     pub snapshot_block: usize,
     /// A finer block for a second snapshot close to the end of a long prompt, taken
@@ -119,6 +137,8 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             prefix_cache_slots: 8,
+            prefix_cache_bytes: Some(12 << 30),
+            memory_reserve: 6 << 30,
             snapshot_block: 4096,
             snapshot_fine_block: 256,
             snapshot_min_tokens: 128,
@@ -265,6 +285,8 @@ pub struct EngineStatus {
     pub queue_capacity: usize,
     pub completed: u64,
     pub cache_entries: usize,
+    /// Memory of the saved states, those waiting to be written to disk included.
+    pub cache_bytes: u64,
     /// Saved states in snapshot files (the disk tier).
     pub disk_entries: usize,
     /// States that left memory and wait for a quiet moment to be written to disk.
@@ -324,6 +346,7 @@ struct Shared {
     max_queue_wait: Option<Duration>,
     completed: AtomicU64,
     cache_entries: AtomicUsize,
+    cache_bytes: AtomicU64,
     disk_entries: AtomicUsize,
     disk_pending: AtomicUsize,
     costs: Mutex<CostModel>,
@@ -690,10 +713,20 @@ impl Shared {
 
     /// Blocks until a job waits or a shutdown (or the last handle's drop) wakes the
     /// thread.
-    fn wait_for_work(&self) {
+    /// Sleeps until a job arrives, the engine stops or `at_most` passed.
+    fn wait_for_work(&self, at_most: Option<Duration>) {
         let mut st = self.lock_queue();
         while st.waiting.is_empty() && !st.wake && !self.stopping() && !self.orphaned.load(Ordering::SeqCst) {
-            st = self.queue_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            st = match at_most {
+                None => self.queue_cv.wait(st).unwrap_or_else(|e| e.into_inner()),
+                Some(d) => {
+                    let (st, waited) = self.queue_cv.wait_timeout(st, d).unwrap_or_else(|e| e.into_inner());
+                    if waited.timed_out() {
+                        return;
+                    }
+                    st
+                }
+            };
         }
         st.wake = false;
     }
@@ -925,6 +958,7 @@ impl EngineHandle {
             queue_capacity: self.shared.queue_capacity,
             completed: self.shared.completed.load(Ordering::Relaxed),
             cache_entries: self.shared.cache_entries.load(Ordering::Relaxed),
+            cache_bytes: self.shared.cache_bytes.load(Ordering::Relaxed),
             // Acquire: whoever sees no state waiting also sees the disk index it went to.
             disk_pending: self.shared.disk_pending.load(Ordering::Acquire),
             disk_entries: self.shared.disk_entries.load(Ordering::Relaxed),
@@ -1020,6 +1054,18 @@ enum StartError {
     Abort(Abort),
 }
 
+/// What became of a state that should go to the disk tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Saved {
+    Written,
+    /// The disk had it, or close enough.
+    Already,
+    /// It has no file: too short, no disk tier, or the save failed.
+    No,
+    /// The write queue is full; it drains in the background.
+    Later,
+}
+
 struct Worker<B: Backend> {
     backend: B,
     tokenizer: Arc<TextTokenizer>,
@@ -1033,6 +1079,8 @@ struct Worker<B: Backend> {
     pending: VecDeque<Evicted<B::Session>>,
     /// A released session kept to avoid a fresh allocation for the next cold prompt.
     spare: Option<B::Session>,
+    /// When [`Self::trim`] last looked at the memory.
+    memory_checked: Instant,
     max_tokens_per_step: usize,
     max_context: usize,
     /// Prompt tokens per prefill step (configured, or the model's default).
@@ -1179,6 +1227,7 @@ impl<B: Backend> Worker<B> {
             config,
             shared,
             spare: None,
+            memory_checked: Instant::now(),
             max_tokens_per_step: info.max_tokens_per_step.max(1),
             max_context: info.max_context,
             prefill_slice,
@@ -1211,6 +1260,7 @@ impl<B: Backend> Worker<B> {
             if self.shared.stopping() {
                 break;
             }
+            self.trim();
             self.run_one();
         }
         self.wind_down();
@@ -1220,24 +1270,41 @@ impl<B: Backend> Worker<B> {
     /// Nothing to compute: writes a state that left memory to disk (when no job waits),
     /// else prepares the spare session and sleeps until a job arrives.
     fn idle(&mut self) {
+        if self.make_space(0, 0).is_err() {
+            return;
+        }
+        while self.make_headroom() {}
         if self.pending.is_empty() {
             self.prepare_spare();
             self.publish_status();
             // Release: whoever sees the engine idle also sees the jobs' bookkeeping.
             self.shared.busy.store(false, Ordering::Release);
-            self.shared.wait_for_work();
+            self.shared.wait_for_work(self.next_memory_check());
         } else {
             self.publish_status();
             self.shared.busy.store(false, Ordering::Release);
-            if self.shared.queued.load(Ordering::Acquire) == 0 {
-                self.spill_pending();
+            if self.shared.queued.load(Ordering::Acquire) == 0 && !self.spill_pending() {
+                self.shared.wait_for_work(Some(WRITE_QUEUE_POLL));
             }
+        }
+    }
+
+    /// How long an idle engine may sleep: other programs share its memory, so it looks again
+    /// now and then while it holds saved states, and soon while files are being written.
+    fn next_memory_check(&self) -> Option<Duration> {
+        if self.cache.is_empty() {
+            None
+        } else if self.backend.pending_write_bytes() > 0 {
+            Some(WRITE_QUEUE_POLL)
+        } else {
+            (self.config.memory_reserve > 0 && self.backend.memory_available().is_some()).then_some(MEMORY_CHECK_IDLE)
         }
     }
 
     /// Publishes the counters the status reports.
     fn publish_status(&self) {
         self.shared.cache_entries.store(self.cache.len(), Ordering::Relaxed);
+        self.shared.cache_bytes.store(self.saved_bytes(), Ordering::Relaxed);
         self.publish_disk();
         *self.shared.costs.lock().unwrap_or_else(|e| e.into_inner()) = self.costs;
     }
@@ -1599,26 +1666,37 @@ impl<B: Backend> Worker<B> {
         ));
     }
 
-    /// Writes the oldest state that left memory to disk, then recycles its session.
-    /// Runs while no job waits.
-    fn spill_pending(&mut self) {
+    /// Writes the oldest state that left memory to disk, then recycles its session. Runs while
+    /// no job waits. Returns false if the write queue is full: the state waits on.
+    fn spill_pending(&mut self) -> bool {
         let Some(e) = self.pending.pop_front() else {
-            return;
+            return true;
         };
-        if self.shared.failure().is_none() {
-            let spilled = panic::catch_unwind(AssertUnwindSafe(|| {
-                self.spill(&e.tokens, &e.images, e.kind, &e.session, None)
-            }));
-            if let Err(payload) = spilled {
-                self.poison(format!("engine thread panicked: {}", panic_message(&*payload)));
-                return;
-            }
-        }
+        let saved = self.write_out(&e);
         // A failed engine keeps no sessions (a fatal save error poisons it).
         if self.shared.failure().is_none() {
+            if saved == Saved::Later {
+                self.pending.push_front(e);
+                return false;
+            }
             self.recycle(vec![e.session]);
         }
         self.publish_disk();
+        true
+    }
+
+    /// [`Self::spill`] for a state that left the cache. A panic marks the engine as failed.
+    fn write_out(&mut self, e: &Evicted<B::Session>) -> Saved {
+        if self.shared.failure().is_some() {
+            return Saved::No;
+        }
+        match panic::catch_unwind(AssertUnwindSafe(|| self.spill(&e.tokens, &e.images, e.kind, &e.session, None))) {
+            Ok(saved) => saved,
+            Err(payload) => {
+                self.poison(format!("engine thread panicked: {}", panic_message(&*payload)));
+                Saved::No
+            }
+        }
     }
 
     /// Writes a state that left memory to a snapshot file, unless it is short or the disk
@@ -1631,15 +1709,23 @@ impl<B: Backend> Worker<B> {
         kind: EntryKind,
         session: &B::Session,
         deadline: Option<Instant>,
-    ) {
+    ) -> Saved {
         let min_tokens = self.config.disk_min_tokens.max(1);
         let Some(disk) = self.disk.as_mut() else {
-            return;
+            return Saved::No;
         };
         let key = snapshot_key(tokens, images);
         let slack = (tokens.len() / 8).min(DISK_SLACK_TOKENS);
-        if tokens.len() < min_tokens || disk.touch_key(&key) || disk.covers(tokens, images, slack) {
-            return;
+        if tokens.len() < min_tokens {
+            return Saved::No;
+        }
+        if disk.touch_key(&key) || disk.covers(tokens, images, slack) {
+            return Saved::Already;
+        }
+        // Asked before any work is done, on any rank. (Another rank's queue may still be full:
+        // that costs the file.)
+        if deadline.is_none() && !self.backend.can_write_now(session) {
+            return Saved::Later;
         }
         let meta = encode_meta(kind, tokens, images);
         let t = Instant::now();
@@ -1649,7 +1735,7 @@ impl<B: Backend> Worker<B> {
                 // part of this save already: the prune drops it.
                 Err(BackendError::OutOfMemory(_)) if deadline.is_some_and(|d| Instant::now() < d) => {
                     if !self.prune_disk() {
-                        return;
+                        return Saved::No;
                     }
                     thread::sleep(Duration::from_millis(20));
                 }
@@ -1659,7 +1745,7 @@ impl<B: Backend> Worker<B> {
         match result {
             Ok(bytes) => {
                 let Some(disk) = self.disk.as_mut() else {
-                    return;
+                    return Saved::No;
                 };
                 let meta = SnapshotMeta {
                     kind,
@@ -1677,16 +1763,22 @@ impl<B: Backend> Worker<B> {
                 if self.disk.as_ref().is_some_and(DiskIndex::needs_prune) {
                     self.prune_disk();
                 }
+                Saved::Written
             }
-            Err(e) if e.is_fatal() => self.poison(e.to_string()),
+            Err(e) if e.is_fatal() => {
+                self.poison(e.to_string());
+                Saved::No
+            }
             Err(e @ BackendError::Unsupported(_)) => {
                 log_line(&format!("disk cache off: {e}"));
                 self.disk = None;
+                Saved::No
             }
             Err(e) => {
                 self.note(&format!("disk cache: saving {} tokens skipped: {e}", tokens.len()));
                 // Another rank may have queued its part of the save: the prune drops it.
                 self.prune_disk();
+                Saved::No
             }
         }
     }
@@ -1725,10 +1817,13 @@ impl<B: Backend> Worker<B> {
         id: &str,
         trace: &mut Trace,
     ) -> Result<Option<B::Session>, BackendError> {
-        let Some(disk) = self.disk.as_ref() else {
+        let Some(disk) = self.disk.as_mut() else {
             return Ok(None);
         };
         let (key, meta) = (disk.key(hit), disk.meta(hit));
+        // Making space may write a state, which must not push this file out.
+        disk.touch_key(&key);
+        self.make_space(0, self.backend.state_bytes(hit.tokens))?;
         let mut session = self.new_session()?;
         let t = Instant::now();
         let result = loop {
@@ -1783,6 +1878,7 @@ impl<B: Backend> Worker<B> {
         if self.spare.is_some()
             || !self.pending.is_empty()
             || waiting
+            || self.shortage(0, self.backend.state_bytes(0)).1 > 0
             || self.shared.stopping()
             || self.shared.failure().is_some()
         {
@@ -1815,6 +1911,146 @@ impl<B: Backend> Worker<B> {
                 other => return other,
             }
         }
+    }
+
+    /// Memory of the states kept for reuse: the cache and those waiting for the disk.
+    fn saved_bytes(&self) -> u64 {
+        let waiting = self.pending.iter().map(|e| &e.session);
+        self.cache.sessions().chain(waiting).map(|s| self.backend.session_bytes(s)).sum()
+    }
+
+    /// How many bytes too many there would be with `copies` more bytes of saved states and
+    /// `live` more bytes of running sessions: over the cache's budget, and into the memory
+    /// left free for the rest of the machine. Files being written give theirs back soon.
+    fn shortage(&self, copies: u64, live: u64) -> (u64, u64) {
+        let budget = self
+            .config
+            .prefix_cache_bytes
+            .map_or(0, |max| (self.saved_bytes() + copies).saturating_sub(max));
+        let reserve = self.config.memory_reserve;
+        let memory = match self.backend.memory_available() {
+            Some(free) if reserve > 0 => {
+                (reserve + copies + live).saturating_sub(free + self.backend.pending_write_bytes())
+            }
+            _ => 0,
+        };
+        (budget, memory)
+    }
+
+    /// Makes space for `copies` bytes of new saved states and `live` bytes of a running
+    /// session: least recently used states leave memory (for the disk tier, if there is one)
+    /// until the cache's budget and the memory reserve hold. The most recently used state
+    /// stays: it is what the running conversation continues from.
+    ///
+    /// A write copies the state in host memory first, which holds up the running requests: one
+    /// per call, and the next steps go on (see [`Self::trim`]). Only with half the reserve
+    /// gone do states go at once, unwritten.
+    ///
+    /// Returns false if the copies should not be made: they are optional, and no state is lost
+    /// for them that could be written later. An error means the engine failed.
+    fn make_space(&mut self, copies: u64, live: u64) -> Result<bool, BackendError> {
+        self.memory_checked = Instant::now();
+        let (budget, mut memory) = self.shortage(copies, live);
+        if memory > 0 {
+            self.spare = None;
+            self.backend.release_unused();
+            memory = self.shortage(copies, live).1;
+        }
+        let mut excess = budget.max(memory);
+        if copies > 0 && excess > 0 {
+            let newest = self.cache.newest().map_or(0, |s| self.backend.session_bytes(s));
+            if self.saved_bytes() - newest < excess {
+                return Ok(false);
+            }
+        }
+        let urgent = self.shortage(0, 0).1 > self.config.memory_reserve / 2;
+        let mut written = false;
+        while excess > 0 {
+            let waited = !self.pending.is_empty();
+            let Some(e) = self.pending.pop_front().or_else(|| self.cache.evict_lru_but_newest()) else {
+                break;
+            };
+            let bytes = self.backend.session_bytes(&e.session);
+            let room = self.backend.memory_available().is_none_or(|free| free >= 2 * bytes);
+            let saved = if self.disk.is_none() || written {
+                Saved::No
+            } else if room {
+                self.write_out(&e)
+            } else {
+                Saved::Later
+            };
+            if let Some(m) = self.shared.failure() {
+                return Err(BackendError::Fatal(m));
+            }
+            // It stays for now, unless memory is needed at once (or a write has none to spare).
+            if saved == Saved::Later && !urgent && (room || copies > 0) {
+                if waited {
+                    self.pending.push_front(e);
+                } else {
+                    self.cache.restore(e);
+                }
+                return Ok(copies == 0);
+            }
+            self.note_left(&e, bytes, saved);
+            drop(e);
+            // An unknown size: one state at a time.
+            excess = if bytes == 0 { 0 } else { excess.saturating_sub(bytes) };
+            if saved == Saved::Written {
+                if !urgent {
+                    break;
+                }
+                written = true;
+            }
+        }
+        Ok(true)
+    }
+
+    fn note_left(&self, e: &Evicted<B::Session>, bytes: u64, saved: Saved) {
+        let lost = self.disk.is_some() && matches!(saved, Saved::No | Saved::Later);
+        self.note(&format!(
+            "prefix cache: {} tokens ({:.2} GiB) left memory{}",
+            e.tokens.len(),
+            bytes as f64 / GIB,
+            if lost { ", not on disk" } else { "" }
+        ));
+    }
+
+    /// [`Self::make_space`] for what is there already, now and then between two steps.
+    fn trim(&mut self) {
+        if self.memory_checked.elapsed() >= MEMORY_CHECK_BUSY && !(self.cache.is_empty() && self.pending.is_empty()) {
+            // A failure ends the running requests with the engine.
+            let _ = self.make_space(0, 0);
+        }
+    }
+
+    /// With a disk tier and no job waiting, moves one state to disk if the next request, which
+    /// saves about two more like the newest, would have to do it first. The state stays in
+    /// memory (and usable) until its write is queued. Returns whether to go on.
+    fn make_headroom(&mut self) -> bool {
+        let waiting = self.shared.queued.load(Ordering::Acquire) > 0;
+        if self.disk.is_none() || !self.pending.is_empty() || waiting || self.shared.stopping() {
+            return false;
+        }
+        let newest = self.cache.newest().map_or(0, |s| self.backend.session_bytes(s));
+        let (budget, memory) = self.shortage(2 * newest, 0);
+        if budget.max(memory) == 0 {
+            return false;
+        }
+        let Some(e) = self.cache.evict_lru_but_newest() else {
+            return false;
+        };
+        let bytes = self.backend.session_bytes(&e.session);
+        let room = self.backend.memory_available().is_none_or(|free| free >= 2 * bytes);
+        let saved = if room { self.write_out(&e) } else { Saved::Later };
+        if self.shared.failure().is_some() {
+            return false;
+        }
+        if saved == Saved::Later {
+            self.cache.restore(e);
+            return false;
+        }
+        self.note_left(&e, bytes, saved);
+        true
     }
 
     /// Frees one saved session (the spare, else a state waiting to be written to disk,
@@ -1862,7 +2098,7 @@ impl<B: Backend> Worker<B> {
     /// Keeps released sessions around as the spare, frees the rest.
     fn recycle(&mut self, sessions: Vec<B::Session>) {
         for s in sessions {
-            if self.spare.is_none() {
+            if self.spare.is_none() && self.backend.session_bytes(&s) <= SPARE_MAX_BYTES {
                 self.spare = Some(s);
             }
         }
@@ -1881,6 +2117,7 @@ impl<B: Backend> Worker<B> {
         }
         while self.pending.len() > MAX_PENDING_SPILLS {
             if let Some(e) = self.pending.pop_front() {
+                self.note(&format!("disk cache: {} tokens dropped, too many states wait", e.tokens.len()));
                 sessions.push(e.session);
             }
         }
@@ -1960,6 +2197,10 @@ impl<B: Backend> Worker<B> {
         trace: &mut Trace,
     ) -> Result<(), BackendError> {
         if !self.cache.is_enabled() || self.cache.covers(tokens, images) {
+            return Ok(());
+        }
+        if !self.make_space(self.backend.state_bytes(tokens.len()), 0)? {
+            self.note(&format!("snapshot at {} tokens skipped: no memory to spare", tokens.len()));
             return Ok(());
         }
         // Evict first, so the copy never needs memory for one entry too many.
@@ -2159,13 +2400,18 @@ impl<B: Backend> Worker<B> {
                 (self.cache.take(hit), hit.tokens)
             }
             (None, Some(hit)) => {
+                // The most recently used state stays when others make space for the copy.
+                self.cache.touch(hit);
+                self.make_space(0, self.backend.state_bytes(hit.tokens))?;
+                let Some(hit) = self.cache.lookup(&req.prompt, &image_keys) else {
+                    return Ok((self.new_session()?, 0));
+                };
                 let t = Instant::now();
                 let copy = self.backend.fork_session(self.cache.session(hit));
                 trace.fork_ms += ms_since(t);
                 match copy {
                     Ok(session) => {
                         self.costs.observe_fork(t.elapsed());
-                        self.cache.touch(hit);
                         trace.reuse = "fork";
                         (session, hit.tokens)
                     }
@@ -2304,6 +2550,7 @@ impl<B: Backend> Worker<B> {
             if !p.reserved {
                 p.reserved = true;
                 if slice_limit(len - p.pos, self.prefill_slice) < len - p.pos {
+                    self.make_space(0, self.backend.state_bytes(len))?;
                     self.reserve(session, len - p.pos)?;
                 }
             }
@@ -2316,7 +2563,14 @@ impl<B: Backend> Worker<B> {
             if let Some(&cut) = p.points.get(MAX_PREFIX_FORKS) {
                 end = end.min(cut);
             }
-            let inside: Vec<usize> = p.points.iter().copied().take_while(|&b| b < end).collect();
+            let mut inside: Vec<usize> = p.points.iter().copied().take_while(|&b| b < end).collect();
+            // Not worth splitting the prefill for snapshots there is no memory for; the last
+            // point serves the next turn of the conversation, so the earlier ones go first.
+            while !inside.is_empty() && !self.make_space(inside.iter().map(|&b| self.backend.state_bytes(b)).sum(), 0)? {
+                self.note(&format!("snapshot at {} tokens skipped: no memory to spare", inside[0]));
+                inside.remove(0);
+                p.points.pop_front();
+            }
             let forks = if inside.is_empty() || p.split || !self.cache.is_enabled() {
                 None
             } else {

@@ -232,6 +232,35 @@ pub trait Backend {
         Ok(None)
     }
 
+    /// Memory `session` occupies, in bytes (0: unknown).
+    fn session_bytes(&self, _session: &Self::Session) -> u64 {
+        0
+    }
+
+    /// Memory a fork of a session at `n_tokens` tokens would occupy, in bytes (0: unknown).
+    fn state_bytes(&self, _n_tokens: usize) -> u64 {
+        0
+    }
+
+    /// Memory still free for sessions, in bytes, shared with everything else that runs on
+    /// the machine (`None`: unknown).
+    fn memory_available(&self) -> Option<u64> {
+        None
+    }
+
+    /// Frees memory no session uses (buffers kept for the next one).
+    fn release_unused(&mut self) {}
+
+    /// Memory held by snapshot files still being written; it frees itself.
+    fn pending_write_bytes(&self) -> u64 {
+        0
+    }
+
+    /// False while the queue of snapshot files to write has no room for `session`.
+    fn can_write_now(&self, _session: &Self::Session) -> bool {
+        true
+    }
+
     /// False for an armed prefix fork whose prefill did not complete.
     fn session_ready(&self, _session: &Self::Session) -> bool {
         true

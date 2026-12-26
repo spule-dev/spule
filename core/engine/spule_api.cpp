@@ -772,6 +772,38 @@ int spule_session_ready(const SpuleSession* session) {
     return (session->nemochonk && !session->nemochonk->poisoned) ? 1 : 0;
 }
 
+uint64_t spule_session_bytes(const SpuleSession* session) {
+    if (session == nullptr || session->engine == nullptr || session->engine->is_stub) return 0u;
+    std::lock_guard<std::mutex> lock(session->engine->mu);
+    if (!session->engine->nemochonk || !session->nemochonk) return 0u;
+    return session->engine->nemochonk->session_bytes(session->nemochonk->kv_capacity);
+}
+
+uint64_t spule_state_bytes(const SpuleEngine* engine, size_t n_tokens) {
+    // The model's shape is fixed after loading: no lock needed.
+    if (engine == nullptr || engine->is_stub || !engine->nemochonk) return 0u;
+    const auto& eng = *engine->nemochonk;
+    const uint32_t pos = static_cast<uint32_t>(std::min<size_t>(n_tokens, eng.max_context()));
+    return eng.session_bytes(eng.kv_initial_rows(pos));
+}
+
+void spule_release_unused(SpuleEngine* engine) {
+    if (engine == nullptr || engine->is_stub || !engine->nemochonk) return;
+    std::lock_guard<std::mutex> lock(engine->mu);
+    if (!engine->nemochonk->is_poisoned()) (void)engine->nemochonk->trim_session_pool();
+}
+
+uint64_t spule_snapshot_pending_bytes(const SpuleEngine* engine) {
+    // The store exists from loading to closing and has its own lock.
+    if (engine == nullptr || engine->is_stub || !engine->nemochonk) return 0u;
+    return engine->nemochonk->snapshot_pending_bytes();
+}
+
+uint64_t spule_snapshot_room_bytes(const SpuleEngine* engine) {
+    if (engine == nullptr || engine->is_stub || !engine->nemochonk) return 0u;
+    return engine->nemochonk->snapshot_room_bytes();
+}
+
 void spule_session_destroy(SpuleSession* session) {
     if (session == nullptr) {
         return;

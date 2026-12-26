@@ -294,6 +294,16 @@ void SnapshotStore::wait_for_key(const uint8_t* key) const {
     });
 }
 
+uint64_t SnapshotStore::pending_bytes() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return pending_bytes_;
+}
+
+uint64_t SnapshotStore::room_bytes() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return budget_ - std::min(budget_, pending_bytes_);
+}
+
 uint64_t SnapshotStore::failed_writes() const noexcept {
     std::lock_guard<std::mutex> lk(mu_);
     return failed_;
