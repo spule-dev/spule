@@ -1060,8 +1060,10 @@ enum Saved {
     Written,
     /// The disk had it, or close enough.
     Already,
-    /// It has no file: too short, no disk tier, or the save failed.
+    /// It has no file: too short, or no disk tier.
     No,
+    /// The save failed, for example because another rank's write queue is full.
+    Failed,
     /// The write queue is full; it drains in the background.
     Later,
 }
@@ -1081,6 +1083,8 @@ struct Worker<B: Backend> {
     spare: Option<B::Session>,
     /// When [`Self::trim`] last looked at the memory.
     memory_checked: Instant,
+    /// No more headroom until a request has ended (see `make_headroom`).
+    headroom_paused: bool,
     max_tokens_per_step: usize,
     max_context: usize,
     /// Prompt tokens per prefill step (configured, or the model's default).
@@ -1228,6 +1232,7 @@ impl<B: Backend> Worker<B> {
             shared,
             spare: None,
             memory_checked: Instant::now(),
+            headroom_paused: false,
             max_tokens_per_step: info.max_tokens_per_step.max(1),
             max_context: info.max_context,
             prefill_slice,
@@ -1505,6 +1510,7 @@ impl<B: Backend> Worker<B> {
             }
             a.stalled = false;
         }
+        self.headroom_paused = false;
         self.shared.unblock();
         if !self.active.is_empty() && self.pending.len() >= MAX_PENDING_SPILLS {
             self.spill_pending();
@@ -1667,11 +1673,18 @@ impl<B: Backend> Worker<B> {
     }
 
     /// Writes the oldest state that left memory to disk, then recycles its session. Runs while
-    /// no job waits. Returns false if the write queue is full: the state waits on.
+    /// no job waits. Returns false if the write queue is full, or
+    /// holds the memory a write needs: the state waits on.
     fn spill_pending(&mut self) -> bool {
         let Some(e) = self.pending.pop_front() else {
             return true;
         };
+        let bytes = self.backend.session_bytes(&e.session);
+        if !self.room_to_write(bytes) && self.backend.pending_write_bytes() > 0 {
+            // The copies of the writes before it free their memory first.
+            self.pending.push_front(e);
+            return false;
+        }
         let saved = self.write_out(&e);
         // A failed engine keeps no sessions (a fatal save error poisons it).
         if self.shared.failure().is_none() {
@@ -1778,7 +1791,7 @@ impl<B: Backend> Worker<B> {
                 self.note(&format!("disk cache: saving {} tokens skipped: {e}", tokens.len()));
                 // Another rank may have queued its part of the save: the prune drops it.
                 self.prune_disk();
-                Saved::No
+                Saved::Failed
             }
         }
     }
@@ -1971,7 +1984,7 @@ impl<B: Backend> Worker<B> {
                 break;
             };
             let bytes = self.backend.session_bytes(&e.session);
-            let room = self.backend.memory_available().is_none_or(|free| free >= 2 * bytes);
+            let room = self.room_to_write(bytes);
             let saved = if self.disk.is_none() || written {
                 Saved::No
             } else if room {
@@ -1982,8 +1995,10 @@ impl<B: Backend> Worker<B> {
             if let Some(m) = self.shared.failure() {
                 return Err(BackendError::Fatal(m));
             }
-            // It stays for now, unless memory is needed at once (or a write has none to spare).
-            if saved == Saved::Later && !urgent && (room || copies > 0) {
+            // It stays for now, unless memory is needed at once (or a write has none to spare,
+            // and no other write is about to give some back).
+            let wait = room || copies > 0 || self.backend.pending_write_bytes() > 0;
+            if saved == Saved::Later && !urgent && wait {
                 if waited {
                     self.pending.push_front(e);
                 } else {
@@ -2005,8 +2020,15 @@ impl<B: Backend> Worker<B> {
         Ok(true)
     }
 
+    /// Whether a write may copy a state of `bytes` now: with at least that much, and half the
+    /// reserve, still free after it.
+    fn room_to_write(&self, bytes: u64) -> bool {
+        let floor = bytes.max(self.config.memory_reserve / 2);
+        self.backend.memory_available().is_none_or(|free| free >= bytes + floor)
+    }
+
     fn note_left(&self, e: &Evicted<B::Session>, bytes: u64, saved: Saved) {
-        let lost = self.disk.is_some() && matches!(saved, Saved::No | Saved::Later);
+        let lost = self.disk.is_some() && matches!(saved, Saved::No | Saved::Failed | Saved::Later);
         self.note(&format!(
             "prefix cache: {} tokens ({:.2} GiB) left memory{}",
             e.tokens.len(),
@@ -2025,10 +2047,14 @@ impl<B: Backend> Worker<B> {
 
     /// With a disk tier and no job waiting, moves one state to disk if the next request, which
     /// saves about two more like the newest, would have to do it first. The state stays in
-    /// memory (and usable) until its write is queued. Returns whether to go on.
+    /// memory (and usable) until its write is queued. One write at a time: each holds a copy of
+    /// its state, and another rank's disk may be slower. Returns whether to go on.
     fn make_headroom(&mut self) -> bool {
         let waiting = self.shared.queued.load(Ordering::Acquire) > 0;
         if self.disk.is_none() || !self.pending.is_empty() || waiting || self.shared.stopping() {
+            return false;
+        }
+        if self.headroom_paused || self.backend.pending_write_bytes() > 0 {
             return false;
         }
         let newest = self.cache.newest().map_or(0, |s| self.backend.session_bytes(s));
@@ -2040,12 +2066,13 @@ impl<B: Backend> Worker<B> {
             return false;
         };
         let bytes = self.backend.session_bytes(&e.session);
-        let room = self.backend.memory_available().is_none_or(|free| free >= 2 * bytes);
-        let saved = if room { self.write_out(&e) } else { Saved::Later };
+        let saved = if self.room_to_write(bytes) { self.write_out(&e) } else { Saved::Later };
         if self.shared.failure().is_some() {
             return false;
         }
-        if saved == Saved::Later {
+        if matches!(saved, Saved::Later | Saved::Failed) {
+            // Each failed save is work for nothing: the next one after another request.
+            self.headroom_paused = saved == Saved::Failed;
             self.cache.restore(e);
             return false;
         }

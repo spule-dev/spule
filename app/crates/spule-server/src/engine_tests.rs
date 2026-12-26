@@ -1568,6 +1568,38 @@ fn states_wait_in_memory_while_the_write_queue_is_full() {
 }
 
 #[test]
+fn a_failed_save_between_requests_keeps_the_state() {
+    let disk = MockDisk::new();
+    // The first request leaves 200 bytes and would like 200 more.
+    let config = EngineConfig { prefix_cache_slots: 8, prefix_cache_bytes: Some(350), ..disk_cfg() };
+    disk.lock().unwrap().fail_save = Some(BackendError::OutOfMemory("mock: worker queue full".into()));
+    let d = Arc::clone(&disk);
+    let r = rig(
+        config,
+        move |b| {
+            b.disk = Some(d);
+            b.session_bytes = 100;
+        },
+        |_| "x".into(),
+    );
+    r.run(r.request("<s>[INST]Frage 0 mit Text[/INST]"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while disk.lock().unwrap().fail_save.is_some() {
+        assert!(Instant::now() < deadline, "nothing was saved");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // It stays, and the save is not tried again until another request has ended.
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!((r.engine.status().cache_entries, disk.lock().unwrap().saves), (2, 0));
+    r.run(r.request("<s>[INST]Frage 1 mit Text[/INST]"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while disk.lock().unwrap().saves == 0 {
+        assert!(Instant::now() < deadline, "no save after the next request");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
 fn unused_buffers_go_before_saved_states() {
     let config = EngineConfig { prefix_cache_slots: 8, memory_reserve: 500, ..cfg() };
     let r = rig(config, sized, |_| "x".into());
