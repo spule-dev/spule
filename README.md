@@ -39,7 +39,7 @@ It targets both **single-box setups (`TP=1`)** and **2-node clusters (`TP=2`)** 
 | Model | Quant | Size / memory | Included | Model cards |
 |---|---|---|---|---|
 | **NemoChonk-Nano-95B-A7B-Preview** (95.2B total / 6.7B active) | EXL3 `sc_4.12bpw` (5-bit head, 6-bit vision) | ~49 GiB download. `TP=1`: 49.1 GiB weights + 4.1 GiB pool. `TP=2`: 25.5 GiB weights + 4.1 GiB pool per node | MTP, Pixtral Vision, 1M context | [mistralai (original)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · [turboderp (EXL3)](https://huggingface.co/turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3/tree/sc_4.12bpw) |
-| **NemoChonk-Flash-422B-A24B-Preview** (422B total / 24B active) | EXL3 1.75bpw (Mia-AiLab preview quant) + spule EXL3 K4 MTP | ~101 GiB download + 17 GiB vision shard from the original. Runs on `TP=1` (see [Flash on one machine](#flash-on-one-machine)) and `TP=2`. The 3.0bpw quant (~160 GiB, `TP=2` only: 84.7 GiB weights + 7.3 GiB pool per node) is currently not publicly available | MTP (requantized, see [Running NemoChonk-Flash](#running-nemochonk-flash-tp2)), Vision, 256k context | [mistralai (original)](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) · [Mia-AiLab (EXL3)](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw) |
+| **NemoChonk-Flash-422B-A24B-Preview** (422B total / 24B active) | EXL3 (`1.75bpw` public; any ExLlamaV3 `mul1` quant loads the same way) + spule EXL3 K4 MTP | ~101 GiB download (`1.75bpw`) + 17 GiB vision shard from the original. Runs on `TP=1` (128 GB, see [Flash on one machine](#flash-on-one-machine)) and `TP=2` (2×128 GB; larger quants like `3.0bpw` need `TP=2`) | MTP (requantized, see [Running NemoChonk-Flash](#running-nemochonk-flash-tp2)), Vision, 256k context | [mistralai (original)](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) · [Mia-AiLab (EXL3 1.75bpw)](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw) |
 
 Key numbers for NemoChonk-Nano (`main` @ `461d7d7`, official sampling defaults `temperature=1.0`, `min_p=0.005`, `mtp_drafts=3`; greedy = `temperature=0.0`):
 
@@ -51,7 +51,7 @@ Key numbers for NemoChonk-Nano (`main` @ `461d7d7`, official sampling defaults `
 | **Average decode** (all 8 sampled workloads) | | **`60.2 tok/s`** | | **`81.5 tok/s`** |
 | **Peak decode** (warm 25.6k, sampled / greedy) | `0.79 s` / `0.91 s` | `69.5` / `75.1 tok/s` | `0.42 s` / `0.40 s` | **`95.2` / `108.4 tok/s`** |
 
-Key numbers for NemoChonk-Flash 3.0bpw (currently not publicly available) on `TP=2` (`main` @ `3654b81`, greedy `temperature=0.0`, `reasoning_effort=low`, `mtp_drafts=3`, `max_context=262144`):
+Key numbers for NemoChonk-Flash on `TP=2` (EXL3 3.0bpw, `main` @ `3654b81`, greedy `temperature=0.0`, `reasoning_effort=low`, `mtp_drafts=3`, `max_context=262144`):
 
 | Workload | `TP=2` TTFT | `TP=2` Decode |
 |---|---:|---:|
@@ -174,7 +174,7 @@ Check that `ibv_devices` lists the `usb4_rdma*` devices on both nodes before sta
 
 ### Running NemoChonk-Flash (`TP=2`)
 
-The quant to download is 1.75bpw. It runs on two nodes as described here and on [one machine](#flash-on-one-machine), and needs a build newer than `v0.1.0`. The 3.0bpw quant from the benchmarks is currently not publicly available; if you have it, it needs both nodes (84.7 GiB weights + 7.3 GiB pool per node; 128 GB machines) and is set up the same way. The model directory combines these sources, identical on both nodes:
+NemoChonk-Flash runs on two nodes (`TP=2`) as described here and on [one machine](#flash-on-one-machine) (`TP=1` with `1.75bpw`), and needs a build newer than `v0.1.0`. Any ExLlamaV3 `mul1` quant sets up the same way (`1.75bpw` fits on 1 or 2 nodes; a `3.0bpw` quant needs 2×128 GB: ~84.7 GiB weights + 7.3 GiB pool per node). The model directory combines these sources, identical on both nodes:
 
 1. All files of [Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-EXL3-1.75bpw) (~101 GiB, includes `params.json`, `tekken.json` and the original-format MTP layer `model-mtp.safetensors` with MXFP4 experts and BF16 linears).
 2. The vision shard `consolidated-00013-of-00013.safetensors` (~17 GiB) from [mistralai/NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview).
@@ -301,7 +301,7 @@ Memory footprint for `sc_4.12bpw` (including MTP + Pixtral Vision):
 </details>
 
 <details>
-<summary><strong>Benchmarks (NemoChonk-Flash-422B-A24B EXL3 3.0bpw, currently not publicly available, <code>TP=2</code>, 256k context)</strong></summary>
+<summary><strong>Benchmarks (NemoChonk-Flash-422B-A24B EXL3 3.0bpw, <code>TP=2</code>, 256k context)</strong></summary>
 
 Measured end-to-end over HTTP SSE (`spule serve`, ROCm 10.1, `max_context=262144`, `kv_fp8=true`, `mtp_drafts=3`, Vision enabled, 12 cache slots, driver in native framed mode). Single runs.
 
