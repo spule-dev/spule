@@ -30,7 +30,7 @@ Add the configured `Authorization: Bearer TOKEN` header to non-health requests. 
 | `model load failed` with an unsupported-model or manifest error | Check the EXL3 files, `params.json`/`config.json`, and `spule-model.json`. For Flash MTP, the merged EXL3 MTP file must be listed under `extra_sources` with the `mtp_layers.` prefix. |
 | HIP probe or self-test failure | Verify the Strix Halo (`gfx1151`) ROCm installation and rebuild with the matching `rocm10` or `rocm7` preset. The release binary should use its embedded RPATH, not `LD_LIBRARY_PATH`. |
 
-See [Development & testing](development.md#build-from-source) for build commands and the [README](../README.md#running-nemochonk-flash-tp2) for the Flash manifest.
+See [Development & testing](development.md#build-from-source) for build commands and the [README](../README.md#running-nemochonk-flash) for the Flash setup and manifest.
 
 ## HTTP errors
 

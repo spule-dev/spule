@@ -23,8 +23,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Installer:** Running the `curl | bash` command again updates and uses the existing clone. An API key in the service survives a re-run and moves to `~/.config/spule/env` (mode 0600). The worker service also restarts after a clean exit. An interrupted `--verify-model` no longer leaves the model marked complete.
 
 ### Documentation
-- **NemoChonk-Flash setup:** The README names the three files the Flash repositories lack, shows the manifest without MTP, and points to the 1.75bpw quant, because 3.0bpw is currently not publicly available.
-- **NemoChonk-Flash on one machine:** The README describes the 1.75bpw quant on a single 128 GB node (`TP=1`), with settings and measured numbers.
+- **README:** It starts with the two supported models and the quants to download: turboderp's `sc_4.12bpw` for NemoChonk-Nano and Mia-AiLab's quants for NemoChonk-Flash, `3.0bpw` for two machines and `1.75bpw` for one. Every number names the quant it was measured with.
+- **NemoChonk-Flash setup:** One step-by-step guide from download to start, for one 128 GB machine (`TP=1`) and for two (`TP=2`).
 
 ## [0.1.0] - 2026-12-24
 
